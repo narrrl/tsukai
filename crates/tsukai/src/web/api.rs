@@ -23,6 +23,7 @@ use tsukai_drive::{DISCLOSURE, Entry, LoginStep, Volume};
 use tsukai_engine::TorrentInfo;
 use zeroize::Zeroizing;
 
+use super::explore::Saved;
 use super::{Failure, Web};
 use crate::anilist::Found;
 use crate::app::{free_space, now};
@@ -74,7 +75,6 @@ pub fn routes() -> Router<Arc<Web>> {
         .route("/follow-all", post(follow_all))
         .route("/pause-all", post(pause_all))
         .route("/latest", get(latest))
-        .route("/current", get(current))
         .route("/start", post(start))
         .route("/series/{id}/offers", get(offers))
         .route("/grab", post(grab))
@@ -906,18 +906,26 @@ async fn grab(State(web): Shared, Json(body): Json<Grab>) -> Answer<usize> {
 
 /// A title on AniList, and its page here when the library has it.
 #[derive(Serialize)]
-struct Known {
+pub(super) struct Known {
     #[serde(flatten)]
-    found: Found,
-    series: Option<i64>,
+    pub found: Found,
+    pub series: Option<i64>,
+    /// Whether it is on the list for later.
+    pub saved: bool,
 }
 
-fn known(web: &Web, kind: Kind, found: Vec<Found>) -> Fallible<Vec<Known>> {
+pub(super) fn known(web: &Web, kind: Kind, found: Vec<Found>) -> Fallible<Vec<Known>> {
     let own = web.app.store.all_series()?;
+    let saved: BTreeSet<u64> = Saved::all(web)?
+        .iter()
+        .filter(|one| one.kind == kind)
+        .filter_map(|one| one.found.meta.anilist_id)
+        .collect();
     Ok(found
         .into_iter()
         .map(|found| Known {
             series: find_series(&own, kind, &found.meta),
+            saved: found.meta.anilist_id.is_some_and(|id| saved.contains(&id)),
             found,
         })
         .collect())
@@ -939,7 +947,7 @@ fn find_series(own: &[Series], kind: Kind, meta: &Meta) -> Option<i64> {
         .map(|series| series.id)
 }
 
-fn needs_anilist(web: &Web) -> Fallible<()> {
+pub(super) fn needs_anilist(web: &Web) -> Fallible<()> {
     if !web.app.settings()?.anilist {
         bail!("AniList is turned off under Settings");
     }
@@ -969,24 +977,8 @@ async fn title(State(web): Shared, Path(id): Path<u64>) -> Answer<Placed> {
     }))
 }
 
-#[derive(Deserialize)]
-struct Current {
-    kind: Kind,
-    /// 1 for the next season, -1 for the one before.
-    #[serde(default)]
-    ahead: i32,
-}
-
-/// What is coming out these months.
-async fn current(State(web): Shared, Query(query): Query<Current>) -> Answer<Vec<Known>> {
-    needs_anilist(&web)?;
-    let (season, year) = season_at(chrono::Utc::now().date_naive(), query.ahead.clamp(-8, 2));
-    let found = web.app.anilist.current(query.kind, season, year).await?;
-    Ok(Json(known(&web, query.kind, found)?))
-}
-
 /// The broadcast season `ahead` of a day, and its year.
-fn season_at(day: chrono::NaiveDate, ahead: i32) -> (&'static str, i32) {
+pub(super) fn season_at(day: chrono::NaiveDate, ahead: i32) -> (&'static str, i32) {
     let count = day.year() * 4 + day.month0() as i32 / 3 + ahead;
     let season = ["WINTER", "SPRING", "SUMMER", "FALL"][count.rem_euclid(4) as usize];
     (season, count.div_euclid(4))

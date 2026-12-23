@@ -4925,7 +4925,7 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
 name = "tsukai"
-version = "0.4.4"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -4963,7 +4963,7 @@ dependencies = [
 
 [[package]]
 name = "tsukai-core"
-version = "0.4.4"
+version = "0.5.0"
 dependencies = [
  "parking_lot 0.12.5",
  "proton-base-rs",
@@ -4978,7 +4978,7 @@ dependencies = [
 
 [[package]]
 name = "tsukai-drive"
-version = "0.4.4"
+version = "0.5.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -5004,7 +5004,7 @@ dependencies = [
 
 [[package]]
 name = "tsukai-engine"
-version = "0.4.4"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-trait",

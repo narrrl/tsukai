@@ -8,6 +8,7 @@
   let review = $state<Review>()
   let left = $state<number[]>([])
   let gaps = $state(true)
+  let followed = $state(false)
   live(async () => {
     review = await get<Review>('/review')
   }, 2)
@@ -22,6 +23,7 @@
   const follow = () => task.run(async () => {
     const answer = await post<{ followed: number }>('/follow-all', { series: chosen.map((one) => one.series), gaps })
     review = await get<Review>('/review')
+    followed = true
     return `${answer.followed} series followed. New files are on their way.`
   })
   const toggle = (id: number) => (left = left.includes(id) ? left.filter((one) => one !== id) : [...left, id])
@@ -62,7 +64,7 @@
       <label class="tick"><input type="checkbox" bind:checked={gaps} /><span>Fetch what is missing in between too</span></label>
       <button class="main" disabled={task.busy || !chosen.length} onclick={follow}>Follow {chosen.length}{files ? `, get ${files} ${files === 1 ? 'file' : 'files'}` : ''}</button>
     </div>
-  {:else if review.at && !review.running && !review.error && !task.done}
+  {:else if review.at && !review.running && !review.error && !followed}
     <p>Nothing to follow: every series is followed already, is over, or its group has nothing new.</p>
   {/if}
 {/if}

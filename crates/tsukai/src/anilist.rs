@@ -19,8 +19,8 @@ const ENDPOINT: &str = "https://graphql.anilist.co";
 const SPACING: Duration = Duration::from_millis(2100);
 const MAX_COVER: usize = 4 * 1024 * 1024;
 
-const FIELDS: &str = "id title { romaji english native } synonyms description(asHtml: false) \
-    startDate { year } episodes chapters status format coverImage { large } \
+pub(crate) const FIELDS: &str = "id title { romaji english native } synonyms description(asHtml: false) \
+    startDate { year } episodes chapters status format averageScore genres coverImage { large } \
     nextAiringEpisode { episode airingAt }";
 
 /// What follows an entry, for walking from season to season.
@@ -31,16 +31,13 @@ pub const BATCH: usize = 50;
 /// No show has more entries in a row.
 const MAX_ENTRIES: usize = 24;
 
-/// Lists by kind and season, and when they were fetched.
-type Lists = HashMap<(Kind, String), (Instant, Vec<Found>)>;
-
 pub struct AniList {
     http: reqwest::Client,
     next: Mutex<Instant>,
-    /// What is coming out, which is the same for hours.
-    current: parking_lot::Mutex<Lists>,
     /// Seasons by the entry they start from.
     seasons: parking_lot::Mutex<HashMap<u64, (Instant, Vec<Season>)>>,
+    /// Answers by their question.
+    answers: parking_lot::Mutex<HashMap<String, (Instant, serde_json::Value)>>,
 }
 
 /// A title as search results show it.
@@ -48,6 +45,11 @@ pub struct AniList {
 pub struct Found {
     pub title: String,
     pub format: Option<String>,
+    /// Out of a hundred.
+    #[serde(default)]
+    pub score: Option<u32>,
+    #[serde(default)]
+    pub genres: Vec<String>,
     pub meta: Meta,
 }
 
@@ -60,8 +62,8 @@ impl AniList {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
             next: Mutex::new(Instant::now()),
-            current: parking_lot::Mutex::default(),
             seasons: parking_lot::Mutex::default(),
+            answers: parking_lot::Mutex::default(),
         })
     }
 
@@ -92,6 +94,35 @@ impl AniList {
         Ok(answer.json().await?)
     }
 
+    /// The same, unless it was asked not longer ago than `age`.
+    pub(crate) async fn cached(
+        &self,
+        query: String,
+        variables: serde_json::Value,
+        age: Duration,
+    ) -> Result<serde_json::Value> {
+        /// More than anyone looks at in an hour.
+        const KEPT: usize = 200;
+        let key = format!("{query}{variables}");
+        if let Some((at, answer)) = self.answers.lock().get(&key)
+            && at.elapsed() < age
+        {
+            return Ok(answer.clone());
+        }
+        let answer = self.ask(query, variables).await?;
+        let mut answers = self.answers.lock();
+        if answers.len() >= KEPT
+            && let Some(oldest) = answers
+                .iter()
+                .min_by_key(|(_, (at, _))| *at)
+                .map(|(key, _)| key.clone())
+        {
+            answers.remove(&oldest);
+        }
+        answers.insert(key, (Instant::now(), answer.clone()));
+        Ok(answer)
+    }
+
     pub async fn search(&self, words: &str, kind: Kind) -> Result<Vec<Found>> {
         let query = format!(
             "query ($search: String, $type: MediaType) {{ Page(perPage: 10) {{ \
@@ -104,40 +135,6 @@ impl AniList {
         let media: Vec<Media> =
             serde_json::from_value(media).context("AniList changed its answer")?;
         Ok(media.into_iter().filter_map(Media::found).collect())
-    }
-
-    /// The best known of a season, such as `WINTER` of a year, or the manga most
-    /// talked about. Tells AniList nothing about the library.
-    pub async fn current(&self, kind: Kind, season: &str, year: i32) -> Result<Vec<Found>> {
-        let key = (kind, format!("{season} {year}"));
-        if let Some((at, found)) = self.current.lock().get(&key)
-            && at.elapsed() < Duration::from_secs(6 * 3600)
-        {
-            return Ok(found.clone());
-        }
-        let (which, variables) = match kind {
-            Kind::Anime => (
-                "query ($season: MediaSeason, $year: Int) { Page(perPage: 50) { \
-                 media(season: $season, seasonYear: $year, type: ANIME, \
-                 format_in: [TV, TV_SHORT, ONA], isAdult: false, sort: POPULARITY_DESC)",
-                json!({ "season": season, "year": year }),
-            ),
-            Kind::Manga => (
-                "query { Page(perPage: 50) { media(status: RELEASING, type: MANGA, \
-                 countryOfOrigin: JP, isAdult: false, sort: TRENDING_DESC)",
-                json!({}),
-            ),
-        };
-        let body = self
-            .ask(format!("{which} {{ {FIELDS} }} }} }}"), variables)
-            .await?;
-        let media: Vec<Media> = serde_json::from_value(body["data"]["Page"]["media"].clone())
-            .context("AniList changed its answer")?;
-        let found: Vec<Found> = media.into_iter().filter_map(Media::found).collect();
-        self.current
-            .lock()
-            .insert(key, (Instant::now(), found.clone()));
-        Ok(found)
     }
 
     pub async fn by_id(&self, id: u64, kind: Kind) -> Result<Found> {
@@ -226,7 +223,7 @@ impl AniList {
     }
 }
 
-fn media_type(kind: Kind) -> &'static str {
+pub(crate) fn media_type(kind: Kind) -> &'static str {
     match kind {
         Kind::Anime => "ANIME",
         Kind::Manga => "MANGA",
@@ -259,7 +256,7 @@ fn number(entries: Vec<Media>) -> Vec<Season> {
 
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-struct Media {
+pub(crate) struct Media {
     id: u64,
     title: Title,
     synonyms: Vec<String>,
@@ -269,6 +266,8 @@ struct Media {
     chapters: Option<u32>,
     status: Option<String>,
     format: Option<String>,
+    average_score: Option<u32>,
+    genres: Vec<String>,
     cover_image: Option<Cover>,
     next_airing_episode: Option<Airing>,
     relations: Relations,
@@ -378,7 +377,7 @@ impl Media {
         })
     }
 
-    fn found(self) -> Option<Found> {
+    pub(crate) fn found(self) -> Option<Found> {
         let mut titles: Vec<String> = Vec::new();
         for title in [self.title.english, self.title.romaji, self.title.native]
             .into_iter()
@@ -393,6 +392,8 @@ impl Media {
         Some(Found {
             title: titles.first()?.clone(),
             format: self.format,
+            score: self.average_score,
+            genres: self.genres,
             meta: Meta {
                 anilist_id: Some(self.id),
                 titles,

@@ -1,9 +1,12 @@
 <script lang="ts">
   import { get, post, put, remove } from '../lib/api'
-  import { bytes, edition, item, ranges, when } from '../lib/format'
+  import { bytes, edition, item, onDay, ranges, when } from '../lib/format'
   import { go } from '../lib/route.svelte'
   import { live, Task } from '../lib/task.svelte'
   import type { Change, Collection, Follow, Found, Job, LibraryFile, Rule, Series, Tile } from '../lib/types'
+  import Episodes from '../parts/Episodes.svelte'
+  import Ghosts from '../parts/Ghosts.svelte'
+  import Icon from '../parts/Icon.svelte'
   import RuleForm from '../parts/RuleForm.svelte'
   import Say from '../parts/Say.svelte'
   import Films from '../parts/Films.svelte'
@@ -105,6 +108,15 @@
     await post(`/series/${id}/merge`, { into })
     go(`/series/${into}`)
   })
+  /** The releases are asked for when somebody wants them. */
+  let finding = $state(false)
+  let menu = $state<HTMLDetailsElement>()
+  const pick = (work: () => void) => () => {
+    if (menu) menu.open = false
+    work()
+  }
+  const show = (id: string) => setTimeout(() => document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 50)
+  const states: Record<string, string> = { FINISHED: 'Finished', RELEASING: 'Coming out now', NOT_YET_RELEASED: 'Not out yet', HIATUS: 'On hiatus' }
   const describe = (change: Change) =>
     change.do === 'trash' ? 'To Drive’s trash' : change.do === 'move' ? `To season ${change.season}` : `Rename to ${change.to}`
 </script>
@@ -123,20 +135,29 @@
         </form>
       {/if}
       <p class="soft">
-        {[series.meta?.year, series.meta?.count && `${series.meta.count} ${series.kind === 'anime' ? 'episode' : 'chapter'}${series.meta.count === 1 ? '' : 's'}`, bytes(page.files.reduce((sum, file) => sum + file.size, 0))].filter(Boolean).join(', ')}
+        {[states[series.meta?.status ?? ''], series.meta?.year, series.meta?.count && `${series.meta.count} ${series.kind === 'anime' ? 'episode' : 'chapter'}${series.meta.count === 1 ? '' : 's'}`, bytes(page.files.reduce((sum, file) => sum + file.size, 0))].filter(Boolean).join(', ')}
       </p>
       {#if series.meta?.description}<p class="about">{series.meta.description}</p>{/if}
-      {#if series.meta?.next}<p>Episode {series.meta.next[0]} airs {when(series.meta.next[1])}.</p>{/if}
+      {#if series.meta?.next}<p>Episode {series.meta.next[0]}: {onDay(series.meta.next[1])}</p>{/if}
       {#if missing.length && !story}<p class="warn">Missing: {ranges(missing)}</p>{/if}
-      <div class="row small">
-        <button class="link" onclick={() => (renaming = series.title)}>Rename</button>
-        <button class="link" onclick={search}>Match on AniList</button>
-        {#if series.folder_uid}
-          <button class="link" onclick={tidy}>Tidy up</button>
-          <button class="link" onclick={mergeList}>Merge into another</button>
-        {:else}
-          <button class="link" onclick={() => task.run(async () => { await remove(`/series/${id}`); go('/library') })}>Remove</button>
-        {/if}
+      <div class="row actions">
+        {#if !follows.length}<button class="main" disabled={task.busy} onclick={() => { propose(); show('following') }}>Follow</button>
+        {:else}<a class="button" href="#following" onclick={(event) => { event.preventDefault(); event.stopPropagation(); show('following') }}>{follows.some((one) => one.enabled) ? `Following ${follows.find((one) => one.enabled)!.rule.group ?? 'any group'}` : 'Paused'}</a>{/if}
+        <button class={{ main: follows.length > 0 && missing.length > 0 }} onclick={() => { finding = true; show('releases') }}>Find releases</button>
+        <details class="menu" bind:this={menu}>
+          <summary aria-label="More"><Icon name="more" /></summary>
+          <div>
+            <button onclick={pick(() => (renaming = series.title))}>Rename</button>
+            <button onclick={pick(search)}>Match on AniList</button>
+            {#if series.meta?.anilist_id}<a href="/title/{series.kind}/{series.meta.anilist_id}">About this title</a>{/if}
+            {#if series.folder_uid}
+              <button onclick={pick(tidy)}>Tidy up</button>
+              <button onclick={pick(mergeList)}>Merge into another</button>
+            {:else}
+              <button onclick={pick(() => task.run(async () => { await remove(`/series/${id}`); go('/library') }))}>Remove</button>
+            {/if}
+          </div>
+        </details>
       </div>
       <Say {task} />
     </div>
@@ -171,12 +192,15 @@
   {/if}
 
   {#if films}<section class="card"><Films {films} changed={async () => go('/collection')} /></section>{/if}
-  {#if story && story.parts.length > 1}
-    <h2>The whole show</h2>
-    <section class="card"><Story {story} choices={all!.choices} group={follows[0]?.rule.group ?? usual} {changed} head={false} /></section>
+  {#if story}
+    <h2>Episodes</h2>
+    <section class="card">
+      {#if !story.unclear && story.parts.some((part) => part.role === 'season')}<Episodes {story} {jobs} series={id} />{/if}
+      <Story {story} choices={all!.choices} group={follows[0]?.rule.group ?? usual} {changed} head={false} bars={story.unclear} />
+    </section>
   {/if}
 
-  <h2>Following</h2>
+ <h2 id="following">Following</h2>
   {#each follows as follow (follow.id)}
     <div class="card row spread">
       <span>
@@ -199,8 +223,9 @@
     <button class={{ main: !follows.length }} disabled={task.busy} onclick={propose}>{task.busy ? 'Working…' : follows.length ? 'Add another follow' : 'Follow this series'}</button>
   {/if}
 
-  <h2>Releases</h2>
-  <Offers series={id} {missing} taken={load} group={follows[0]?.rule.group ?? usual} />
+  <h2 id="releases">Releases</h2>
+  {#if finding}<Offers series={id} {missing} taken={load} group={follows[0]?.rule.group ?? usual} start />
+  {:else}<button onclick={() => (finding = true)}>{missing.length ? 'Find what is missing' : 'Find releases'}</button>{/if}
 
   {#if jobs.length}<p><a href="/queue">{jobs.length} in the queue</a></p>{/if}
 
@@ -222,6 +247,7 @@
   {#if selected.length}<div class="bar card row"><span>{selected.length} selected</span><button onclick={trashSelected}>Move to Drive’s trash…</button><button onclick={() => (selected = [])}>Clear</button></div>{/if}
 {:else}
   <Say {task} />
+  <Ghosts shape="rows" count={6} />
 {/if}
 
 <style>
@@ -229,6 +255,8 @@
   .head img { width: 9rem; border-radius: var(--radius); }
   .head h1 { margin-bottom: 0.3rem; overflow-wrap: anywhere; }
   .about { max-width: 65ch; display: -webkit-box; -webkit-line-clamp: 4; line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
+  .actions { margin: 0.7rem 0 0.3rem; }
+  h2 { scroll-margin-top: 1rem; }
   .files { margin-top: 1.4rem; }
   .files h2 { display: inline; color: var(--ink); }
   .files ul { margin-top: 0.5rem; }

@@ -8,13 +8,15 @@
   import TakeForm from './TakeForm.svelte'
 
   /** Releases of one series, each a click from the queue. */
-  let { series, group, missing, taken, only = false, names = [] }: {
+  let { series, group, missing, taken, only = false, start = false, names = [] }: {
     series: number
     group: string | null
     missing: string[]
     taken: () => Promise<void>
     /** Look for `missing` at once and for nothing else. */
     only?: boolean
+    /** Look at once, for everything. */
+    start?: boolean
     /** What else to search by while something is not found. */
     names?: string[]
   } = $props()
@@ -39,7 +41,7 @@
     offers = found
   })
   $effect(() => {
-    if (only) untrack(() => void search())
+    if (only || start) untrack(() => void search())
   })
   const same = (offer: Offer) => !!group && offer.group?.toLowerCase() === group.toLowerCase()
   /** Whether a release of several may hold something missing. */

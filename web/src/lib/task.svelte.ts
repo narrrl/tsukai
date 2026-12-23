@@ -1,15 +1,17 @@
+import { toast } from './toast.svelte'
+
 /** One thing a button does: whether it runs, and what went wrong. */
 export class Task {
   busy = $state(false)
   error = $state('')
-  done = $state('')
 
   async run(work: () => Promise<string | void>) {
     if (this.busy) return
     this.busy = true
-    this.error = this.done = ''
+    this.error = ''
     try {
-      this.done = (await work()) ?? ''
+      const done = await work()
+      if (done) toast(done)
     } catch (error) {
       this.error = error instanceof Error ? error.message : String(error)
     } finally {

@@ -1,11 +1,17 @@
 <script lang="ts">
   import { get, post } from '../lib/api'
   import { bytes, item, when } from '../lib/format'
+  import { route, settle } from '../lib/route.svelte'
   import { live, Task } from '../lib/task.svelte'
   import type { Tile } from '../lib/types'
   import Choices from '../parts/Choices.svelte'
+  import Ghosts from '../parts/Ghosts.svelte'
   import Say from '../parts/Say.svelte'
+  import Shows from '../parts/Shows.svelte'
 
+  /** The series as they are, or what each show has and lacks. */
+  const view = $derived(route.path === '/collection' ? 'shows' : 'series')
+  let todo = $state<number>()
   let series = $state<Tile[]>()
   let words = $state('')
   let kind = $state('all')
@@ -63,8 +69,12 @@
 
 <div class="row spread">
   <h1>Library</h1>
-  <div class="row"><a href="/review">Follow your library</a><button onclick={() => (selecting ? stop() : (selecting = true))}>{selecting ? 'Done' : 'Select'}</button></div>
+  {#if view === 'series'}<div class="row"><a href="/review">Follow your library</a><button onclick={() => (selecting ? stop() : (selecting = true))}>{selecting ? 'Done' : 'Select'}</button></div>{/if}
 </div>
+<div class="filters"><Choices label="View" bind:value={() => view, (next) => { stop(); settle(next === 'shows' ? '/collection' : '/library') }} options={[['series', `Series${series ? ` ${series.length}` : ''}`], ['shows', `Seasons and gaps${todo ? ` ${todo}` : ''}`]]} /></div>
+{#if view === 'shows'}
+  <Shows bind:todo />
+{:else}
 <div class="row filters">
   <input type="search" placeholder="Find a series" aria-label="Find a series" bind:value={words} />
   {#if mixed}<Choices label="Kind" bind:value={kind} options={[['all', 'Both'], ['anime', 'Anime'], ['manga', 'Manga']]} />{/if}
@@ -82,6 +92,8 @@
   <p>No series yet. Choose your library folders under <a href="/settings">Settings</a>, or <a href="/discover">find a new series</a>.</p>
 {:else if series && !shown.length}
   <p>No series matches.</p>
+{:else if !series}
+  <Ghosts count={18} />
 {/if}
 <ul class="tiles">
   {#each shown as one (one.id)}
@@ -97,7 +109,7 @@
       {:else}
         <a class="tile" href="/series/{one.id}">{@render face()}</a>
       {/if}
-      <span class="small soft">{one.last ? `Up to ${item(one.last)}` : 'Empty'}, {bytes(one.bytes)}</span>
+      <span class="small soft">{one.last === 'film' ? 'Film' : one.last ? `Up to ${item(one.last)}` : 'Empty'}, {bytes(one.bytes)}</span>
       {#if one.next}<span class="small soft">Episode {one.next[0]} {when(one.next[1])}</span>{/if}
       {#if one.followed}<span class={one.following ? 'small good' : 'small soft'}>{one.following ? (one.group ?? 'Any group') : 'Paused'}</span>{/if}
       {#if one.missing}<span class="small warn">{one.missing} missing</span>{/if}
@@ -113,6 +125,7 @@
     <button disabled={task.busy || !selected.length} onclick={() => pause(false)}>Pause</button>
     <button disabled={task.busy || !selected.length} onclick={() => pause(true)}>Resume</button>
   </div>
+{/if}
 {/if}
 
 <style>

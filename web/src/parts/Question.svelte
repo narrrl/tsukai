@@ -47,3 +47,7 @@
     </div>
   {/if}
 </section>
+
+<style>
+  form { align-items: end; }
+</style>

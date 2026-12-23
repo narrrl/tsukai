@@ -11,8 +11,9 @@ It runs headless on a small server with Docker, and fills the libraries that Pro
 ## What it does
 
 - **Follows the library you have.** It looks up which of your series go on, with the group your files come from, and follows them in one go.
-- **Finds new ones.** Browse a season with pictures or what was just released, choose who it should come from, and it is set up.
-- **Shows what is missing.** The collection page sets your library beside AniList: every season, film and special of each show, what you have of it, and which files are double. What is missing is a click away, from the group you have the rest from.
+- **Finds new ones.** Browse what is talked about, this season and the next, or filter by genre, year and score. Each title has a page with its trailer, its seasons and what is like it. Choose who it should come from, and it is set up.
+- **Keeps track of what is coming.** A calendar shows what airs each day with your own shows marked, and a title can be saved for later.
+- **Shows what is missing.** The library is set beside AniList: every season, film and special of each show, which episodes you have, and which files are double. What is missing is a click away, from the group you have the rest from.
 - **Lays folders out as you like.** One folder for a show with its seasons inside, a folder for each season, or as it is, with exceptions for single shows. You see every move before it is made.
 - **Follows one group per series.** Another group is never taken by itself. When yours goes quiet, you get a mail that says who has the next one.
 - **Reads releases file by file.** Weekly packs, growing batches and corrected `v2` releases work: it downloads only the files you lack.

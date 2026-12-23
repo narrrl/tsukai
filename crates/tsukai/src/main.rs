@@ -5,6 +5,7 @@ mod app;
 mod collection;
 mod config;
 mod discover;
+mod explore;
 mod mail;
 mod numbering;
 mod pipeline;

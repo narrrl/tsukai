@@ -3,6 +3,7 @@
   import { bytes, ranges, when } from '../lib/format'
   import { live, Task } from '../lib/task.svelte'
   import type { Job, Torrent, Upload } from '../lib/types'
+  import Ghosts from '../parts/Ghosts.svelte'
   import Say from '../parts/Say.svelte'
 
   let jobs = $state<Job[]>()
@@ -13,6 +14,7 @@
     const all = await get<{ jobs: Job[]; torrents: Torrent[]; upload: Upload | null; titles: Record<string, string> }>('/jobs')
     titles = all.titles
     upload = all.upload
+    measure(all.upload)
     jobs = all.jobs
     torrents = all.torrents
   }
@@ -65,30 +67,61 @@
     await post('/jobs/cancel', { ids: own.map((job) => job.id), unfollow })
     await load()
   })
+  /** `12 minutes left`, as fast as it goes now. */
+  const left = (size: number, speed: number) => {
+    if (speed < 1000 || size <= 0) return ''
+    const minutes = size / speed / 60
+    if (minutes < 1) return ', nearly done'
+    if (minutes < 90) return `, ${Math.round(minutes)} ${Math.round(minutes) === 1 ? 'minute' : 'minutes'} left`
+    return minutes < 2880 ? `, ${Math.round(minutes / 60)} hours left` : `, ${Math.round(minutes / 1440)} days left`
+  }
+  /** How fast the file on its way to Drive goes, from what was sent between two looks. */
+  let sending = $state(0)
+  let seen: { key: string; sent: number; at: number } | undefined
+  function measure(now: Upload | null) {
+    const at = Date.now() / 1000
+    const key = now ? `${now.job} ${now.index}` : ''
+    if (now && seen?.key === key && now.sent >= seen.sent && at > seen.at) {
+      const speed = (now.sent - seen.sent) / (at - seen.at)
+      sending = sending ? sending * 0.7 + speed * 0.3 : speed
+    } else if (!now) sending = 0
+    seen = now ? { key, sent: now.sent, at } : undefined
+  }
+  const total = $derived(open.reduce((all, job) => all + (job.state === 'downloading' ? (torrent(job)?.down_speed ?? 0) : 0), 0))
   /** Nothing at all has arrived for ten minutes. */
   const unshared = (job: Job, now: Torrent) => !now.done && !now.down_speed && Date.now() / 1000 - job.updated_at > 600
   const torrent = (job: Job) => torrents.find((one) => one.info_hash === job.info_hash)
 </script>
 
-<h1>Queue</h1>
+<div class="row spread">
+  <h1>Queue</h1>
+  {#if total || sending}<span class="soft">{[total && `${bytes(total)}/s down`, sending && `${bytes(sending)}/s to Drive`].filter(Boolean).join(', ')}</span>{/if}
+</div>
 <Say {task} />
-{#if jobs && !open.length}<p class="soft">Nothing in the queue.</p>{/if}
+{#if !jobs}<Ghosts shape="rows" count={4} />
+{:else if !open.length}<p class="soft">Nothing in the queue. <a href="/discover">Find something new</a></p>{/if}
 
-{#snippet one(job: Job)}
+{#snippet poster(id: number)}
+  {#if id}<a class="poster" href="/series/{id}" aria-label={titles[id] ?? 'Series'}><img class="thumb" src="/api/series/{id}/cover" alt="" loading="lazy" onerror={(event) => ((event.currentTarget as HTMLElement).style.visibility = 'hidden')} /></a>{/if}
+{/snippet}
+
+{#snippet one(job: Job, alone = false)}
   {const now = $derived(torrent(job))}
-  <section class="card">
+  <section class={{ card: true, one: alone }}>
+    {#if alone}{@render poster(job.files[0]?.series_id ?? 0)}{/if}
+    <div class="grow">
     <div class="row spread">
       <strong class="name">{job.title}</strong>
       <span class={job.state === 'held' ? 'warn' : 'soft'}>{names[job.state]}</span>
     </div>
     {#if job.state === 'downloading' && now}
       <progress value={now.done} max={now.total} aria-label="Downloaded"></progress>
-      <p class="small soft">{bytes(now.done)} of {bytes(now.total)}, {bytes(now.down_speed)}/s from {now.peers} peers</p>
+      <p class="small soft">{bytes(now.done)} of {bytes(now.total)}, {bytes(now.down_speed)}/s from {now.peers} {now.peers === 1 ? 'peer' : 'peers'}{left(now.total - now.done, now.down_speed)}</p>
       {#if unshared(job, now)}<p class="warn small">Nobody seems to share this. It goes on by itself when somebody does.</p>{/if}
     {:else if job.state === 'uploading'}
       {const all = $derived(sum([job]))}
       <progress value={all.sent} max={all.total} aria-label="Uploaded"></progress>
-      <p class="small soft">{bytes(all.sent)} of {bytes(all.total)} in Drive{all.files > 1 ? `, ${all.filed} of ${all.files} files` : ''}{upload?.job === job.id ? '' : ', waiting for its turn'}</p>
+      <p class="small soft">{bytes(all.sent)} of {bytes(all.total)} in Drive{all.files > 1 ? `, ${all.filed} of ${all.files} files` : ''}{upload?.job === job.id ? (sending ? `, ${bytes(sending)}/s${left(all.total - all.sent, sending)}` : '') : ', waiting for its turn'}</p>
     {:else if job.state === 'seeding' && now}
       <p class="small soft">{bytes(now.uploaded)} given back, {bytes(now.up_speed)}/s</p>
     {/if}
@@ -103,6 +136,7 @@
         onclick={() => task.run(async () => { await post(`/jobs/${job.id}/cancel`); await load() })}
       >{job.state === 'seeding' ? 'Stop seeding' : 'Cancel'}</button>
     </div>
+    </div>
   </section>
 {/snippet}
 
@@ -110,16 +144,18 @@
   {const early = $derived(waiting(own))}
   {const silent = $derived(own.filter((job) => { const now = torrent(job); return job.state === 'downloading' && now && unshared(job, now) }).length)}
   {#if own.length < 2}
-    {#each own as job (job.id)}{@render one(job)}{/each}
+    {#each own as job (job.id)}{@render one(job, true)}{/each}
   {:else}
-    <section class="card">
+    <section class="card one">
+      {@render poster(id)}
+      <div class="grow">
       <div class="row spread">
         <strong class="name">{titles[id] ?? own[0].title}</strong>
         <span class="soft">{own.length} downloads</span>
       </div>
       {const all = $derived(sum(own))}
       <progress value={all.here} max={all.total} aria-label="Downloaded"></progress>
-      <p class="small soft">{bytes(all.here)} of {bytes(all.total)} here{all.speed ? `, ${bytes(all.speed)}/s` : ''}</p>
+      <p class="small soft">{bytes(all.here)} of {bytes(all.total)} here{all.speed ? `, ${bytes(all.speed)}/s${left(all.total - all.here, all.speed)}` : ''}</p>
       {#if all.sent || own.some((job) => job.state === 'uploading')}
         <progress value={all.sent} max={all.total} aria-label="Uploaded"></progress>
         <p class="small soft">{bytes(all.sent)} in Drive, {all.filed} of {all.files} files</p>
@@ -132,6 +168,7 @@
         </div>
       {/if}
       <details><summary class="small">Each download</summary>{#each own as job (job.id)}{@render one(job)}{/each}</details>
+      </div>
     </section>
   {/if}
 {/each}
@@ -144,3 +181,10 @@
     {/each}
   </ul>
 {/if}
+
+<style>
+  .one { display: flex; gap: 1rem; align-items: flex-start; }
+  .one > .grow { flex-basis: 0; }
+  .poster .thumb { width: 4rem; }
+  @media (max-width: 36rem) { .poster .thumb { width: 2.6rem; } }
+</style>

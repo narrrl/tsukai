@@ -7,12 +7,14 @@
   import Say from './Say.svelte'
 
   /** What the library has of a show, what it lacks, and what lies oddly. */
-  let { story, choices, group = story.group, changed, head = true }: {
+  let { story, choices, group = story.group, changed, head = true, bars = true }: {
     story: Story
     choices: Collection['choices']
     group?: string | null
     changed: () => Promise<void>
     head?: boolean
+    /** Whether to list how much of each season is here. */
+    bars?: boolean
   } = $props()
 
   const task = new Task()
@@ -107,14 +109,14 @@
 
 <article>
   {#if head}<h3><a href="/series/{story.series[0]}">{story.title}</a></h3>{/if}
-  <ul class="parts">
+  {#if bars}<ul class="parts">
     {#each seasons as part (part.id)}
       <li title={part.title}>
         <span class="small"><strong>{name(part)}</strong> <span class={lacks(part) ? 'warn' : 'soft'}>{told(part)}</span></span>
         <span class="meter" aria-hidden="true"><span class={{ part: lacks(part) }} style:width="{share(part)}%"></span></span>
       </li>
     {/each}
-  </ul>
+  </ul>{/if}
 
   <ul class="list">
     {#each holes as parts (parts[0].id)}
@@ -168,12 +170,6 @@
         {/if}
       </li>
     {/if}
-    {#each story.renames as own (own.series)}
-      <li class="row spread">
-        <span class="grow">“{own.from}” looks like another show in Proton Stream <span class="soft small block">Beside the other seasons it would be called “{own.to}”.</span></span>
-        <button disabled={task.busy} onclick={() => task.run(async () => { await post(`/series/${own.series}/rename`, { title: own.to }); await changed() })}>Rename it</button>
-      </li>
-    {/each}
     {#if story.lost.length}
       <li>
         <details>
@@ -202,6 +198,9 @@
     {#each settled as part (part.id)}
       <p>{ranges(part.wanted)} left out. <button class="link" onclick={() => choose({ set: 'enough', entry: part.id, on: false })}>Look for them again</button></p>
     {/each}
+    {#each story.renames as own (own.series)}
+      <p>“{own.from}” could be called “{own.to}”, like the other seasons. <button class="link" disabled={task.busy} onclick={() => task.run(async () => { await post(`/series/${own.series}/rename`, { title: own.to }); await changed() })}>Rename it</button></p>
+    {/each}
     <label class="layout"><span>Folders of this show</span>
       <select value={choices.own[story.key] ?? ''} onchange={(event) => { steps = undefined; choose({ set: 'own', key: story.key, to: event.currentTarget.value || null }) }}>
         {#each layouts as [key, text] (key)}<option value={key}>{text}</option>{/each}
@@ -220,8 +219,6 @@
   .meter span { display: block; height: 100%; background: var(--good); }
   .meter span.part { background: var(--warn); }
   .inside { margin-top: 0.6rem; }
-  .button { border: 1px solid var(--line); border-radius: var(--radius); padding: 0.4rem 0.85rem; color: inherit; text-decoration: none; }
-  .button:hover { border-color: var(--soft); }
   .steps { margin: 0.6rem 0; padding: 0; list-style: none; max-height: 22rem; overflow-y: auto; }
   .steps li { display: grid; padding: 0.35rem 0; border-top: 1px solid var(--line); }
   .tick { margin-top: 0.35rem; }

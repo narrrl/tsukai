@@ -320,7 +320,23 @@ export interface Found {
   series: number | null
   title: string
   format: string | null
+  score: number | null
+  genres: string[]
+  saved: boolean
   meta: Meta
+}
+
+/** Everything about one title. */
+export interface Told extends Found {
+  kind: Kind
+  banner: string | null
+  trailer: string | null
+  studios: string[]
+  duration: number | null
+  aired: string | null
+  source: string | null
+  related: (Found & { relation: string; kind: Kind })[]
+  similar: Found[]
 }
 
 export type Layout = 'as_is' | 'seasons' | 'entries'
@@ -374,7 +390,7 @@ export interface Story {
   into: Record<string, number>
   /** Seasons with something on its way. */
   coming: number[]
-  /** Folders that players take for another show by their names. */
+  /** Folders that are named unlike the other seasons. */
   renames: { series: number; from: string; to: string }[]
 }
 

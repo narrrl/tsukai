@@ -2,16 +2,19 @@
   import { get, post, put } from '../lib/api'
   import { live, Task } from '../lib/task.svelte'
   import type { Collection, Layout, Settings, Story as Told, Tile } from '../lib/types'
-  import Choices from '../parts/Choices.svelte'
-  import Films from '../parts/Films.svelte'
-  import Say from '../parts/Say.svelte'
-  import Story from '../parts/Story.svelte'
+  import Choices from './Choices.svelte'
+  import Films from './Films.svelte'
+  import Ghosts from './Ghosts.svelte'
+  import Say from './Say.svelte'
+  import Story from './Story.svelte'
 
   let page = $state<Collection>()
   let tiles = $state<Tile[]>([])
   let show = $state('todo')
   let words = $state('')
   let choosing = $state(false)
+  /** How many shows need something, for the page around it. */
+  let { todo = $bindable() }: { todo?: number } = $props()
   const task = new Task()
   const load = async () => {
     ;[page, tiles] = await Promise.all([get<Collection>('/collection'), get<Tile[]>('/series')])
@@ -28,6 +31,9 @@
   }
   const stories = $derived([...(page?.stories ?? [])].sort((a, b) => a.title.localeCompare(b.title)))
   const count = (key: string) => stories.filter(tests[key]).length
+  $effect(() => {
+    if (page?.anilist) todo = count('todo')
+  })
   const shown = $derived(stories.filter(tests[show]).filter((one) => one.title.toLowerCase().includes(words.trim().toLowerCase())))
   const filters = $derived(
     ([['todo', 'To do'], ['missing', 'Episodes missing'], ['double', 'Double files'], ['folders', 'Folders'], ['all', 'All']] as [string, string][])
@@ -41,7 +47,7 @@
     ['entries', 'A folder for each season, as AniList lists them', 'Harbor, Harbor Season 2'],
     ['as_is', 'Leave my folders as they are', ''],
   ]
-  const effect = (layout: Layout) => {
+  const moved = (layout: Layout) => {
     if (layout === 'as_is') return 'Nothing moves.'
     const key = layout === 'seasons' ? 'by_seasons' : 'by_entries'
     const own = stories.filter((one) => one[key])
@@ -66,7 +72,7 @@
 </script>
 
 <div class="row spread">
-  <h1>Collection</h1>
+  <p class="soft">Seasons, gaps and folders, as AniList knows them.</p>
   {#if page?.anilist}<button class="link" disabled={task.busy || page.progress.running} onclick={() => task.run(refresh)}>{page.progress.running ? 'Looking everything up…' : 'Look everything up again'}</button>{/if}
 </div>
 <Say {task} />
@@ -83,7 +89,7 @@
       <ul class="list">
         {#each layouts as [key, name, example] (key)}
           <li class="row spread">
-            <span class="grow"><strong>{name}</strong>{#if example}<br /><span class="small">{example}</span>{/if}<br /><span class="soft small">{effect(key)}</span></span>
+            <span class="grow"><strong>{name}</strong>{#if example}<br /><span class="small">{example}</span>{/if}<br /><span class="soft small">{moved(key)}</span></span>
             <button disabled={task.busy} aria-pressed={page.choices.layout === key} onclick={() => choose(key)}>{page.choices.layout === key ? 'Chosen' : 'Choose'}</button>
           </li>
         {/each}
@@ -125,6 +131,8 @@
       <p>{#each page.unmatched as [id, title], at (id)}{at ? ', ' : ''}<a href="/series/{id}">{title}</a>{/each}</p>
     </section>
   {/if}
+{:else}
+  <Ghosts shape="rows" count={6} />
 {/if}
 
 <style>

@@ -3377,9 +3377,9 @@ dependencies = [
 
 [[package]]
 name = "proton-drive-rs"
-version = "0.17.0"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "158770f19534f516657ed478eafc952d04273d00398b33e045d5bd3b33090312"
+checksum = "4a17c68c88cc171d5dd7a8858d05ce677f1ee605cdda74e41651275c822de266"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -3405,9 +3405,9 @@ dependencies = [
 
 [[package]]
 name = "proton-drive-tree-rs"
-version = "0.5.0"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bd4dda89ca0aa2026a31a11d947d9e1be079a0e8ce3dfc493b28808811fb0bfd"
+checksum = "e317f0d8dbe03d48885008ae4ab4028a8b01e82b46fb5bc4a03dbe211bb628f3"
 dependencies = [
  "async-trait",
  "futures",
@@ -3420,9 +3420,9 @@ dependencies = [
 
 [[package]]
 name = "proton-sdk"
-version = "0.17.0"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f757ce9de6a3daea0ddd763c85c26d64fa769c880b52829c7541b602cfc9c1a1"
+checksum = "bd33b6dddab071da2903a6100f10c578c4fc683d4526141c05be1a74f6ab0d06"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -4577,7 +4577,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

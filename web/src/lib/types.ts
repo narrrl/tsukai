@@ -19,6 +19,23 @@ export interface Batch {
   source: string
   size: number | null
   seeders: number | null
+  /** The seasons it says it holds. */
+  seasons: number[]
+}
+
+/** A series that is added once something is taken for it. */
+export interface NewSeries {
+  root_id: number
+  title: string
+  meta: Meta | null
+}
+
+/** Where an entry stands in its show, as far as the collection knows. */
+export interface Place {
+  season?: number | null
+  before?: number
+  /** What of it is out and not here, as releases number it. */
+  wanted?: string[]
 }
 
 /** One way a group puts a series out. */
@@ -333,6 +350,8 @@ export interface Story {
   group: string | null
   files: Record<string, Listed>
   into: Record<string, number>
+  /** Seasons with something on its way. */
+  coming: number[]
 }
 
 export interface Collection {

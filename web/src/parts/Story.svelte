@@ -121,8 +121,9 @@
         <div class="row spread">
           <span class="grow">{lack(parts)}: <span class="warn">{parts.map((part) => ranges(part.wanted)).join(', ')}</span> <span class="soft small block">{parts.map((part) => part.title).join(', ')}</span></span>
           <span class="row">
-            {#if into}<button onclick={() => (finding = finding === first.id ? undefined : first.id)}>{finding === first.id ? 'Close' : 'Find them'}</button>
-            {:else}<a class="button" href="/add/{first.id}">Find it</a>{/if}
+            {#if parts.every((part) => story.coming.includes(part.id))}<a href="/queue">On its way</a>
+            {:else if into}<button onclick={() => (finding = finding === first.id ? undefined : first.id)}>{finding === first.id ? 'Close' : parts.some(here) ? 'Find episodes' : parts.length > 1 ? 'Find seasons' : 'Find season'}</button>
+            {:else}<a class="button" href="/add/{first.id}">Find season</a>{/if}
             <button class="link small" disabled={task.busy} onclick={() => choose(...parts.map((part) => ({ set: 'enough', entry: part.id, on: true })))}>I have enough</button>
           </span>
         </div>

@@ -1078,6 +1078,77 @@ mod site {
         assert_eq!(before.len(), 3);
     }
 
+    /// Looking and leaving adds nothing, and neither does giving up again.
+    #[tokio::test]
+    async fn a_series_is_only_added_with_its_first_download() {
+        let mut site = Site::new();
+        with_source(&mut site).await;
+        with_library(&site, &[1]).await;
+        let source = whole_show(&site);
+        let meta = json!({ "anilist_id": 5, "titles": ["Harbor Dawn"] });
+        let new = json!({ "root_id": site.case.root, "title": "Harbor Dawn", "meta": meta });
+        let titles = |site: &Site| -> Vec<String> {
+            let all = site.case.app.store.all_series().unwrap();
+            all.into_iter().map(|series| series.title).collect()
+        };
+
+        let look = json!({ "new": new, "source": source });
+        let (status, looked) = site.ask("POST", "/api/look", look).await;
+        assert_eq!(status, StatusCode::OK, "{looked}");
+        assert_eq!(titles(&site), ["Harbor"]);
+
+        let file = &looked["files"][0]["index"];
+        let mut take = json!({
+            "new": new, "source": source, "title": looked["title"],
+            "files": [{ "index": file, "item": "s01e01" }],
+        });
+        for _ in 0..2 {
+            let (status, id) = site.ask("POST", "/api/take", take.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{id}");
+            assert_eq!(titles(&site), ["Harbor", "Harbor Dawn"]);
+            let job = site.case.app.store.open_jobs().unwrap()[0].id;
+            let (status, _) = site
+                .ask("POST", &format!("/api/jobs/{job}/cancel"), Value::Null)
+                .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(titles(&site), ["Harbor"]);
+        }
+
+        // One with files is never taken for a new one.
+        take["new"]["title"] = json!("Harbor");
+        let (status, _) = site.ask("POST", "/api/take", take).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(site.case.app.store.open_jobs().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_follow_nothing_came_of_makes_way_for_the_next() {
+        let mut site = Site::new();
+        with_source(&mut site).await;
+        for (id, group) in [(9, "Oak"), (10, "Elm")] {
+            let title = format!("[{group}] Paper Lanterns - S01E04 [1080p]");
+            let file = format!("{title}.mkv");
+            site.case.engine.release(id, &title, &[(&file, b"video")]);
+        }
+        let mut ids = Vec::new();
+        for group in ["Oak", "Elm"] {
+            let body = json!({
+                "root_id": site.case.root, "title": "Paper Lanterns", "meta": null,
+                "group": group, "height": 1080, "season": 1, "from": null, "names": [],
+            });
+            let (status, id) = site.ask("POST", "/api/start", body).await;
+            assert_eq!(status, StatusCode::OK, "{id}");
+            ids.push(id.as_i64().unwrap());
+            watch::poll(&site.case.app).await.unwrap();
+            let job = site.case.app.store.open_jobs().unwrap()[0].id;
+            pipeline::cancel(&site.case.app, job).await.unwrap();
+        }
+        assert_eq!(ids[0], ids[1]);
+        let follows = site.case.app.store.follows().unwrap();
+        assert_eq!(follows.len(), 1);
+        assert_eq!(follows[0].rule.group.as_deref(), Some("Elm"));
+    }
+
     #[tokio::test]
     async fn a_follow_takes_only_its_season_from_a_whole_show() {
         let mut site = Site::new();

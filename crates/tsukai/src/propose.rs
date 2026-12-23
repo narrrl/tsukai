@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use tsukai_core::edition::Edition;
 use tsukai_core::follow::Rule;
-use tsukai_core::release::{Item, Kind, Release};
+use tsukai_core::release::{Item, Kind, Release, stated_seasons};
 use tsukai_core::store::{LibraryFile, Series};
 use tsukai_core::{layout, plan};
 use tsukai_engine::FeedEntry;
@@ -282,6 +282,8 @@ pub struct Batch {
     pub source: String,
     pub size: Option<u64>,
     pub seeders: Option<u32>,
+    /// The seasons it says it holds, which may be nothing.
+    pub seasons: Vec<u32>,
 }
 
 /// Compare the groups in search results, the best covered first.
@@ -329,6 +331,7 @@ pub fn groups(entries: &[FeedEntry], kind: Kind) -> Vec<Group> {
                     source: entry.source.clone(),
                     size: entry.size,
                     seeders: entry.seeders,
+                    seasons: stated_seasons(&entry.title, &release),
                 };
                 group.batches.push(batch.clone());
                 one.batches.push(batch);

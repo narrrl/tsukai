@@ -152,6 +152,7 @@ async fn feeds(app: Arc<App>) -> Result<()> {
 }
 
 async fn scans(app: Arc<App>) -> Result<()> {
+    app.store.forget_bare()?;
     loop {
         // First, or the scan would see a library half put in order.
         if let Err(e) = collection::resume(&app).await {

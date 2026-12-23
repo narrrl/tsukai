@@ -46,7 +46,7 @@ pub fn routes() -> Router<Arc<Web>> {
         .route("/roots", get(roots).post(add_root))
         .route("/roots/{id}", delete(remove_root))
         .route("/roots/{id}/scan", post(scan_root))
-        .route("/series", get(all_series).post(add_series))
+        .route("/series", get(all_series))
         .route("/series/{id}", get(one_series).delete(remove_series))
         .route("/series/{id}/cover", get(cover))
         .route("/series/{id}/match", post(match_series))
@@ -81,6 +81,7 @@ pub fn routes() -> Router<Arc<Web>> {
         .route("/take", post(take))
         .route("/titles", get(titles))
         .route("/titles/{id}", get(title))
+        .route("/titles/{id}/groups", post(entry_groups))
         .route("/jobs", get(jobs))
         .route("/jobs/{id}/retry", post(retry))
         .route("/jobs/{id}/cancel", post(cancel))
@@ -353,31 +354,50 @@ async fn one_series(State(web): Shared, Path(id): Path<i64>) -> Answer<Value> {
     })))
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct NewSeries {
     root_id: i64,
     title: String,
     meta: Option<Meta>,
 }
 
-/// Add a series that has no folder yet. The first file filed makes it.
-async fn add_series(State(web): Shared, Json(body): Json<NewSeries>) -> Answer<i64> {
-    let title = layout::clean_name(&body.title).context("this cannot be a folder name")?;
+/// Add a series that has no folder yet. The first file filed makes it. One of
+/// which nothing ever came is taken up again.
+fn settle_series(web: &Web, new: &NewSeries) -> Result<i64, Failure> {
+    let title = layout::clean_name(&new.title).context("this cannot be a folder name")?;
     let store = &web.app.store;
-    if store
-        .all_series()?
-        .iter()
-        .any(|series| series.root_id == body.root_id && layout::same_series(&series.title, &title))
+    let entry = |meta: Option<&Meta>| meta.and_then(|meta| meta.anilist_id);
+    let wanted = entry(new.meta.as_ref());
+    let all = store.all_series()?;
+    let here = || all.iter().filter(|series| series.root_id == new.root_id);
+    let named = here().find(|series| layout::same_series(&series.title, &title));
+    if let Some(named) = named
+        && !store.is_bare(named.id)?
     {
         return Err(anyhow::anyhow!("{title} is in the library already").into());
     }
-    let id = store.add_series(body.root_id, &title, body.meta.as_ref(), now())?;
-    if let Some(address) = body.meta.and_then(|meta| meta.cover)
-        && let Ok((kind, bytes)) = web.app.anilist.cover(&address).await
+    let mut again = named.map(|series| series.id);
+    for series in here().filter(|series| wanted.is_some() && entry(series.meta.as_ref()) == wanted)
     {
-        store.set_cover(id, &kind, &bytes)?;
+        if again.is_none() && store.is_bare(series.id)? {
+            again = Some(series.id);
+        }
     }
-    Ok(Json(id))
+    let Some(id) = again else {
+        return Ok(store.add_series(new.root_id, &title, new.meta.as_ref(), now())?);
+    };
+    store.set_series_title(id, &title)?;
+    store.set_meta(id, new.meta.as_ref())?;
+    Ok(id)
+}
+
+async fn fetch_cover(web: &Web, id: i64, meta: Option<&Meta>) -> Result<(), Failure> {
+    if let Some(address) = meta.and_then(|meta| meta.cover.as_ref())
+        && let Ok((kind, bytes)) = web.app.anilist.cover(address).await
+    {
+        web.app.store.set_cover(id, &kind, &bytes)?;
+    }
+    Ok(())
 }
 
 /// Forget a series that never got a folder. One in Drive would only come back
@@ -628,11 +648,50 @@ async fn groups(State(web): Shared, Query(search): Query<Search>) -> Answer<Vec<
     Ok(Json(propose::groups(&entries, search.kind)))
 }
 
+/// The same for one entry of AniList, by the names it goes by.
+async fn entry_groups(
+    State(web): Shared,
+    Path(id): Path<u64>,
+    Json(names): Json<Vec<String>>,
+) -> Answer<Vec<Group>> {
+    let entries = discover::search_entry(&web.app, id, &names).await?;
+    Ok(Json(propose::groups(&entries, Kind::Anime)))
+}
+
 // One release, by hand
+
+/// Where files of a release go: to a series there is, or to a new one, which is
+/// only added once something is taken for it.
+#[derive(Deserialize)]
+struct Goal {
+    series_id: Option<i64>,
+    new: Option<NewSeries>,
+}
+
+impl Goal {
+    /// The series as it is, or as it would be.
+    fn series(&self, web: &Web) -> Result<Series, Failure> {
+        if let Some(id) = self.series_id {
+            return series(web, id);
+        }
+        let new = self.new.as_ref().context("say which series it is for")?;
+        let root = web.app.store.root(new.root_id)?;
+        let kind = root.ok_or_else(Failure::missing)?.kind;
+        Ok(Series {
+            id: 0,
+            root_id: new.root_id,
+            kind,
+            folder_uid: None,
+            title: new.title.clone(),
+            meta: new.meta.clone(),
+        })
+    }
+}
 
 #[derive(Deserialize)]
 struct Look {
-    series_id: i64,
+    #[serde(flatten)]
+    goal: Goal,
     source: String,
     title: Option<String>,
 }
@@ -675,7 +734,7 @@ async fn read_pack(
 }
 
 async fn look(State(web): Shared, Json(body): Json<Look>) -> Answer<Looked> {
-    let series = series(&web, body.series_id)?;
+    let series = body.goal.series(&web)?;
     let info = web.app.engine.inspect(&body.source).await?;
     let title = body.title.unwrap_or(info.name);
     let pack = read_pack(&web, &series, &title, &info.files).await?;
@@ -702,7 +761,8 @@ async fn look(State(web): Shared, Json(body): Json<Look>) -> Answer<Looked> {
 
 #[derive(Deserialize)]
 struct Take {
-    series_id: i64,
+    #[serde(flatten)]
+    goal: Goal,
     source: String,
     title: String,
     files: Vec<Taken>,
@@ -714,8 +774,9 @@ struct Taken {
     item: Item,
 }
 
+/// Queue the chosen files and tell which series they are for.
 async fn take(State(web): Shared, Json(body): Json<Take>) -> Answer<i64> {
-    let series = series(&web, body.series_id)?;
+    let mut series = body.goal.series(&web)?;
     let info = web.app.engine.inspect(&body.source).await?;
     let mut picks = Vec::new();
     for taken in &body.files {
@@ -738,14 +799,15 @@ async fn take(State(web): Shared, Json(body): Json<Take>) -> Answer<i64> {
     if picks.is_empty() {
         return Err(anyhow::anyhow!("choose at least one file").into());
     }
-    Ok(Json(queue_picks(
-        &web,
-        &series,
-        &body.source,
-        &body.title,
-        &info,
-        &picks,
-    )?))
+    let new = body.goal.new.filter(|_| body.goal.series_id.is_none());
+    if let Some(new) = &new {
+        series.id = settle_series(&web, new)?;
+    }
+    queue_picks(&web, &series, &body.source, &body.title, &info, &picks)?;
+    if let Some(new) = &new {
+        fetch_cover(&web, series.id, new.meta.as_ref()).await?;
+    }
+    Ok(Json(series.id))
 }
 
 fn queue_picks(
@@ -875,10 +937,21 @@ async fn titles(State(web): Shared, Query(search): Query<Search>) -> Answer<Vec<
     Ok(Json(known(&web, found)?))
 }
 
+#[derive(Serialize)]
+struct Placed {
+    #[serde(flatten)]
+    found: Found,
+    #[serde(flatten)]
+    place: Option<collection::Place>,
+}
+
 /// One entry, to start it from the collection.
-async fn title(State(web): Shared, Path(id): Path<u64>) -> Answer<Found> {
+async fn title(State(web): Shared, Path(id): Path<u64>) -> Answer<Placed> {
     needs_anilist(&web)?;
-    Ok(Json(web.app.anilist.by_id(id, Kind::Anime).await?))
+    Ok(Json(Placed {
+        found: web.app.anilist.by_id(id, Kind::Anime).await?,
+        place: collection::place_of(&web.app, id)?,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -1075,9 +1148,16 @@ async fn start(State(web): Shared, Json(body): Json<Start>) -> Answer<i64> {
         title: body.title,
         meta: body.meta,
     };
-    let Json(id) = add_series(State(web.clone()), Json(new)).await?;
+    let id = settle_series(&web, &new)?;
+    // Nothing came of an earlier try, and this one takes its place.
+    for follow in web.app.store.follows()? {
+        if follow.series_id == id {
+            web.app.store.remove_follow(follow.id)?;
+        }
+    }
     web.app.store.add_follow(id, &rule, now())?;
     web.app.feeds.due.notify_one();
+    fetch_cover(&web, id, new.meta.as_ref()).await?;
     Ok(Json(id))
 }
 

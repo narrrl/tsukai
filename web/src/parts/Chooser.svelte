@@ -3,17 +3,19 @@
   import { bytes, edition, item, ranges, when } from '../lib/format'
   import { go } from '../lib/route.svelte'
   import { Task } from '../lib/task.svelte'
-  import type { Group, Kind, Meta, Root, Version } from '../lib/types'
+  import type { Batch, Group, Kind, Meta, Place, Root, Version } from '../lib/types'
   import Say from './Say.svelte'
   import TakeForm from './TakeForm.svelte'
 
   /** From a title to a followed group, on one screen. */
-  let { title, meta, names, kind, roots, close }: {
+  let { title, meta, names, kind, roots, place, close }: {
     title: string
     meta: Meta | null
     names: string[]
     kind: Kind
     roots: Root[]
+    /** Where it stands in its show, when it comes from the collection. */
+    place?: Place
     close: () => void
   } = $props()
 
@@ -29,8 +31,8 @@
   /** `whole` takes one finished release instead of following. */
   let start = $state<'all' | 'next' | 'whole'>('all')
   let batch = $state<string>()
-  /** The new series, once a release for it is being looked into. */
-  let made = $state<number>()
+  /** Whether a release for it is being looked into. Nothing is added yet. */
+  let looks = $state(false)
   const looking = new Task()
   const following = new Task()
 
@@ -40,26 +42,35 @@
   const items = $derived((version?.items ?? []).filter((one) => !season || !one.startsWith('s') || Number(one.match(/^s(\d+)e/)?.[1]) === season))
   const last = $derived(items.at(-1))
 
+  /** One that is over is wanted whole, and best as one release. */
+  const over = $derived(meta?.status === 'FINISHED')
+  const fits = (one: Batch) => !!place?.season && one.seasons.includes(place.season)
   function pick(one: Group) {
     picked = one.name
-    choose(one.versions, 0)
+    const whole = over ? [one.versions.findIndex((own) => own.batches.some(fits)), one.versions.findIndex((own) => own.batches.length)] : []
+    choose(one.versions, whole.find((at) => at >= 0) ?? 0)
   }
   function choose(versions: Version[], at: number) {
     const one = versions[at]
     chosen = at
-    batch = one.batches[0]?.source
-    start = !one.items.length && batch ? 'whole' : 'all'
-    season = Number(one.items.at(-1)?.match(/^s(\d+)e/)?.[1] ?? 0) || null
+    batch = (one.batches.find(fits) ?? one.batches[0])?.source
+    start = batch && (over || !one.items.length) ? 'whole' : 'all'
+    const there = new Set(one.items.map((own) => Number(own.match(/^s(\d+)e/)?.[1] ?? 0)).filter(Boolean))
+    // Which of several an entry is, only a person can tell when the show does not.
+    season = place?.season && there.has(place.season) ? place.season : there.size > 1 && meta ? null : ([...there].at(-1) ?? null)
   }
   looking.run(async () => {
     // Groups release under one of its names; the first with an answer will do.
     let found: Group[] = []
-    for (const words of [...new Set([title, ...names, ...(meta?.titles ?? [])])].slice(0, 5)) {
+    const all = [...new Set([title, ...names])]
+    if (place && meta?.anilist_id) found = await post<Group[]>(`/titles/${meta.anilist_id}/groups`, all)
+    else for (const words of [...new Set([title, ...names, ...(meta?.titles ?? [])])].slice(0, 5)) {
       found = await get<Group[]>(`/groups?kind=${kind}&query=${encodeURIComponent(words)}`)
       if (found.length) break
     }
     groups = found
-    if (found.length) pick(found[0])
+    const whole = over && (found.find((one) => one.batches.some(fits)) ?? found.find((one) => one.batches.length))
+    if (found.length) pick(whole || found[0])
   })
   const release = $derived(version?.batches.find((one) => one.source === batch))
   const holds = (one: { items: string[]; batches: { size: number | null }[] }) => [
@@ -68,19 +79,19 @@
   ].filter(Boolean).join(', ')
   const follow = () => following.run(async () => {
     if (start === 'whole') {
-      made = await post<number>('/series', { root_id: root, title: folder, meta })
+      looks = true
       return
     }
     const next = Number(last?.match(/(\d+)(?:\.\d+)?$/)?.[1] ?? 0) + 1
     const id = await post<number>('/start', {
       root_id: root, title: folder, meta, group: picked, height: version?.height ?? null, edition: version?.edition, season, names: group?.names ?? [],
-      from: start === 'next' ? next : null,
+      from: start === 'next' ? next : place?.before && season === place.season ? place.before + 1 : null,
     })
     go(`/series/${id}`)
   })
 </script>
 
-<button class="link" onclick={close}>Back</button>
+<button class="link" onclick={() => (looks ? (looks = false) : close())}>Back</button>
 <div class="head">
   {#if meta?.cover}<img src={meta.cover} alt="" />{/if}
   <div class="grow">
@@ -89,9 +100,10 @@
   </div>
 </div>
 
-{#if made && release}
+{#if looks && release}
   <h2>What should be downloaded?</h2>
-  <TakeForm series={made} {release} taken={async () => go(`/series/${made}`)} />
+  <p class="soft small name">{release.title}</p>
+  <TakeForm series={{ root_id: root, title: folder, meta }} {release} wanted={place?.wanted} taken={async (id) => go(`/series/${id}`)} />
 {:else}
 <h2>Who should it come from?</h2>
 {#if looking.busy}<p class="soft">Asking your sources…</p>{/if}
@@ -147,7 +159,7 @@
           <label class="wide"><span>Release</span><select bind:value={batch}>{#each version?.batches ?? [] as one (one.source)}<option value={one.source}>{[one.title, bytes(one.size), one.seeders != null && `${one.seeders} seeders`].filter(Boolean).join(', ')}</option>{/each}</select></label>
         {/if}
         {#if start !== 'whole' && kind === 'anime' && seasons.length > 1}
-          <label><span>Season</span><select bind:value={season}>{#each seasons as one (one)}<option value={one}>{one}</option>{/each}</select></label>
+          <label><span>Season</span><select bind:value={season} required>{#if !season}<option value={null} disabled>Which one is it?</option>{/if}{#each seasons as one (one)}<option value={one}>{one}</option>{/each}</select></label>
         {/if}
         <label><span>Folder name</span><input bind:value={folder} required /></label>
         {#if roots.length > 1}
@@ -155,7 +167,7 @@
         {/if}
       </div>
       <div class="row go">
-        <button class="main" disabled={following.busy}>{following.busy ? 'Setting it up…' : start === 'whole' ? 'Choose its files' : `Follow ${group.name}`}</button>
+        <button class="main" disabled={following.busy || (start !== 'whole' && kind === 'anime' && seasons.length > 1 && !season)}>{following.busy ? 'Setting it up…' : start === 'whole' ? 'Choose its files' : `Follow ${group.name}`}</button>
         <Say task={following} />
       </div>
     </form>

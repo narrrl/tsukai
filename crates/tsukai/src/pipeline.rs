@@ -471,5 +471,7 @@ pub async fn cancel(app: &App, id: i64) -> Result<()> {
     let job = app.store.job(id)?.context("no such job")?;
     app.engine.remove(&job.info_hash).await?;
     app.store.set_job(id, JobState::Cancelled, now())?;
+    // A series that was only added for this is not in the library.
+    app.store.forget_bare()?;
     Ok(())
 }

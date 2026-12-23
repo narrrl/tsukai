@@ -2,15 +2,19 @@
   import { post } from '../lib/api'
   import { bytes, item } from '../lib/format'
   import { Task } from '../lib/task.svelte'
-  import type { Looked } from '../lib/types'
+  import type { Looked, NewSeries } from '../lib/types'
   import Say from './Say.svelte'
 
   /** Choose files of one release. Without `release`, its address is asked for. */
-  let { series, release, taken }: {
-    series: number
+  let { series, release, taken, wanted = [] }: {
+    /** One there is, or one to add with the first download. */
+    series: number | NewSeries
     release?: { source: string; title: string }
-    taken: () => Promise<void>
+    taken: (series: number) => Promise<void>
+    /** What it is about, when a release may hold more than that. */
+    wanted?: string[]
   } = $props()
+  const goal = $derived(typeof series === 'number' ? { series_id: series } : { new: series })
 
   type File = Looked['files'][number]
 
@@ -57,18 +61,19 @@
   const look = () =>
     task.run(async () => {
       looked = undefined
-      const found = await post<Looked>('/look', { series_id: series, source, title: release?.title })
+      const found = await post<Looked>('/look', { ...goal, source, title: release?.title })
       seasons = found.parts.map((part) => part.season)
       looked = found
-      chosen = fresh(found.files)
+      const about = found.files.filter((file) => wanted.includes(read(file) ?? ''))
+      chosen = fresh(about.length ? about : found.files)
     })
   const take = () =>
     task.run(async () => {
       if (!looked) return
-      await post('/take', { series_id: series, source, title: looked.title, files: picked.map((file) => ({ index: file.index, item: read(file) })) })
+      const into = await post<number>('/take', { ...goal, source, title: looked.title, files: picked.map((file) => ({ index: file.index, item: read(file) })) })
       looked = undefined
       pasted = ''
-      await taken()
+      await taken(into)
       return 'In the queue.'
     })
   function toggle(files: File[], on: boolean) {

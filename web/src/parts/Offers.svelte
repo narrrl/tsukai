@@ -23,6 +23,8 @@
   let words = $state('')
   let got = $state<string[]>([])
   let all = $state(false)
+  /** Whether releases that say they are of another season are listed too. */
+  let wide = $state(false)
   const task = new Task()
 
   const search = () => task.run(async () => {
@@ -43,10 +45,11 @@
   /** Whether a release of several may hold something missing. */
   const lacking = $derived(new Set(missing.map((item) => Number(item.match(/^s(\d+)e/)?.[1]))))
   const fits = (offer: Offer) => !offer.seasons.length || offer.seasons.some((season) => lacking.has(season))
+  const aside = $derived(only && !wide ? (offers ?? []).filter((offer) => offer.batch && !fits(offer)).length : 0)
   const shown = $derived(
     (offers ?? [])
       .filter((offer) => all || !offer.owned)
-      .filter((offer) => !only || (offer.batch ? fits(offer) : missing.includes(offer.item ?? '')))
+      .filter((offer) => !only || (offer.batch ? wide || fits(offer) : missing.includes(offer.item ?? '')))
       .sort((a, b) => Number(same(b)) - Number(same(a)) || (only ? Number(b.seasons.length > 0) - Number(a.seasons.length > 0) || (b.seeders ?? 0) - (a.seeders ?? 0) : 0) || (b.published ?? 0) - (a.published ?? 0)),
   )
   const version = (offer: Offer) => edition(offer.edition, offer.height)
@@ -119,6 +122,7 @@
       </li>
     {:else}<li class="soft">{offers.length && !only ? 'The library has all of it.' : 'Nothing was found. Try other words.'}</li>{/each}
   </ul>
+  {#if aside}<p class="small"><button class="link" onclick={() => (wide = true)}>Show {aside} {aside === 1 ? 'release' : 'releases'} that {aside === 1 ? 'says it is' : 'say they are'} of another season</button> <span class="soft">Groups do not always count seasons like AniList.</span></p>{/if}
 {/if}
 <details>
   <summary>Paste a torrent address or magnet link</summary>

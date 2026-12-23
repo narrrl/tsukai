@@ -187,7 +187,7 @@ static CHECKED_GROUP: LazyLock<Regex> = LazyLock::new(|| {
 /// `Seasons 01-02`, `Season 1 + 2`, `S1+S2`, `S01-S04`. Not `Season 2 - 11`,
 /// which is an episode.
 static SEVERAL_SEASONS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:seasons\s?\d|s(?:eason)?\s?\d{1,2}(?:\s?[+&~,]\s?|-)(?:s(?:eason)?\s?)?\d{1,2}\b)")
+    Regex::new(r"(?i)\b(?:seasons\s?\d{1,2}(?:\s?[+&~,-]\s?\d{1,2})?|s(?:eason)?\s?\d{1,2}(?:\s?[+&~,]\s?|-)(?:s(?:eason)?\s?)?\d{1,2}\b)")
         .unwrap()
 });
 static BATCH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bbatch\b").unwrap());
@@ -1016,6 +1016,7 @@ mod tests {
         for (title, seasons) in [
             ("[Oak] Harbor S2 (01-24) (1080p) [Batch]", &[2][..]),
             ("[Oak] Harbor (Season 1-3) [1080p]", &[1, 2, 3]),
+            ("[Oak] Harbor (Seasons 01-03) [1080p]", &[1, 2, 3]),
             ("[Oak] Harbor S01+S02 [BD]", &[1, 2]),
             ("[Oak] Harbor (Complete Series) [BD]", &[]),
         ] {

@@ -8,10 +8,10 @@ use serde::{Deserialize, Serialize};
 use tsukai_core::arrange::{self, Into, Layout, Move, Plan};
 use tsukai_core::follow::Rule;
 use tsukai_core::layout;
-use tsukai_core::pack::Season;
-use tsukai_core::release::{Item, Kind};
+use tsukai_core::pack::{self, Season};
+use tsukai_core::release::{Item, Kind, Release, stated_seasons};
 use tsukai_core::store::{FileState, Follow, LibraryFile, Series};
-use tsukai_core::story::{self, Entry, Role, Shelf, Story};
+use tsukai_core::story::{self, Entry, Part, Role, Shelf, Story};
 
 use crate::app::{App, now};
 use crate::{anilist, numbering, propose, upkeep};
@@ -303,8 +303,103 @@ pub struct Told {
     files: HashMap<String, Listed>,
     /// The group most of its files are from.
     group: Option<String>,
-    /// The folder downloads for the run go to, by entry.
+    /// The folder downloads for the run go to, by entry. A season that is still
+    /// to get a series of its own has none.
     into: HashMap<u64, i64>,
+    /// Seasons with something on its way.
+    coming: BTreeSet<u64>,
+}
+
+/// Where an entry stands in its show, for finding the right releases of it.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Place {
+    /// The season it is, counted from the first of its show.
+    season: Option<u32>,
+    /// Episodes of that season before its first.
+    before: u32,
+    /// What of it is out and not here, as releases number it.
+    wanted: Vec<Item>,
+    /// How many it has, when that is known.
+    #[serde(skip)]
+    count: Option<u32>,
+    /// What the show is called, whichever season it is.
+    #[serde(skip)]
+    show: Vec<String>,
+}
+
+impl Place {
+    /// What to search for besides the entry's own names. Groups mostly write
+    /// the name of the show and the number of the season.
+    pub fn searches(&self) -> Vec<String> {
+        let Some(season) = self.season else {
+            return Vec::new();
+        };
+        let mut names: Vec<&String> = Vec::new();
+        for name in &self.show {
+            // Every word is looked for, so the shorter name finds the longer.
+            let known = names.iter().any(|own| {
+                let own = std::slice::from_ref(*own);
+                layout::same_series(&own[0], name) || pack::is_sequel(name, own)
+            });
+            if !known {
+                names.push(name);
+            }
+        }
+        let names = names.into_iter().take(2);
+        names
+            .flat_map(|name| {
+                [
+                    format!("{name} Season {season}"),
+                    format!("{name} S{season:02}"),
+                ]
+            })
+            .collect()
+    }
+
+    /// Whether a release under the name of the show holds any of this entry.
+    pub fn is_in(&self, title: &str) -> bool {
+        let release = Release::parse(title, Kind::Anime);
+        let named = release.aliases.iter().any(|alias| {
+            let same = |own: &String| layout::same_series(own, &alias.title);
+            self.show.iter().any(same) || pack::is_sequel(&alias.title, &self.show)
+        });
+        let Some(season) = self.season.filter(|_| named) else {
+            return false;
+        };
+        match propose::stated_item(title, &release, Kind::Anime) {
+            Some(Item::Episode {
+                season: own,
+                number,
+            }) => {
+                let last = self.count.map_or(u32::MAX, |count| self.before + count);
+                own == season && (self.before + 1..=last).contains(&number)
+            }
+            _ => stated_seasons(title, &release).contains(&season),
+        }
+    }
+}
+
+pub fn place_of(app: &App, id: u64) -> Result<Option<Place>> {
+    let (stories, _) = tell(app)?;
+    for story in stories {
+        let part = |part: &&Part| part.id == id && part.role == Role::Season;
+        let Some(part) = story.parts.iter().find(part) else {
+            continue;
+        };
+        let first = story.parts.iter().find(|own| own.line == part.line);
+        let titles = first.iter().flat_map(|first| &first.titles);
+        return Ok(Some(Place {
+            season: part.season,
+            before: part.before,
+            wanted: part.wanted.clone(),
+            count: part.count,
+            show: std::iter::once(&story.title)
+                .chain(titles)
+                .cloned()
+                .collect(),
+        }));
+    }
+    Ok(None)
 }
 
 #[derive(Debug, Serialize)]
@@ -336,6 +431,19 @@ pub fn collection(app: &App) -> Result<Collection> {
     let choices: Choices = app.store.setting(Choices::KEY)?.unwrap_or_default();
     let (stories, shelves) = tell(app)?;
     let follows = app.store.follows()?;
+    // What was begun and given up again leaves a name, which is no place yet.
+    let mut bare = BTreeSet::new();
+    let mut fetched: HashMap<i64, BTreeSet<Item>> = HashMap::new();
+    for shelf in &shelves {
+        let id = shelf.series.id;
+        if app.store.is_bare(id)? {
+            bare.insert(id);
+        }
+        let here: BTreeSet<&Item> = shelf.files.iter().filter_map(|f| f.item.as_ref()).collect();
+        let mut all = app.store.library(id)?;
+        all.retain(|item, _| !here.contains(item));
+        fetched.insert(id, all.into_keys().collect());
+    }
     let told: BTreeSet<i64> = stories
         .iter()
         .flat_map(|story| story.series.iter().copied())
@@ -408,7 +516,7 @@ pub fn collection(app: &App) -> Result<Collection> {
                 .filter(|(_, file)| named.contains(&file.uid))
                 .map(|(series, file)| (file.uid.clone(), list(series, file)))
                 .collect();
-            let into = story
+            let into: HashMap<u64, i64> = story
                 .parts
                 .iter()
                 .filter(|part| part.role == Role::Season)
@@ -416,7 +524,8 @@ pub fn collection(app: &App) -> Result<Collection> {
                     let matched = |id: u64| {
                         let mut own = own.clone();
                         let shelf = own.find(|shelf| {
-                            shelf.series.meta.as_ref().and_then(|meta| meta.anilist_id) == Some(id)
+                            anilist_id(&shelf.series) == Some(id)
+                                && !bare.contains(&shelf.series.id)
                         });
                         shelf.map(|shelf| shelf.series.id)
                     };
@@ -434,7 +543,27 @@ pub fn collection(app: &App) -> Result<Collection> {
                     Some((part.id, home?))
                 })
                 .collect();
+            let coming = story
+                .parts
+                .iter()
+                .filter(|part| {
+                    let Some(home) = into.get(&part.id) else {
+                        return false;
+                    };
+                    let coming = &fetched[home];
+                    // On its own, whatever comes is of it, however it is numbered.
+                    let alone = own.clone().any(|shelf| {
+                        shelf.series.id == *home
+                            && shelf.files.is_empty()
+                            && anilist_id(&shelf.series) == Some(part.id)
+                    });
+                    (alone && !coming.is_empty())
+                        || part.wanted.iter().any(|item| coming.contains(item))
+                })
+                .map(|part| part.id)
+                .collect();
             Told {
+                coming,
                 unclear: is_unclear(&story),
                 group: propose::usual(files().filter_map(|(_, file)| file.group.clone())),
                 layout,

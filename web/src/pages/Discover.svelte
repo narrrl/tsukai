@@ -3,7 +3,7 @@
   import { ranges, when } from '../lib/format'
   import { go } from '../lib/route.svelte'
   import { Task } from '../lib/task.svelte'
-  import type { Found, Kind, Latest, Meta, Root, Settings } from '../lib/types'
+  import type { Found, Kind, Latest, Meta, Place, Root, Settings } from '../lib/types'
   import Choices from '../parts/Choices.svelte'
   import Chooser from '../parts/Chooser.svelte'
   import Say from '../parts/Say.svelte'
@@ -20,7 +20,7 @@
   let searched = $state<Found[]>()
   let current = $state<Found[]>()
   let latest = $state<Latest[]>()
-  let chosen = $state<{ title: string; meta: Meta | null; names: string[] }>()
+  let chosen = $state<{ title: string; meta: Meta | null; names: string[]; place?: Place }>()
 
   const loading = new Task()
   const listing = new Task()
@@ -31,9 +31,9 @@
     if (roots.length && !roots.some((root) => root.kind === 'anime')) kind = 'manga'
     if (!settings.anilist) view = 'latest'
     if (entry) {
-      const found = await get<Found>(`/titles/${entry}`)
+      const found = await get<Found & Place>(`/titles/${entry}`)
       kind = 'anime'
-      choose(found.title, found.meta, found.meta.titles)
+      choose(found.title, found.meta, found.meta.titles, found)
     }
   })
   const homes = $derived((roots ?? []).filter((root) => root.kind === kind))
@@ -65,8 +65,8 @@
     if (!settings?.anilist) return choose(title, null, [])
     searched = await get<Found[]>(`/titles?kind=${kind}&query=${encodeURIComponent(title)}`)
   })
-  function choose(title: string, meta: Meta | null, names: string[]) {
-    chosen = { title, meta, names }
+  function choose(title: string, meta: Meta | null, names: string[], place?: Place) {
+    chosen = { title, meta, names, place }
     scrollTo(0, 0)
   }
   const open = (one: Found) => (one.series ? go(`/series/${one.series}`) : choose(one.title, one.meta, one.meta.titles))
@@ -102,7 +102,7 @@
   <h1>Discover</h1>
   <p>Choose a library folder under <a href="/settings">Settings</a> first.</p>
 {:else if chosen}
-  {#key chosen}<Chooser {...chosen} {kind} roots={homes} close={() => (chosen = undefined)} />{/key}
+  {#key chosen}<Chooser {...chosen} {kind} roots={homes} close={() => (entry ? go('/collection') : (chosen = undefined))} />{/key}
 {:else if roots && settings}
   <div class="row spread">
     <h1>Discover</h1>

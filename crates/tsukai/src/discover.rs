@@ -17,6 +17,7 @@ use tsukai_core::{layout, pack};
 use tsukai_engine::FeedEntry;
 
 use crate::app::{App, now};
+use crate::collection;
 use crate::config::Source;
 use crate::propose::{self, search_address};
 use crate::watch;
@@ -102,6 +103,29 @@ pub async fn search(app: &App, kind: Kind, words: &str) -> Result<Vec<FeedEntry>
         Some(e) if !answered => Err(e),
         _ => Ok(entries),
     }
+}
+
+/// Everything the sources have of one AniList entry: what goes by its own name,
+/// and what goes by the name of its show and the number of the season.
+pub async fn search_entry(app: &App, id: u64, names: &[String]) -> Result<Vec<FeedEntry>> {
+    let mut found = Vec::new();
+    for name in names.iter().take(3) {
+        found = search(app, Kind::Anime, name).await?;
+        if !found.is_empty() {
+            break;
+        }
+    }
+    if let Some(place) = collection::place_of(app, id)? {
+        for words in place.searches() {
+            for entry in search(app, Kind::Anime, &words).await? {
+                let new = !found.iter().any(|own| own.source == entry.source);
+                if new && place.is_in(&entry.title) {
+                    found.push(entry);
+                }
+            }
+        }
+    }
+    Ok(found)
 }
 
 // Sources

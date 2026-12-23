@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use tsukai_core::store::Meta;
+use tsukai_core::store::{FileState, JobFile, Meta};
 use tsukai_core::story::{Link, Relation};
 use tsukai_drive::Drive;
 use tsukai_drive::fake::FakeDrive;
@@ -198,6 +198,93 @@ async fn only_what_was_looked_at_is_done() {
     assert!(paths.contains(&"Harbor/Season 02/[Oak] Harbor - S02E01.mkv".into()));
     assert!(paths.contains(&"Harbor Season 2/[Oak] Harbor - S02E02.mkv".into()));
     assert!(case.drive.trashed().is_empty());
+}
+
+/// A download given up again leaves the season to be found like any other.
+#[tokio::test]
+async fn a_season_that_was_given_up_has_no_place_yet() {
+    let case = harbor().await;
+    lay_out(&case, Layout::Entries);
+    let store = &case.app.store;
+    let third = entry(3, "Harbor Dawn", 2, None);
+    store
+        .put_entry(&entry(2, "Harbor Season 2", 3, Some(3)), now())
+        .unwrap();
+    store.put_entry(&third, now()).unwrap();
+    let root = store.roots().unwrap()[0].id;
+    let id = store
+        .add_series(root, "Harbor Dawn", Some(&third.meta), 1)
+        .unwrap();
+    let place = place_of(&case.app, 3).unwrap().unwrap();
+    assert_eq!((place.season, place.before), (Some(3), 0));
+    assert_eq!(place.wanted.len(), 2);
+
+    let told = |case: &Case| {
+        let story = collection(&case.app).unwrap().stories.remove(0);
+        (story.into.get(&3).copied(), story.coming.contains(&3))
+    };
+    assert_eq!(told(&case), (None, false));
+
+    // The release counts the season as its own first.
+    let file = JobFile {
+        index: 0,
+        series_id: id,
+        follow_id: None,
+        path: "Harbor Dawn - 01.mkv".into(),
+        size: 1,
+        item: "s01e01".parse().unwrap(),
+        version: 1,
+        companion: false,
+        replace_chapters: false,
+        rule: Rule::default(),
+        state: FileState::Wanted,
+        node_uid: None,
+        error: None,
+    };
+    let (job, _) = store.queue("ab", "x", "Harbor Dawn", &[file], 1).unwrap();
+    assert_eq!(told(&case), (Some(id), true));
+    crate::pipeline::cancel(&case.app, job).await.unwrap();
+    assert_eq!(told(&case), (None, false));
+    assert!(case.app.store.series(id).unwrap().is_none());
+}
+
+/// AniList calls it `Season 2 Part 2`, and nobody else does.
+#[test]
+fn half_a_season_is_found_by_the_name_of_its_show() {
+    let place = Place {
+        season: Some(2),
+        before: 12,
+        count: Some(12),
+        wanted: Vec::new(),
+        show: ["Harbor", "Harbor: Low Tide", "Minato"]
+            .map(String::from)
+            .into(),
+    };
+    assert_eq!(
+        place.searches(),
+        [
+            "Harbor Season 2",
+            "Harbor S02",
+            "Minato Season 2",
+            "Minato S02"
+        ]
+    );
+    for title in [
+        "[Oak] Harbor (Season 2) [1080p] (Batch)",
+        "[Oak] Harbor (Seasons 1-3) [1080p]",
+        "[Oak] Harbor Low Tide - S02E13 [1080p]",
+        "[Oak] Minato - S02E24 [1080p]",
+    ] {
+        assert!(place.is_in(title), "{title}");
+    }
+    for title in [
+        "[Oak] Harbor (Season 3) [1080p] (Batch)",
+        "[Oak] Harbor - S02E12 [1080p]",
+        "[Oak] Harbor - S02E25 [1080p]",
+        "[Oak] Paper Lanterns (Season 2) [1080p] (Batch)",
+    ] {
+        assert!(!place.is_in(title), "{title}");
+    }
 }
 
 #[tokio::test]

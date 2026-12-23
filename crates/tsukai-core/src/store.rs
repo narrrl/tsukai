@@ -271,6 +271,12 @@ fn root(row: &Row<'_>) -> rusqlite::Result<Root> {
     })
 }
 
+/// A series `s` that is only a name.
+const BARE: &str = "s.folder_uid IS NULL
+     AND NOT EXISTS (SELECT 1 FROM files WHERE series_id = s.id)
+     AND NOT EXISTS (SELECT 1 FROM job_files f JOIN jobs j ON j.id = f.job_id
+                     WHERE f.series_id = s.id AND j.state NOT IN ('cancelled', 'cleaned'))";
+
 const SERIES: &str = "SELECT s.id, s.root_id, r.kind, s.folder_uid, s.title, s.meta \
                       FROM series s JOIN roots r ON r.id = s.root_id";
 
@@ -612,6 +618,29 @@ impl Store {
 
     pub fn remove_series(&self, id: i64) -> Result<()> {
         self.run("DELETE FROM series WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// Whether nothing ever came of a series: no folder, no file, and nothing on
+    /// its way.
+    pub fn is_bare(&self, id: i64) -> Result<bool> {
+        let found = self.one(
+            &format!("SELECT 1 FROM series s WHERE s.id = ?1 AND {BARE}"),
+            [id],
+            |_| Ok(()),
+        )?;
+        Ok(found.is_some())
+    }
+
+    /// Forget the series nothing came of, unless they are followed.
+    pub fn forget_bare(&self) -> Result<()> {
+        self.run(
+            &format!(
+                "DELETE FROM series AS s WHERE {BARE}
+                 AND NOT EXISTS (SELECT 1 FROM follows WHERE series_id = s.id)"
+            ),
+            [],
+        )?;
         Ok(())
     }
 

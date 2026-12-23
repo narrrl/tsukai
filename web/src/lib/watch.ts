@@ -34,14 +34,15 @@ export function span(past: NonNullable<Errand['past']>): string {
 
 /** What a watch looks for, in one line. */
 export function wants(rule: Errand): string {
-  return [
+  const text = [
     rule.words && `“${rule.words}”`,
     rule.pattern && `fitting ${rule.pattern}`,
     rule.uploader && `by ${rule.uploader}`,
     rule.excluded.length && `without ${rule.excluded.join(', ')}`,
     rule.min_size && `at least ${bytes(rule.min_size)}`,
     rule.max_size && `at most ${bytes(rule.max_size)}`,
-  ].filter(Boolean).join(', ') || 'Everything'
+  ].filter(Boolean).join(', ') || 'everything'
+  return text.charAt(0).toUpperCase() + text.slice(1)
 }
 
 export { date }

@@ -2123,7 +2123,8 @@ mod watches {
         case.errand(&rule());
         case.tool(101);
         let settings = Settings {
-            min_free_bytes: u64::MAX,
+            // All but three bytes, and the file has four.
+            min_free_bytes: crate::app::disk_size(&case.app.downloads).unwrap() - 3,
             ..case.app.settings().unwrap()
         };
         case.app
@@ -2133,6 +2134,31 @@ mod watches {
         case.watch().await;
         assert_eq!(case.states(), [JobState::Held]);
         assert!(case.tools().is_empty());
+    }
+
+    #[tokio::test]
+    async fn what_other_downloads_still_need_is_kept_free() {
+        let case = Case::new(Kind::Other);
+        case.engine.state.lock().unshared = true;
+        case.errand(&rule());
+        case.tool(101);
+        case.tool(102);
+        case.round().await;
+        case.work().await;
+        let jobs = case.app.store.open_jobs().unwrap();
+        let states = case.engine.torrents().await.unwrap().into_iter();
+        let mut states: HashMap<_, _> = states.map(|one| (one.info_hash.clone(), one)).collect();
+        let needed = |jobs: &[tsukai_core::store::Job], states: &HashMap<_, _>| {
+            pipeline::still_coming(jobs, states, jobs[0].id)
+        };
+        assert_eq!(needed(&jobs, &states), 4);
+        states.get_mut(&jobs[1].info_hash).unwrap().done = 3;
+        assert_eq!(needed(&jobs, &states), 1);
+        // One nobody shares does not hold the disk for itself.
+        states.get_mut(&jobs[1].info_hash).unwrap().done = 0;
+        case.app.store.job_unshared_told(jobs[1].id).unwrap();
+        let jobs = case.app.store.open_jobs().unwrap();
+        assert_eq!(needed(&jobs, &states), 0);
     }
 
     #[tokio::test]

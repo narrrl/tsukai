@@ -22,6 +22,7 @@ It runs headless on a small server with Docker, and fills the libraries that Pro
 - **Keeps versions apart.** When a group has a show from the stream and from the disc, or with a dub and without, you pick one, and nothing of the other is mixed in.
 - **Notices wrong numbers.** A season opener released as `S03E49`, counted on from the seasons before, is filed as `S03E01`. A number the season cannot have is not taken.
 - **Keeps your library in order.** It shows what you have and what is missing, starts new series, takes single releases by hand, and tidies up, renames and merges.
+- **Takes anything else as well.** A third library holds folders you name. Add magnets and torrents by hand, or paste the address of a site and watch it by words, a pattern or an uploader, from now on or back in time. See [docs/watches.md](docs/watches.md).
 - **Never deletes from Drive.** The most that happens to a file is Drive's trash. A corrected release becomes a new revision of the same file.
 - **Asks when it matters.** When a volume covers chapters you have, you decide whether it replaces them.
 - **Seeds as you like:** to a ratio or for a time, while there is disk space, or not at all.

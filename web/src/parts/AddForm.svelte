@@ -75,19 +75,17 @@
 </script>
 
 <form onsubmit={(event) => { event.preventDefault(); begin() }}>
-  <div class="fields">
-    {#if !series}<Into bind:value={into} {folders} />{/if}
-    <label class="wide">
-      <span>Magnet links, or addresses of torrents or their pages, one to a line</span>
-      <textarea rows="3" bind:value={pasted} required={!files.length} disabled={task.busy} oninput={() => (looked = undefined)}></textarea>
-    </label>
-  </div>
+  {#if !series}<div class="fields"><Into bind:value={into} {folders} /></div>{/if}
+  <label>
+    <span>Magnet links, or addresses of torrents or their pages, one to a line</span>
+    <textarea rows="3" bind:value={pasted} required={!files.length} disabled={task.busy} oninput={() => (looked = undefined)}></textarea>
+  </label>
   {#if files.length}
     <ul class="list small">{#each files as file (file.source)}<li class="row spread"><span class="name">{file.name}</span><button type="button" class="link" onclick={() => { files = files.filter((one) => one !== file); looked = undefined }}>Leave out</button></li>{/each}</ul>
   {/if}
   <div class="row last">
     <button class={{ main: !looked }} disabled={task.busy || !sources.length}>{task.busy && !looked ? (sources.length > 1 ? `Adding, ${done} done…` : 'Reading…') : sources.length > 1 ? `Download all ${sources.length}` : 'Show files'}</button>
-    <label class="row">or <input type="file" multiple accept=".torrent,application/x-bittorrent" disabled={task.busy} onchange={open} /></label>
+    <label class="file">or <input type="file" multiple accept=".torrent,application/x-bittorrent" disabled={task.busy} onchange={open} /></label>
   </div>
 </form>
 <Say {task} />
@@ -113,6 +111,8 @@
 
 <style>
   .last { margin-top: 0.8rem; }
+  .fields { margin-bottom: 0.8rem; }
+  .file { display: flex; align-items: center; gap: 0.5rem; }
   .files { max-height: 24rem; overflow-y: auto; margin-top: 0.4rem; }
   textarea { resize: vertical; }
 </style>

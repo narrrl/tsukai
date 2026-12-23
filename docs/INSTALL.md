@@ -40,7 +40,7 @@ docker compose logs app | grep "Setup code"
 Open http://127.0.0.1:8486, enter the code and choose a password. Then, under Settings:
 
 1. Sign in to Proton.
-2. Add your library folders. Each folder directly inside one is a series.
+2. Add your library folders. Each folder directly inside one is a series, or in a library for anything else, whatever you [put into it](watches.md).
 3. Add the sources you want to search, by pasting the address of a site. None is set up for you.
 
 Then open Library and choose *Follow your library*.

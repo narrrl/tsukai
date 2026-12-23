@@ -138,7 +138,11 @@ fn series_of(job: &Job) -> Option<i64> {
 
 /// What the other downloads still need on the disk. One nobody shares may
 /// never come and is not waited for.
-fn still_coming(jobs: &[Job], torrents: &HashMap<String, TorrentStatus>, except: i64) -> u64 {
+pub(crate) fn still_coming(
+    jobs: &[Job],
+    torrents: &HashMap<String, TorrentStatus>,
+    except: i64,
+) -> u64 {
     jobs.iter()
         .filter(|job| job.id != except && job.state == JobState::Downloading)
         .map(|job| {
@@ -175,7 +179,9 @@ async fn start(
         .map(|file| file.size)
         .sum();
     let min_free = app.settings()?.min_free_bytes;
-    if disk_size(&app.downloads)? < coming.saturating_add(min_free) {
+    // With less than `min_free` in all, it is the setting that needs a look.
+    let room = disk_size(&app.downloads)?.saturating_sub(min_free);
+    if room > 0 && coming > room {
         let why = "it is larger than the disk for downloads has room for";
         app.store.hold_job(job.id, why, now())?;
         let text = format!("{} is not downloaded: {why}.", job.title);

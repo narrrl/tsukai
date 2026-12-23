@@ -15,7 +15,7 @@ pub struct Place {
 }
 
 /// Which folder of a series.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Shelf {
     /// The series folder itself.
     Series,
@@ -23,6 +23,8 @@ pub enum Shelf {
     Season(u32),
     /// What is not part of the run, which Proton Stream lists apart.
     Extras,
+    /// The folders a file of anything else lies in, as `Harbor/disc 1`.
+    Within(String),
 }
 
 pub const EXTRAS: &str = "Extras";
@@ -85,6 +87,17 @@ pub fn clean_name(name: &str) -> Option<String> {
 /// would take it for the same episode or chapter there. When they would not,
 /// such as episode 60 of a third season, it is named after what it is.
 pub fn place(rule: &Rule, series: &str, item: &Item, release_name: &str) -> Option<Place> {
+    // Settled when it was queued.
+    if let Item::File(path) = item {
+        let (shelf, name) = match path.rsplit_once('/') {
+            Some((folders, name)) => (Shelf::Within(folders.to_owned()), name),
+            None => (Shelf::Series, path.as_str()),
+        };
+        return Some(Place {
+            shelf,
+            name: clean_name(name)?,
+        });
+    }
     let original = clean_name(release_name)?;
     // Its name is all that says what it is.
     if let Item::Extra(_) = item {
@@ -116,7 +129,7 @@ pub fn place(rule: &Rule, series: &str, item: &Item, release_name: &str) -> Opti
         .group
         .as_deref()
         .map(|group| match rule.kind {
-            Kind::Anime => format!(" [{group}]"),
+            Kind::Anime | Kind::Other => format!(" [{group}]"),
             Kind::Manga => format!(" ({group})"),
         })
         .unwrap_or_default();
@@ -127,7 +140,7 @@ pub fn place(rule: &Rule, series: &str, item: &Item, release_name: &str) -> Opti
         }
         Item::Chapter(number) => format!("{series} - c{number:0>3}{group}.{ext}"),
         Item::Volume(number) => format!("{series} v{number:02}{group}.{ext}"),
-        Item::Film | Item::Extra(_) => name,
+        Item::Film | Item::Extra(_) | Item::File(_) => name,
     };
     Some(Place {
         shelf,
@@ -140,7 +153,7 @@ fn fill(template: &str, series: &str, item: &Item, group: Option<&str>) -> Strin
         Item::Episode { season, number } => (format!("{season:02}"), format!("{number:02}")),
         Item::Chapter(number) => (String::new(), format!("{number:0>3}")),
         Item::Volume(number) => (String::new(), format!("{number:02}")),
-        Item::Film | Item::Extra(_) => (String::new(), String::new()),
+        Item::Film | Item::Extra(_) | Item::File(_) => (String::new(), String::new()),
     };
     template
         .replace("{series}", series)
@@ -179,6 +192,7 @@ pub fn reads_as(kind: Kind, folder_season: Option<u32>, name: &str) -> Option<It
                 .map(Item::Chapter)
                 .or_else(|| chapters::volume_number(name).map(Item::Volume))
         }
+        Kind::Other => Some(Item::File(name.to_owned())),
     }
 }
 
@@ -284,7 +298,7 @@ mod tests {
                 match place.shelf {
                     Shelf::Extras => extra(&place.name),
                     Shelf::Season(season) => reads_as(rule.kind, Some(season), &place.name),
-                    Shelf::Series => reads_as(rule.kind, None, &place.name),
+                    Shelf::Series | Shelf::Within(_) => reads_as(rule.kind, None, &place.name),
                 },
                 Some(item),
                 "{filed}"

@@ -140,6 +140,8 @@ impl Draft {
             "seeders" => entry.seeders = value.parse().ok(),
             "infohash" | "info_hash" => entry.info_hash = Some(value.to_lowercase()),
             "magneturi" | "magneturl" => self.magnet = Some(value.to_owned()),
+            // Plain RSS writes `name@host (Name)` or just a name there.
+            "author" | "creator" | "poster" => entry.uploader = Some(value.to_owned()),
             "trusted" => entry.trusted = value.eq_ignore_ascii_case("yes"),
             "size" | "contentlength" => entry.size = parse_size(value).or(entry.size),
             _ => {}
@@ -157,7 +159,7 @@ impl Draft {
 }
 
 /// `2.2 GiB`, `700 MB`, or plain bytes.
-fn parse_size(text: &str) -> Option<u64> {
+pub(crate) fn parse_size(text: &str) -> Option<u64> {
     let text = text.trim();
     let end = text
         .find(|c: char| !c.is_ascii_digit() && c != '.')
@@ -193,7 +195,7 @@ mod tests {
               <pubDate>Sun, 20 Dec 2026 19:44:35 -0000</pubDate>
               <x:seeders>933</x:seeders>
               <x:infoHash>FBABBEF732DF283BBA85B9425FC89AC456830A9E</x:infoHash>
-              <x:size>2.2 GiB</x:size><x:trusted>Yes</x:trusted>
+              <dc:creator>Rowan</dc:creator><x:size>2.2 GiB</x:size><x:trusted>Yes</x:trusted>
               <description><![CDATA[<a href="x">link</a> title]]></description>
             </item>
             <item><title>No torrent</title></item>
@@ -209,6 +211,7 @@ mod tests {
         assert_eq!(entry.id, "https://example.org/view/1");
         assert_eq!(entry.published, Some(1_797_795_875));
         assert_eq!(entry.seeders, Some(933));
+        assert_eq!(entry.uploader.as_deref(), Some("Rowan"));
         assert_eq!(entry.size, Some(2_362_232_012));
         assert_eq!(
             entry.info_hash.as_deref(),

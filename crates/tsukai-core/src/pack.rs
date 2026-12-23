@@ -36,6 +36,8 @@ pub enum Sort {
     Film,
     Extras,
     Books,
+    /// The files of anything else.
+    Files,
 }
 
 /// Files that belong together.
@@ -132,6 +134,8 @@ pub fn read(
     match kind {
         Kind::Anime => videos(files, title, own, seasons),
         Kind::Manga => books(files),
+        // Where its files go depends on the torrent, which `bundle` knows.
+        Kind::Other => Pack::default(),
     }
 }
 

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use tsukai_core::layout;
-use tsukai_core::release::{Kind, Release};
+use tsukai_core::release::{Item, Kind, Release};
 use tsukai_core::store::{LibraryFile, ScannedSeries};
 use tsukai_core::{chapters, naming};
 
@@ -56,6 +56,25 @@ pub fn read_series(root: &str, kind: Kind, entries: &[Entry]) -> Vec<ScannedSeri
 }
 
 fn read_file(kind: Kind, parent_uid: &str, above: &[&str], entry: &Entry) -> LibraryFile {
+    if kind == Kind::Other {
+        let folder = above.join("/");
+        let path = match folder.as_str() {
+            "" => entry.name.clone(),
+            folder => format!("{folder}/{}", entry.name),
+        };
+        return LibraryFile {
+            uid: entry.uid.clone(),
+            parent_uid: parent_uid.to_owned(),
+            folder,
+            name: entry.name.clone(),
+            size: entry.size,
+            item: Some(Item::File(path)),
+            group: None,
+            height: None,
+            version: 1,
+            leftover: false,
+        };
+    }
     let season = above.iter().rev().find_map(|name| layout::season_of(name));
     let leftover = layout::is_leftover(&entry.name);
     let aside = kind == Kind::Anime && above.iter().any(|name| layout::is_extras(name));
@@ -85,13 +104,12 @@ pub(crate) fn belongs(kind: Kind, name: &str) -> bool {
     match kind {
         Kind::Anime => naming::is_video_file(name) || naming::is_subtitle_file(name),
         Kind::Manga => chapters::is_book_file(name),
+        Kind::Other => true,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use tsukai_core::release::Item;
-
     use super::*;
 
     fn entry(uid: &str, parent: &str, name: &str, folder: bool) -> Entry {

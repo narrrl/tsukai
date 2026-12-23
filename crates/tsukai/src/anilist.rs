@@ -129,7 +129,7 @@ impl AniList {
              media(search: $search, type: $type, sort: SEARCH_MATCH) {{ {FIELDS} }} }} }}"
         );
         let body = self
-            .ask(query, json!({ "search": words, "type": media_type(kind) }))
+            .ask(query, json!({ "search": words, "type": media_type(kind)? }))
             .await?;
         let media = body["data"]["Page"]["media"].clone();
         let media: Vec<Media> =
@@ -142,7 +142,7 @@ impl AniList {
             "query ($id: Int, $type: MediaType) {{ Media(id: $id, type: $type) {{ {FIELDS} }} }}"
         );
         let body = self
-            .ask(query, json!({ "id": id, "type": media_type(kind) }))
+            .ask(query, json!({ "id": id, "type": media_type(kind)? }))
             .await?;
         serde_json::from_value::<Media>(body["data"]["Media"].clone())
             .ok()
@@ -223,10 +223,12 @@ impl AniList {
     }
 }
 
-pub(crate) fn media_type(kind: Kind) -> &'static str {
+/// Nothing about any other library is ever sent there.
+pub(crate) fn media_type(kind: Kind) -> Result<&'static str> {
     match kind {
-        Kind::Anime => "ANIME",
-        Kind::Manga => "MANGA",
+        Kind::Anime => Ok("ANIME"),
+        Kind::Manga => Ok("MANGA"),
+        Kind::Other => bail!("AniList knows anime and manga only"),
     }
 }
 

@@ -2,8 +2,10 @@
 //! what a follow wants, where a file belongs, and remembering all of it.
 
 pub mod arrange;
+pub mod bundle;
 pub mod chapters;
 pub mod edition;
+pub mod errand;
 pub mod follow;
 pub mod layout;
 pub mod naming;

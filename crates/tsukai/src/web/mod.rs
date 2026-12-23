@@ -2,6 +2,7 @@
 
 mod api;
 mod auth;
+mod errands;
 mod explore;
 mod pages;
 mod upcoming;
@@ -89,6 +90,7 @@ pub fn router(web: Arc<Web>) -> Router {
     let api = api::routes()
         .merge(explore::routes())
         .merge(upcoming::routes())
+        .merge(errands::routes())
         .route_layer(middleware::from_fn_with_state(web.clone(), auth::signed_in))
         .merge(auth::routes())
         .layer(middleware::from_fn(auth::same_origin));

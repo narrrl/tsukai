@@ -76,12 +76,12 @@ pub fn select(rule: &Rule, title: &str, files: &[TorrentFile], owned: &Library) 
     let title_version = version(title, rule.kind);
     let edition = match rule.kind {
         Kind::Anime => Edition::of(title),
-        Kind::Manga => Edition::default(),
+        Kind::Manga | Kind::Other => Edition::default(),
     };
     let mixed = rule.kind == Kind::Anime && holds_several(files);
     let placed = match rule.kind {
         Kind::Anime => positions::read(files),
-        Kind::Manga => HashMap::new(),
+        Kind::Manga | Kind::Other => HashMap::new(),
     };
     // The last volume of this release, whether it is wanted or not.
     let mut ends_with = None;

@@ -103,13 +103,14 @@ impl AniList {
                 ),
                 ("best", "sort: SCORE_DESC".to_owned()),
             ],
+            Kind::Other => bail!("AniList knows anime and manga only"),
         };
         let mut query = String::from("query {");
         for (key, only) in &lists {
             query.push_str(&format!(
                 " {key}: Page(perPage: {SHELF}) {{ media(type: {}, isAdult: false{}, {only}) \
                  {{ {FIELDS} }} }}",
-                media_type(kind),
+                media_type(kind)?,
                 country(kind),
             ));
         }
@@ -183,7 +184,7 @@ impl AniList {
              recommendations(sort: RATING_DESC, perPage: 12) {{ nodes {{ \
              mediaRecommendation {{ type {FIELDS} }} }} }} }} }}"
         );
-        let variables = json!({ "id": id, "type": media_type(kind) });
+        let variables = json!({ "id": id, "type": media_type(kind)? });
         let body = self.cached(query, variables, 6 * HOUR).await?;
         about(&body["data"]["Media"], kind)
     }
@@ -196,7 +197,7 @@ impl AniList {
              recommendations(sort: RATING_DESC, perPage: {SHELF}) {{ nodes {{ \
              mediaRecommendation {{ type {FIELDS} }} }} }} }} }} }}"
         );
-        let variables = json!({ "ids": ids, "type": media_type(kind) });
+        let variables = json!({ "ids": ids, "type": media_type(kind)? });
         let body = self.cached(query, variables, 24 * HOUR).await?;
         let media = body["data"]["Page"]["media"].as_array();
         let of = |media: &Value| {
@@ -223,7 +224,7 @@ impl AniList {
         );
         let mut out = Vec::new();
         for ids in ids.chunks(50) {
-            let variables = json!({ "ids": ids, "type": media_type(kind) });
+            let variables = json!({ "ids": ids, "type": media_type(kind)? });
             let body = self.cached(query.clone(), variables, age).await?;
             out.extend(titles(&body["data"]["Page"]["media"])?);
         }
@@ -244,6 +245,7 @@ fn country(kind: Kind) -> &'static str {
     match kind {
         Kind::Anime => "",
         Kind::Manga => ", countryOfOrigin: JP",
+        Kind::Other => "",
     }
 }
 
@@ -389,7 +391,7 @@ fn question(kind: Kind, wish: &Wish) -> Result<(String, Value)> {
                 json!((year + 1) * 10_000),
             );
         }
-        (_, None) => {}
+        (Kind::Other, _) | (_, None) => {}
     }
     if let (Kind::Anime, Some(season)) = (kind, given(&wish.season)) {
         word(&season)?;
@@ -408,7 +410,7 @@ fn question(kind: Kind, wish: &Wish) -> Result<(String, Value)> {
         "query ({}) {{ Page(page: $page, perPage: {PAGE}) {{ pageInfo {{ hasNextPage }} \
          media(type: {}, isAdult: false{}, {}) {{ {FIELDS} }} }} }}",
         declared.join(", "),
-        media_type(kind),
+        media_type(kind)?,
         country(kind),
         filters.join(", "),
     );

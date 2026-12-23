@@ -283,6 +283,8 @@ impl Rule {
         let item = match self.kind {
             Kind::Anime => self.episode(path, name, title, placed)?,
             Kind::Manga => self.book(name, title)?,
+            // An errand decides about those, not a follow.
+            Kind::Other => return None,
         };
         let number = match &item {
             Item::Episode { number, .. } => Some(*number),
@@ -291,7 +293,7 @@ impl Rule {
                 .next()
                 .and_then(|whole| whole.parse().ok()),
             Item::Volume(number) if self.unit == Unit::Volumes => Some(*number),
-            Item::Volume(_) | Item::Film | Item::Extra(_) => None,
+            Item::Volume(_) | Item::Film | Item::Extra(_) | Item::File(_) => None,
         };
         if let (Some(from), Some(number)) = (self.from, number)
             && number < from

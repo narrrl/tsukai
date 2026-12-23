@@ -14,6 +14,7 @@ use crate::anilist::AniList;
 use crate::collection::Progress;
 use crate::config::Settings;
 use crate::discover::Browser;
+use crate::errands::Errands;
 use crate::numbering::AniZip;
 use crate::watch::Feeds;
 
@@ -32,6 +33,7 @@ pub struct App {
     /// an older view over what was just filed.
     pub shelf: tokio::sync::Mutex<()>,
     pub feeds: Feeds,
+    pub errands: Errands,
     pub browser: Browser,
     pub collecting: Mutex<Progress>,
     /// The file on its way to Drive, as its job and its place in it.
@@ -70,6 +72,7 @@ impl App {
             downloads,
             shelf: tokio::sync::Mutex::new(()),
             feeds: Feeds::default(),
+            errands: Errands::default(),
             browser: Browser::default(),
             collecting: Mutex::default(),
             uploading: Mutex::default(),
@@ -86,6 +89,14 @@ impl App {
     pub fn tell(&self, kind: EventKind, series: Option<i64>, text: &str) {
         tracing::info!(kind = kind.as_str(), "{text}");
         if let Err(e) = self.store.event(kind, series, text, now()) {
+            tracing::error!("could not note an event: {e}");
+        }
+    }
+
+    /// Note something for the activity list alone.
+    pub fn note(&self, kind: EventKind, series: Option<i64>, text: &str) {
+        tracing::info!(kind = kind.as_str(), "{text}");
+        if let Err(e) = self.store.quiet_event(kind, series, text, now()) {
             tracing::error!("could not note an event: {e}");
         }
     }
@@ -107,4 +118,10 @@ impl App {
 pub fn free_space(path: &Path) -> Result<u64> {
     let stat = rustix::fs::statvfs(path)?;
     Ok(stat.f_bavail * stat.f_frsize)
+}
+
+/// All bytes of the file system `path` is on.
+pub fn disk_size(path: &Path) -> Result<u64> {
+    let stat = rustix::fs::statvfs(path)?;
+    Ok(stat.f_blocks * stat.f_frsize)
 }

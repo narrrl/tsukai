@@ -5,12 +5,14 @@ mod app;
 mod collection;
 mod config;
 mod discover;
+mod errands;
 mod explore;
 mod mail;
 mod numbering;
 mod pipeline;
 mod propose;
 mod serve;
+mod sites;
 #[cfg(test)]
 mod tests;
 mod upcoming;

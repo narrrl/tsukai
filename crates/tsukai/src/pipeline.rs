@@ -18,7 +18,7 @@ use tsukai_core::store::{EventKind, FileState, Job, JobFile, JobState, LibraryFi
 use tsukai_drive::{Conflict, Filing, is_signed_out};
 use tsukai_engine::{AddTorrent, TorrentStatus, torrent_folder};
 
-use crate::app::{App, free_space, now};
+use crate::app::{App, disk_size, free_space, now};
 
 /// How often a step is tried before a person is asked to look.
 const ATTEMPTS: u32 = 8;
@@ -50,7 +50,7 @@ pub async fn advance(app: &App) -> Result<()> {
         }
         let status = torrents.as_ref().and_then(|all| all.get(&job.info_hash));
         let result = match (job.state, &torrents) {
-            (JobState::Queued, Some(_)) => start(app, &job, status).await,
+            (JobState::Queued, Some(all)) => start(app, &job, status, all).await,
             (JobState::Downloading, Some(_)) => check(app, &job, status).await,
             (JobState::Uploading, _) => upload(app, &job).await,
             _ => Ok(()),
@@ -76,7 +76,10 @@ async fn tell_unshared(app: &App, torrents: &HashMap<String, TorrentStatus>) -> 
         let nothing = torrents
             .get(&job.info_hash)
             .is_some_and(|status| !status.finished && status.done == 0 && status.down_speed == 0);
-        if let Some(series) = series_of(&job).filter(|_| waits && nothing) {
+        if job.quiet && waits && nothing {
+            // The queue shows it; old torrents are often dead.
+            app.store.job_unshared_told(job.id)?;
+        } else if let Some(series) = series_of(&job).filter(|_| waits && nothing) {
             quiet.entry(series).or_default().push(job);
         }
     }
@@ -133,7 +136,28 @@ fn series_of(job: &Job) -> Option<i64> {
     job.files.first().map(|file| file.series_id)
 }
 
-async fn start(app: &App, job: &Job, status: Option<&TorrentStatus>) -> Result<()> {
+/// What the other downloads still need on the disk. One nobody shares may
+/// never come and is not waited for.
+fn still_coming(jobs: &[Job], torrents: &HashMap<String, TorrentStatus>, except: i64) -> u64 {
+    jobs.iter()
+        .filter(|job| job.id != except && job.state == JobState::Downloading)
+        .map(|job| {
+            let done = torrents.get(&job.info_hash).map_or(0, |status| status.done);
+            let size: u64 = job.files.iter().map(|file| file.size).sum();
+            match done {
+                0 if job.unshared_told => 0,
+                done => size.saturating_sub(done),
+            }
+        })
+        .sum()
+}
+
+async fn start(
+    app: &App,
+    job: &Job,
+    status: Option<&TorrentStatus>,
+    torrents: &HashMap<String, TorrentStatus>,
+) -> Result<()> {
     // A torrent still being shared keeps the files it has. One that was cleaned
     // up is only asked for what is missing.
     let files: Vec<&JobFile> = job
@@ -151,7 +175,17 @@ async fn start(app: &App, job: &Job, status: Option<&TorrentStatus>) -> Result<(
         .map(|file| file.size)
         .sum();
     let min_free = app.settings()?.min_free_bytes;
-    if free_space(&app.downloads)? < coming.saturating_add(min_free) {
+    if disk_size(&app.downloads)? < coming.saturating_add(min_free) {
+        let why = "it is larger than the disk for downloads has room for";
+        app.store.hold_job(job.id, why, now())?;
+        let text = format!("{} is not downloaded: {why}.", job.title);
+        app.tell(EventKind::Held, series_of(job), &text);
+        return Ok(());
+    }
+    // As it is now: others may have been started a moment ago.
+    let others = still_coming(&app.store.open_jobs()?, torrents, job.id);
+    let needed = coming.saturating_add(others).saturating_add(min_free);
+    if free_space(&app.downloads)? < needed {
         app.store
             .postpone_job(job.id, "waiting for disk space", now() + 300, now())?;
         let told = std::mem::replace(&mut app.health.lock().disk_told, true);
@@ -228,12 +262,12 @@ async fn upload(app: &App, job: &Job) -> Result<()> {
                 );
             }
             Err(e) => {
-                announce(app, &filed);
+                announce(app, job, &filed);
                 return Err(e);
             }
         }
     }
-    announce(app, &filed);
+    announce(app, job, &filed);
     let job = app.store.job(job.id)?.context("the job is gone")?;
     if job.files.iter().any(|file| file.state == FileState::Held) {
         app.store
@@ -245,7 +279,7 @@ async fn upload(app: &App, job: &Job) -> Result<()> {
 }
 
 /// One line for each series, however many files arrived.
-fn announce(app: &App, filed: &[(Series, Item)]) {
+fn announce(app: &App, job: &Job, filed: &[(Series, Item)]) {
     let mut ids: Vec<i64> = filed.iter().map(|(series, _)| series.id).collect();
     ids.dedup();
     for id in ids {
@@ -253,6 +287,14 @@ fn announce(app: &App, filed: &[(Series, Item)]) {
         let Some((series, first)) = items.next() else {
             continue;
         };
+        if series.kind == Kind::Other {
+            let text = format!("{}: {}", series.title, job.title);
+            match job.quiet {
+                true => app.note(EventKind::Filed, Some(id), &text),
+                false => app.tell(EventKind::Filed, Some(id), &text),
+            }
+            continue;
+        }
         let text = match items.count() {
             0 => format!("{} {}", series.title, spoken(first)),
             more => format!("{}: {} new files", series.title, more + 1),
@@ -269,6 +311,7 @@ pub fn spoken(item: &Item) -> String {
         Item::Volume(number) => format!("volume {number}"),
         Item::Film => "film".into(),
         Item::Extra(name) => name.clone(),
+        Item::File(path) => path.rsplit('/').next().unwrap_or(path).to_owned(),
     }
 }
 
@@ -322,7 +365,7 @@ async fn put_away(app: &App, job: &Job, file: &JobFile, series: &Series) -> Resu
     let editions = app.store.editions(series.id)?;
     let edition = match series.kind {
         Kind::Anime => Edition::of(&job.title),
-        Kind::Manga => Edition::default(),
+        Kind::Manga | Kind::Other => Edition::default(),
     };
     let earlier = shelved.iter().find(|old| {
         let owned = Owned {

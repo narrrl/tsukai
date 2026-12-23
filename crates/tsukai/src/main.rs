@@ -13,6 +13,7 @@ mod propose;
 mod serve;
 #[cfg(test)]
 mod tests;
+mod upcoming;
 mod upkeep;
 mod watch;
 mod web;

@@ -4,12 +4,12 @@
   import Choices from './Choices.svelte'
 
   /** Every episode of a show, season by season, and where it is. */
-  let { story, jobs, series }: { story: Story; jobs: Job[]; series: number } = $props()
+  let { story, jobs, series, entry }: { story: Story; jobs: Job[]; series: number; entry?: number | null } = $props()
 
   const seasons = $derived(story.parts.filter((part) => part.role === 'season'))
   /** The season of this folder, and the last one that has something else. */
   const last = $derived([...seasons].reverse())
-  const first = $derived(last.find((part) => part.series === series) ?? last.find((part) => Object.keys(part.held).length > 0) ?? seasons[0])
+  const first = $derived(last.find((part) => part.series === series) ?? last.find((part) => part.id === entry) ?? last.find((part) => Object.keys(part.held).length > 0) ?? seasons[0])
   let picked = $state<number>()
   const part = $derived(seasons.find((one) => one.id === picked) ?? first)
   const name = (one: StoryPart) => {

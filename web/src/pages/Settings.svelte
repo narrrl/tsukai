@@ -3,6 +3,7 @@
   import { Task } from '../lib/task.svelte'
   import type { Kind, Settings, Source } from '../lib/types'
   import Choices from '../parts/Choices.svelte'
+  import PresetForm from '../parts/PresetForm.svelte'
   import ProtonLogin from '../parts/ProtonLogin.svelte'
   import Roots from '../parts/Roots.svelte'
   import Say from '../parts/Say.svelte'
@@ -74,6 +75,10 @@
       <label><span>Always leave free, in GB</span><input type="number" min="0" value={Math.round(settings.min_free_bytes / 1e9)} oninput={(event) => (settings!.min_free_bytes = Number(event.currentTarget.value) * 1e9)} required /></label>
       <SeedingForm bind:value={() => settings!.seeding, (value) => { if (value) settings!.seeding = value }} />
     </div>
+
+    <h2>New shows</h2>
+    <p class="soft">Who may start a show you follow before its first episode. The first of them with a good release is followed from then on. It can be changed for each show.</p>
+    <PresetForm bind:value={settings.first} />
 
     <h2>Mail</h2>
     {#if mail}

@@ -50,6 +50,24 @@ export interface Version {
   latest: number | null
 }
 
+/** Who may start a show nobody has released yet, the best first. */
+export interface Preset {
+  groups: string[]
+  codecs: ('hevc' | 'av1' | 'avc')[]
+  min_height: number | null
+  wait_hours: number
+}
+
+/** What a follow knows until its show has a first release. */
+export interface Waiting {
+  preset: Preset
+  entry: number
+  title: string
+  season: number | null
+  airs: number | null
+  out: boolean
+}
+
 export interface Rule {
   kind: Kind
   titles: string[]
@@ -69,13 +87,19 @@ export interface Rule {
   corrections: boolean
   seeding: Seeding | null
   rename: string | null
+  since: number | null
+  waits: Waiting | null
 }
+
+/** `done`: the series has ended and all of it is here. */
+export type Standing = 'waiting' | 'active' | 'done' | 'paused'
 
 export interface Follow {
   id: number
   series_id: number
   enabled: boolean
   rule: Rule
+  standing: Standing
   found_at: number | null
 }
 
@@ -114,6 +138,7 @@ export interface Tile {
   strays: number
   group: string | null
   following: boolean
+  standing: Standing | null
   cover: boolean
 }
 
@@ -266,6 +291,7 @@ export interface Settings {
   digest_hour: number
   anilist: boolean
   numbering: boolean
+  first: Preset
   sources: Source[]
   min_free_bytes: number
   late_days: number

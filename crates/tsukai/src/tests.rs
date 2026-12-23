@@ -11,6 +11,7 @@ use tsukai_core::plan::TorrentFile;
 use tsukai_core::release::Kind;
 use tsukai_core::seeding::SeedPolicy;
 use tsukai_core::store::{EventKind, JobState, Store};
+use tsukai_core::waiting::{Preset, Waiting};
 use tsukai_drive::Drive;
 use tsukai_drive::fake::FakeDrive;
 use tsukai_engine::{AddTorrent, Engine, EngineStatus, FeedEntry, TorrentInfo, TorrentStatus};
@@ -58,6 +59,12 @@ impl FakeEngine {
             .map(|(name, body)| ((*name).to_owned(), body.to_vec()))
             .collect();
         state.torrents.insert(hash, (title.into(), files));
+    }
+
+    /// Put out what was released last at this moment.
+    fn published(&self, at: i64) {
+        let mut state = self.state.lock();
+        state.feed.last_mut().unwrap().published = Some(at);
     }
 
     fn enter(&self) -> Result<parking_lot::MutexGuard<'_, State>> {
@@ -213,6 +220,53 @@ impl Case {
     pub fn restart(&mut self) {
         let store = Store::open(&self.dir.path().join("tsukai.db")).unwrap();
         self.app = Self::boot(store, &self.drive, &self.engine);
+    }
+
+    fn with_source(&self) {
+        let mut settings = self.app.settings().unwrap();
+        settings.sources = vec![crate::config::Source {
+            name: "Site".into(),
+            kind: Kind::Anime,
+            url: format!("{FEED}?q={{query}}"),
+        }];
+        let store = &self.app.store;
+        store.set_setting(Settings::KEY, &settings).unwrap();
+    }
+
+    /// Follow a show nobody has released yet.
+    fn wait(&self, waiting: Waiting) -> i64 {
+        self.with_source();
+        let rule = Rule {
+            titles: vec!["Harbor".into()],
+            waits: Some(Waiting {
+                entry: 7,
+                title: "Harbor".into(),
+                preset: Preset {
+                    groups: vec!["Oak".into(), "Elm".into()],
+                    wait_hours: waiting.preset.wait_hours,
+                    ..Preset::default()
+                },
+                ..waiting
+            }),
+            ..Rule::default()
+        };
+        self.app
+            .store
+            .add_follow(self.series, &rule, now())
+            .unwrap()
+    }
+
+    /// Put out one episode the usual way, some hours ago.
+    fn episode(&self, id: u8, title: &str, hours: i64) {
+        let file = format!("{title}.mkv");
+        self.engine.release(id, title, &[(&file, b"video")]);
+        self.engine.published(now() - hours * 3600);
+    }
+
+    fn videos(&self) -> Vec<String> {
+        let mut paths = self.drive.paths();
+        paths.retain(|path| path.ends_with(".mkv"));
+        paths
     }
 
     pub fn follow(&self, rule: Rule) -> i64 {
@@ -787,6 +841,216 @@ async fn a_full_disk_holds_downloads_back() {
     assert_eq!(case.states(), [JobState::Queued]);
     assert_eq!(case.engine.state.lock().adds, 0);
     assert_eq!(case.events(EventKind::Disk).len(), 1);
+}
+
+/// A show that began some hours ago.
+fn began(hours: i64) -> Waiting {
+    Waiting {
+        airs: Some(now() - hours * 3600),
+        out: true,
+        ..Waiting::default()
+    }
+}
+
+#[tokio::test]
+async fn the_first_good_release_decides_who_is_followed() {
+    let mut case = Case::new(Kind::Anime);
+    let id = case.wait(began(1));
+    // Another group, another codec, too small, and an old show of that name.
+    case.episode(1, "[Birch] Harbor - S01E01 [1080p][HEVC]", 1);
+    case.episode(2, "[Oak] Harbor - S01E01 [1080p][x264]", 1);
+    case.episode(3, "[Elm] Harbor - S01E01 [720p][HEVC]", 1);
+    case.episode(4, "[Oak] Harbor - 01 [1080p][HEVC]", 24 * 400);
+    case.run().await;
+    assert!(case.states().is_empty());
+    assert!(case.events(EventKind::Late).is_empty());
+    let rule = |case: &Case| case.app.store.follow(id).unwrap().unwrap().rule;
+    assert!(rule(&case).waits.is_some());
+
+    case.episode(5, "[Elm] Harbor - S01E01 [1080p][HEVC]", 0);
+    // The process dies once it is decided and before anything is queued.
+    crate::upcoming::choose(&case.app).await.unwrap();
+    assert!(case.states().is_empty());
+    case.app.feeds.wake();
+    crate::upcoming::choose(&case.app).await.unwrap();
+    case.restart();
+    let chosen = rule(&case);
+    assert_eq!(chosen.waits, None);
+    assert_eq!(chosen.group.as_deref(), Some("Elm"));
+    assert_eq!(chosen.height, Some(1080));
+    assert_eq!(chosen.feeds, [format!("{FEED}?q=Harbor+Elm")]);
+    assert_eq!(
+        case.events(EventKind::Info),
+        ["Following Harbor with Elm: 1080p HEVC. S01E01 is out."]
+    );
+
+    // From here on it is Elm's, although the better one comes after all.
+    case.episode(6, "[Oak] Harbor - S01E01 [1080p][HEVC]", 0);
+    case.episode(7, "[Oak] Harbor - S01E02 [1080p][HEVC]", 0);
+    case.episode(8, "[Elm] Harbor - S01E02 [1080p][HEVC]", 0);
+    case.episode(9, "[Elm] Harbor - S01E03 [1080p][HEVC]", 24 * 400);
+    case.run().await;
+    case.run().await;
+    assert_eq!(
+        case.videos(),
+        [
+            "Harbor/[Elm] Harbor - S01E01 [1080p][HEVC].mkv",
+            "Harbor/[Elm] Harbor - S01E02 [1080p][HEVC].mkv",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn the_list_decides_between_two_and_can_be_waited_for() {
+    let case = Case::new(Kind::Anime);
+    case.wait(began(1));
+    case.episode(1, "[Elm] Harbor - S01E01 [1080p][HEVC]", 1);
+    case.episode(2, "[Oak] Harbor - S01E01 [1080p][AV1]", 0);
+    case.run().await;
+    assert_eq!(case.videos().len(), 1);
+    assert!(case.videos()[0].contains("[Oak]"));
+
+    let case = Case::new(Kind::Anime);
+    let patient = |hours| Waiting {
+        preset: Preset {
+            wait_hours: 6,
+            ..Preset::default()
+        },
+        ..began(hours)
+    };
+    let id = case.wait(patient(5));
+    case.episode(1, "[Elm] Harbor - S01E01 [1080p][HEVC]", 4);
+    case.run().await;
+    assert!(case.states().is_empty());
+    assert!(case.events(EventKind::Late).is_empty());
+    case.app.store.remove_follow(id).unwrap();
+    case.wait(patient(8));
+    case.engine.published(now() - 7 * 3600);
+    case.run().await;
+    assert!(case.videos()[0].contains("[Elm]"));
+}
+
+#[tokio::test]
+async fn nothing_is_asked_before_a_show_begins_and_one_mail_says_nobody_has_it() {
+    let case = Case::new(Kind::Anime);
+    case.wait(began(-48));
+    // Whatever goes by its name this early is not it.
+    case.episode(1, "[Oak] Harbor - S01E01 [1080p][HEVC]", 0);
+    case.engine.state.lock().down = true;
+    case.app.feeds.wake();
+    watch::poll(&case.app).await.unwrap();
+    assert!(!case.app.feeds.searches_anything());
+    case.engine.state.lock().down = false;
+    case.run().await;
+    assert!(case.states().is_empty());
+
+    let case = Case::new(Kind::Anime);
+    case.wait(began(30));
+    case.run().await;
+    assert_eq!(
+        case.events(EventKind::Late),
+        ["Harbor has begun, and nobody has released it yet. The search goes on."]
+    );
+    let case = Case::new(Kind::Anime);
+    case.wait(began(30));
+    case.episode(1, "[Birch] Harbor - S01E01 [1080p][HEVC]", 20);
+    case.episode(2, "[Oak] Harbor - S01E01 [1080p][x264]", 20);
+    for _ in 0..3 {
+        case.run().await;
+    }
+    let told = case.events(EventKind::Late);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("Birch (1080p HEVC), Oak (1080p H.264)"));
+    assert!(case.states().is_empty());
+    // It is taken when it comes in the end.
+    case.episode(3, "[Oak] Harbor - S01E01 [1080p][HEVC]", 0);
+    case.run().await;
+    assert_eq!(case.videos().len(), 1);
+}
+
+/// A second season that shares the folder of its show.
+#[tokio::test]
+async fn a_new_season_is_filed_beside_the_one_before() {
+    let case = Case::new(Kind::Anime);
+    let id = case.wait(Waiting {
+        show: vec!["Harbor".into()],
+        season: Some(2),
+        offset: Some(12),
+        within: true,
+        ..began(1)
+    });
+    let follow = case.app.store.follow(id).unwrap().unwrap();
+    let rule = Rule {
+        titles: vec!["Harbor: Low Tide".into()],
+        ..follow.rule
+    };
+    case.app.store.update_follow(id, &rule, true).unwrap();
+    case.episode(1, "[Oak] Harbor - S01E01 [1080p][HEVC]", 1);
+    case.run().await;
+    assert!(case.states().is_empty());
+    case.episode(2, "[Oak] Harbor Low Tide - 01 [1080p][HEVC]", 0);
+    case.run().await;
+    let videos = case.videos();
+    assert_eq!(videos.len(), 1);
+    assert!(videos[0].starts_with("Harbor/Season 02/"), "{videos:?}");
+    let feeds = case.app.store.follow(id).unwrap().unwrap().rule.feeds;
+    assert_eq!(feeds, [format!("{FEED}?q=Harbor+Low+Tide+Oak")]);
+}
+
+/// However a group writes the season, one search finds all of it.
+#[tokio::test]
+async fn a_new_season_is_searched_by_the_name_of_its_show() {
+    let case = Case::new(Kind::Anime);
+    let id = case.wait(Waiting {
+        show: vec!["Harbor".into()],
+        season: Some(2),
+        offset: Some(12),
+        ..began(1)
+    });
+    let follow = case.app.store.follow(id).unwrap().unwrap();
+    let rule = Rule {
+        titles: vec!["Harbor 2nd Season".into()],
+        ..follow.rule
+    };
+    case.app.store.update_follow(id, &rule, true).unwrap();
+    case.episode(1, "[Oak] Harbor 2nd Season - 01 [1080p][HEVC]", 1);
+    case.run().await;
+    case.episode(2, "[Oak] Harbor - S02E02 [1080p][HEVC]", 0);
+    case.run().await;
+    let feeds = case.app.store.follow(id).unwrap().unwrap().rule.feeds;
+    assert_eq!(feeds, [format!("{FEED}?q=Harbor+Oak")]);
+    assert_eq!(case.videos().len(), 2, "{:?}", case.videos());
+}
+
+/// A series that ended and is complete is left alone, until there is more.
+#[tokio::test]
+async fn a_complete_series_is_done_after_a_while() {
+    let case = Case::new(Kind::Anime);
+    let id = case.follow(Rule::default());
+    let meta = |count| tsukai_core::store::Meta {
+        status: Some("FINISHED".into()),
+        count: Some(count),
+        ..Default::default()
+    };
+    let store = &case.app.store;
+    store.set_meta(case.series, Some(&meta(1))).unwrap();
+    case.episode(1, "[Oak] Harbor - S01E01 [1080p]", 1);
+    case.run().await;
+    let done = || {
+        let series = store.series(case.series).unwrap().unwrap();
+        let follow = store.follow(id).unwrap().unwrap();
+        // As if it had been made long ago, too.
+        let follow = tsukai_core::store::Follow {
+            created_at: 0,
+            ..follow
+        };
+        watch::is_done(&case.app, &series, &follow).unwrap()
+    };
+    assert!(!done(), "it may be corrected yet");
+    store.follow_found(id, now() - 30 * 86_400).unwrap();
+    assert!(done());
+    store.set_meta(case.series, Some(&meta(2))).unwrap();
+    assert!(!done());
 }
 
 mod site {

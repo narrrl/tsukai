@@ -89,15 +89,23 @@ fn is_old(entry: &Entry, at: i64) -> bool {
 }
 
 async fn look_up(app: &App) -> Result<()> {
-    let known = app.store.entries()?;
-    let mut links: HashMap<u64, Vec<u64>> = HashMap::new();
-    let mut open: BTreeSet<u64> = app
+    let own: BTreeSet<u64> = app
         .store
         .all_series()?
         .iter()
         .filter(|series| series.kind == Kind::Anime)
         .filter_map(|series| series.meta.as_ref()?.anilist_id)
         .collect();
+    gather(app, own).await?;
+    match_by_files(app)?;
+    look_up_films(app).await
+}
+
+/// Fetch entries and all that is linked with them, except what is known well
+/// enough.
+pub async fn gather(app: &App, mut open: BTreeSet<u64>) -> Result<()> {
+    let known = app.store.entries()?;
+    let mut links: HashMap<u64, Vec<u64>> = HashMap::new();
     let mut asked: BTreeSet<u64> = BTreeSet::new();
     while !open.is_empty() && asked.len() < MAX_ENTRIES {
         let mut ask = Vec::new();
@@ -120,8 +128,7 @@ async fn look_up(app: &App) -> Result<()> {
         let next = links.values().flatten();
         open = next.filter(|id| !asked.contains(id)).copied().collect();
     }
-    match_by_files(app)?;
-    look_up_films(app).await
+    Ok(())
 }
 
 /// A folder whose name says nothing to AniList is matched by what is in it,
@@ -248,6 +255,12 @@ pub fn seasons(app: &App, id: u64) -> Result<Vec<Season>> {
     Ok(story::seasons(&entries(app)?, id))
 }
 
+/// The names an entry goes by. None when it has not been looked up.
+pub fn titles_of(app: &App, id: u64) -> Result<Vec<String>> {
+    let entry = entries(app)?.remove(&id);
+    Ok(entry.map(|entry| entry.meta.titles).unwrap_or_default())
+}
+
 /// Files that count in a way nobody knows leave it open what is missing.
 fn is_unclear(story: &Story) -> bool {
     story.lost.len() > 2
@@ -327,7 +340,7 @@ pub struct Place {
     /// Episodes of that season before its first.
     before: u32,
     /// What its folder is to be called, beside those there are.
-    folder: Option<String>,
+    pub folder: Option<String>,
     /// What of it is out and not here, as releases number it.
     wanted: Vec<Item>,
     /// How many it has, when that is known.
@@ -335,7 +348,13 @@ pub struct Place {
     count: Option<u32>,
     /// What the show is called, whichever season it is.
     #[serde(skip)]
-    show: Vec<String>,
+    pub show: Vec<String>,
+    /// The series of its show, when that has the seasons in one folder.
+    #[serde(skip)]
+    pub into: Option<(i64, String)>,
+    /// The group the season before it is from.
+    #[serde(skip)]
+    pub group: Option<String>,
 }
 
 impl Place {
@@ -431,7 +450,23 @@ pub fn place_of(app: &App, id: u64) -> Result<Option<Place>> {
             let shelf = shelves.iter().find(|shelf| shelf.series.id == id);
             shelf.map(|shelf| shelf.series.title.clone())
         };
+        let choices: Choices = app.store.setting(Choices::KEY)?.unwrap_or_default();
+        let home = story.home(part.line).zip(named.clone());
+        let last = run
+            .clone()
+            .filter(|own| own.id != id && own.role == Role::Season && !own.held.is_empty())
+            .max_by_key(|own| (own.season, own.before));
+        let held: BTreeSet<&String> = last
+            .iter()
+            .flat_map(|last| last.held.values().flatten())
+            .collect();
+        let files = shelves.iter().flat_map(|shelf| &shelf.files);
+        let groups = files
+            .filter(|file| held.contains(&file.uid))
+            .filter_map(|file| file.group.clone());
         return Ok(Some(Place {
+            into: home.filter(|_| choices.layout_of(story.key) == Layout::Seasons),
+            group: propose::usual(groups),
             season: part.season,
             before: part.before,
             folder: layout::clean_name(&story.folder_name(part, title)),

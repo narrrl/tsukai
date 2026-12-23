@@ -18,7 +18,7 @@ use tsukai_core::layout;
 use tsukai_core::pack::{self, Pack, Part, Season};
 use tsukai_core::plan::{Pick, TorrentFile};
 use tsukai_core::release::{Item, Kind, Release, version};
-use tsukai_core::store::{Meta, Root, Series};
+use tsukai_core::store::{Follow, Meta, Root, Series};
 use tsukai_drive::{DISCLOSURE, Entry, LoginStep, Volume};
 use tsukai_engine::TorrentInfo;
 use zeroize::Zeroizing;
@@ -108,6 +108,16 @@ async fn home(State(web): Shared) -> Answer<Value> {
             })
         })
         .collect();
+    // A season that goes into the folder of its show has no series yet.
+    for follow in store.follows()?.iter().filter(|follow| follow.enabled) {
+        if let Some(waiting) = follow.rule.waits.as_ref().filter(|own| own.within)
+            && let Some(at) = waiting.airs.filter(|at| *at > now())
+        {
+            let title = &waiting.title;
+            upcoming
+                .push(json!({ "series": follow.series_id, "title": title, "number": 1, "at": at }));
+        }
+    }
     upcoming.sort_by_key(|entry| entry["at"].as_i64());
     upcoming.truncate(12);
     let feeds: Vec<_> = {
@@ -322,10 +332,21 @@ async fn all_series(State(web): Shared) -> Answer<Vec<Value>> {
             "followed": follow.is_some(),
             "group": follow.and_then(|follow| follow.rule.group.clone()),
             "following": follow.is_some_and(|follow| follow.enabled),
+            "standing": follow.map(|follow| standing(&web, &series, follow)).transpose()?,
             "cover": store.cover(series.id)?.is_some(),
         }));
     }
     Ok(Json(out))
+}
+
+/// How a follow is getting on: waiting, active, done or paused.
+fn standing(web: &Web, series: &Series, follow: &Follow) -> Fallible<&'static str> {
+    Ok(match () {
+        () if !follow.enabled => "paused",
+        () if follow.rule.waits.is_some() => "waiting",
+        () if watch::is_done(&web.app, series, follow)? => "done",
+        () => "active",
+    })
 }
 
 async fn one_series(State(web): Shared, Path(id): Path<i64>) -> Answer<Value> {
@@ -337,7 +358,13 @@ async fn one_series(State(web): Shared, Path(id): Path<i64>) -> Answer<Value> {
         .follows()?
         .into_iter()
         .filter(|follow| follow.series_id == id)
-        .collect();
+        .map(|follow| {
+            let standing = standing(&web, &series, &follow)?;
+            let mut out = serde_json::to_value(&follow)?;
+            out["standing"] = json!(standing);
+            Ok(out)
+        })
+        .collect::<Fallible<_>>()?;
     let jobs: Vec<_> = store
         .open_jobs()?
         .into_iter()
@@ -357,15 +384,15 @@ async fn one_series(State(web): Shared, Path(id): Path<i64>) -> Answer<Value> {
 }
 
 #[derive(Clone, Deserialize)]
-struct NewSeries {
-    root_id: i64,
-    title: String,
-    meta: Option<Meta>,
+pub(super) struct NewSeries {
+    pub root_id: i64,
+    pub title: String,
+    pub meta: Option<Meta>,
 }
 
 /// Add a series that has no folder yet. The first file filed makes it. One of
 /// which nothing ever came is taken up again.
-fn settle_series(web: &Web, new: &NewSeries) -> Result<i64, Failure> {
+pub(super) fn settle_series(web: &Web, new: &NewSeries) -> Result<i64, Failure> {
     let title = layout::clean_name(&new.title).context("this cannot be a folder name")?;
     let store = &web.app.store;
     let entry = |meta: Option<&Meta>| meta.and_then(|meta| meta.anilist_id);
@@ -393,7 +420,7 @@ fn settle_series(web: &Web, new: &NewSeries) -> Result<i64, Failure> {
     Ok(id)
 }
 
-async fn fetch_cover(web: &Web, id: i64, meta: Option<&Meta>) -> Result<(), Failure> {
+pub(super) async fn fetch_cover(web: &Web, id: i64, meta: Option<&Meta>) -> Result<(), Failure> {
     if let Some(address) = meta.and_then(|meta| meta.cover.as_ref())
         && let Ok((kind, bytes)) = web.app.anilist.cover(address).await
     {
@@ -572,6 +599,9 @@ async fn proposal(State(web): Shared, Path(id): Path<i64>) -> Answer<Rule> {
 }
 
 fn check(rule: &Rule) -> Fallible<()> {
+    if let Some(waiting) = &rule.waits {
+        crate::upcoming::check(&waiting.preset)?;
+    }
     if rule.titles.iter().all(|title| title.trim().is_empty()) && rule.packs.is_empty() {
         bail!("a follow needs a title to look for");
     }

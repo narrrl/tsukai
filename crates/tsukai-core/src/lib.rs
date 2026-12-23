@@ -15,3 +15,4 @@ pub mod release;
 pub mod seeding;
 pub mod store;
 pub mod story;
+pub mod waiting;

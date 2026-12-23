@@ -36,6 +36,8 @@ export interface Place {
   before?: number
   /** What of it is out and not here, as releases number it. */
   wanted?: string[]
+  /** What its folder is to be called, beside those there are. */
+  folder?: string | null
 }
 
 /** One way a group puts a series out. */
@@ -129,6 +131,7 @@ export interface LibraryFile {
 export interface JobFile {
   index: number
   series_id: number
+  follow_id: number | null
   path: string
   size: number
   item: string
@@ -145,6 +148,13 @@ export interface Job {
   retry_at: number
   updated_at: number
   files: JobFile[]
+}
+
+/** The file on its way to Drive. */
+export interface Upload {
+  job: number
+  index: number
+  sent: number
 }
 
 export interface Torrent {
@@ -322,6 +332,8 @@ export interface StoryPart {
   wanted: string[]
   numbers: Record<string, string>
   series: number | null
+  /** The same for the seasons of one show. A show may go on as another. */
+  line: number
 }
 
 export interface Listed {
@@ -352,6 +364,8 @@ export interface Story {
   into: Record<string, number>
   /** Seasons with something on its way. */
   coming: number[]
+  /** Folders that players take for another show by their names. */
+  renames: { series: number; from: string; to: string }[]
 }
 
 export interface Collection {

@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -74,6 +74,8 @@ pub struct Account {
     waiting: Mutex<Option<(Waiting, Instant)>>,
     /// For each scanned root, what was in it and where its changes start.
     pub(crate) seen: Mutex<HashMap<String, Seen>>,
+    /// How far the file being uploaded has been read. One goes at a time.
+    pub(crate) sent: Arc<AtomicU64>,
 }
 
 struct SignedIn {
@@ -91,6 +93,7 @@ impl Account {
             signed_in: Arc::default(),
             waiting: Mutex::default(),
             seen: Mutex::default(),
+            sent: Arc::default(),
             store,
         };
         if let Some(stored) = account.store.load()? {

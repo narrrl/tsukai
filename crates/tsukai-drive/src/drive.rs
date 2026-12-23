@@ -1,6 +1,9 @@
 //! [`Drive`] over the Proton SDK.
 
+use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -123,26 +126,44 @@ impl Account {
     }
 }
 
-struct Upload {
+/// A file that notes how far it has been read.
+struct Counted {
     file: std::fs::File,
+    sent: Arc<AtomicU64>,
+}
+
+impl Read for Counted {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.file.read(buffer)?;
+        self.sent.fetch_add(read as u64, Ordering::Relaxed);
+        Ok(read)
+    }
+}
+
+struct Upload {
+    file: Counted,
     size: u64,
     modified: Option<ModificationTime>,
 }
 
-fn open(path: &Path) -> Result<Upload> {
+fn open(path: &Path, sent: &Arc<AtomicU64>) -> Result<Upload> {
     let file =
         std::fs::File::open(path).with_context(|| format!("could not open {}", path.display()))?;
     let about = file.metadata()?;
     if !about.is_file() || about.len() == 0 {
         bail!("{} is empty or not a file", path.display());
     }
+    sent.store(0, Ordering::Relaxed);
     Ok(Upload {
         size: about.len(),
         modified: about
             .modified()
             .ok()
             .map(|at| chrono::DateTime::<chrono::Utc>::from(at).fixed_offset()),
-        file,
+        file: Counted {
+            file,
+            sent: sent.clone(),
+        },
     })
 }
 
@@ -208,7 +229,7 @@ impl Drive for Account {
     async fn upload(&self, parent: &str, name: &str, from: &Path) -> Result<String> {
         let client = self.drive(false).await?;
         let parent = parse(parent)?;
-        let upload = open(from)?;
+        let upload = open(from, &self.sent)?;
         let size = upload.size;
         let (own, name) = (client.clone(), name.to_owned());
         let sealed = self
@@ -233,7 +254,7 @@ impl Drive for Account {
     async fn revise(&self, file: &str, from: &Path) -> Result<()> {
         let client = self.drive(false).await?;
         let uid = parse(file)?;
-        let upload = open(from)?;
+        let upload = open(from, &self.sent)?;
         let size = upload.size;
         let (own, target) = (client.clone(), uid.clone());
         self.blocking(async move {
@@ -248,6 +269,10 @@ impl Drive for Account {
         })
         .await?;
         self.confirm(&client, &uid, size).await
+    }
+
+    fn sent(&self) -> u64 {
+        self.sent.load(Ordering::Relaxed)
     }
 
     async fn rename(&self, uid: &str, name: &str) -> Result<()> {

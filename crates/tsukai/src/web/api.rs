@@ -1,5 +1,6 @@
 //! What the interface can ask for. Every route here needs a login.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use anyhow::{Context, Result as Fallible, bail};
@@ -83,6 +84,7 @@ pub fn routes() -> Router<Arc<Web>> {
         .route("/titles/{id}", get(title))
         .route("/titles/{id}/groups", post(entry_groups))
         .route("/jobs", get(jobs))
+        .route("/jobs/cancel", post(cancel_all))
         .route("/jobs/{id}/retry", post(retry))
         .route("/jobs/{id}/cancel", post(cancel))
         .route("/decisions/{id}", post(decide))
@@ -818,23 +820,26 @@ fn queue_picks(
     info: &TorrentInfo,
     picks: &[Pick],
 ) -> Result<i64, Failure> {
-    let seasonal = picks
+    let seasons: BTreeSet<u32> = picks
         .iter()
         .filter_map(|pick| match pick.item {
             Item::Episode { season, .. } => Some(season),
             _ => None,
         })
-        .max();
+        .collect();
+    let seasonal = seasons.last().copied();
     let files = web.app.store.files(series.id)?;
     let foldered = files
         .iter()
         .any(|file| layout::season_of(&file.folder).is_some());
+    let by_entry = collection::is_by_entry(&web.app)?;
+    let flat = !foldered && propose::is_season_alone(&files, &seasons, by_entry);
     let rule = Rule {
         kind: series.kind,
         titles: vec![series.title.clone()],
         group: Release::parse(title, series.kind).group,
         season: seasonal.filter(|season| *season > 1 || foldered),
-        flat: !foldered && propose::is_later_season_alone(&files),
+        flat,
         ..Rule::default()
     };
     let (id, new) = watch::queue(
@@ -902,26 +907,31 @@ struct Known {
     series: Option<i64>,
 }
 
-fn known(web: &Web, found: Vec<Found>) -> Fallible<Vec<Known>> {
+fn known(web: &Web, kind: Kind, found: Vec<Found>) -> Fallible<Vec<Known>> {
     let own = web.app.store.all_series()?;
     Ok(found
         .into_iter()
         .map(|found| Known {
-            series: own
-                .iter()
-                .find(|series| {
-                    let id = series.meta.as_ref().and_then(|meta| meta.anilist_id);
-                    (id.is_some() && id == found.meta.anilist_id)
-                        || found
-                            .meta
-                            .titles
-                            .iter()
-                            .any(|title| layout::same_series(title, &series.title))
-                })
-                .map(|series| series.id),
+            series: find_series(&own, kind, &found.meta),
             found,
         })
         .collect())
+}
+
+/// The series an entry is, by its id, or by name where the id is not known.
+/// A manga often has the name of its anime, and is no less missing for it.
+fn find_series(own: &[Series], kind: Kind, meta: &Meta) -> Option<i64> {
+    let own = || own.iter().filter(|series| series.kind == kind);
+    let entry = |series: &Series| series.meta.as_ref().and_then(|meta| meta.anilist_id);
+    let titled = |series: &&Series| {
+        let mut titles = meta.titles.iter();
+        (entry(series).is_none() || meta.anilist_id.is_none())
+            && titles.any(|title| layout::same_series(title, &series.title))
+    };
+    own()
+        .find(|series| meta.anilist_id.is_some() && entry(series) == meta.anilist_id)
+        .or_else(|| own().find(titled))
+        .map(|series| series.id)
 }
 
 fn needs_anilist(web: &Web) -> Fallible<()> {
@@ -934,7 +944,7 @@ fn needs_anilist(web: &Web) -> Fallible<()> {
 async fn titles(State(web): Shared, Query(search): Query<Search>) -> Answer<Vec<Known>> {
     needs_anilist(&web)?;
     let found = web.app.anilist.search(&search.query, search.kind).await?;
-    Ok(Json(known(&web, found)?))
+    Ok(Json(known(&web, search.kind, found)?))
 }
 
 #[derive(Serialize)]
@@ -967,7 +977,7 @@ async fn current(State(web): Shared, Query(query): Query<Current>) -> Answer<Vec
     needs_anilist(&web)?;
     let (season, year) = season_at(chrono::Utc::now().date_naive(), query.ahead.clamp(-8, 2));
     let found = web.app.anilist.current(query.kind, season, year).await?;
-    Ok(Json(known(&web, found)?))
+    Ok(Json(known(&web, query.kind, found)?))
 }
 
 /// The broadcast season `ahead` of a day, and its year.
@@ -1165,9 +1175,16 @@ async fn start(State(web): Shared, Json(body): Json<Start>) -> Answer<i64> {
 
 async fn jobs(State(web): Shared) -> Answer<Value> {
     let torrents = web.app.engine.torrents().await.unwrap_or_default();
+    let series = web.app.store.all_series()?.into_iter();
+    let titles: BTreeMap<i64, String> = series.map(|own| (own.id, own.title)).collect();
+    let uploading = *web.app.uploading.lock();
+    let upload = uploading
+        .map(|(job, index)| json!({ "job": job, "index": index, "sent": web.app.drive.sent() }));
     Ok(Json(json!({
+        "upload": upload,
         "jobs": web.app.store.recent_jobs(100)?,
         "torrents": torrents,
+        "titles": titles,
     })))
 }
 
@@ -1179,6 +1196,17 @@ async fn retry(State(web): Shared, Path(id): Path<i64>) -> Answer<()> {
 
 async fn cancel(State(web): Shared, Path(id): Path<i64>) -> Answer<()> {
     pipeline::cancel(&web.app, id).await?;
+    Ok(Json(()))
+}
+
+#[derive(Deserialize)]
+struct Cancelled {
+    ids: Vec<i64>,
+    unfollow: bool,
+}
+
+async fn cancel_all(State(web): Shared, Json(body): Json<Cancelled>) -> Answer<()> {
+    pipeline::cancel_all(&web.app, &body.ids, body.unfollow).await?;
     Ok(Json(()))
 }
 
@@ -1215,6 +1243,35 @@ async fn try_mail(State(web): Shared) -> Answer<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_manga_is_not_here_because_its_anime_is() {
+        let series = |id, kind, entry| Series {
+            id,
+            root_id: 1,
+            kind,
+            folder_uid: None,
+            title: "Harbor".into(),
+            meta: Some(Meta {
+                anilist_id: entry,
+                ..Meta::default()
+            }),
+        };
+        let own = [
+            series(1, Kind::Anime, Some(10)),
+            series(2, Kind::Anime, None),
+        ];
+        let found = |entry| Meta {
+            anilist_id: Some(entry),
+            titles: vec!["Harbor".into()],
+            ..Meta::default()
+        };
+        assert_eq!(find_series(&own, Kind::Manga, &found(20)), None);
+        assert_eq!(find_series(&own, Kind::Anime, &found(10)), Some(1));
+        // One without an entry may be any of its name; one with another is not.
+        assert_eq!(find_series(&own, Kind::Anime, &found(30)), Some(2));
+        assert_eq!(find_series(&own[..1], Kind::Anime, &found(30)), None);
+    }
 
     #[test]
     fn seasons_run_over_the_turn_of_the_year() {

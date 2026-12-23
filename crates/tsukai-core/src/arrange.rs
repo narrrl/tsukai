@@ -295,11 +295,17 @@ fn by_entry(story: &Story, shelves: &HashMap<i64, &Shelf>, plan: &mut Plan) {
             Some(id) => Into::Series(*id),
             None => Into::New {
                 entry: part.id,
-                title: part.titled_like(&story.title).to_owned(),
+                title: story.folder_name(part, |id| {
+                    shelves.get(&id).map(|shelf| shelf.series.title.clone())
+                }),
             },
         };
         for (from, number, file) in files(part, shelves) {
-            if !done.insert(&file.uid) || into == Into::Series(from) {
+            // A folder that is one later season needs none for it inside.
+            let nested = part.role == Role::Season
+                && whole.contains(&from)
+                && layout::season_of(&file.folder).is_some_and(|season| season > 1);
+            if !done.insert(&file.uid) || (into == Into::Series(from) && !nested) {
                 continue;
             }
             // Another cut of a film, in a folder of its own.
@@ -461,7 +467,8 @@ fn move_follows(
         let Some(into) = into.into_values().next() else {
             continue;
         };
-        if into == Into::Series(follow.series_id) {
+        let stays = into == Into::Series(follow.series_id);
+        if stays && (layout != Layout::Entries || follow.rule.flat) {
             continue;
         }
         let home = match (layout, follow.rule.season, part.season) {

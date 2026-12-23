@@ -308,6 +308,15 @@ pub struct Told {
     into: HashMap<u64, i64>,
     /// Seasons with something on its way.
     coming: BTreeSet<u64>,
+    /// Folders that players take for another show by their names.
+    renames: Vec<Rename>,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Rename {
+    series: i64,
+    from: String,
+    to: String,
 }
 
 /// Where an entry stands in its show, for finding the right releases of it.
@@ -317,6 +326,8 @@ pub struct Place {
     season: Option<u32>,
     /// Episodes of that season before its first.
     before: u32,
+    /// What its folder is to be called, beside those there are.
+    folder: Option<String>,
     /// What of it is out and not here, as releases number it.
     wanted: Vec<Item>,
     /// How many it has, when that is known.
@@ -379,22 +390,56 @@ impl Place {
     }
 }
 
+/// Later seasons in folders of their own whose names lead away from the first.
+fn renames(story: &Story, shelves: &[Shelf]) -> Vec<Rename> {
+    let find = |id: i64| shelves.iter().find(|shelf| shelf.series.id == id);
+    let title = |id: i64| find(id).map(|shelf| shelf.series.title.clone());
+    let seasons = story.parts.iter().filter(|part| part.role == Role::Season);
+    seasons
+        .filter_map(|part| {
+            let own = &find(part.series?)?.series;
+            let first = title(story.home(part.line)?)?;
+            if anilist_id(own) != Some(part.id) || story::beside(&own.title, &first) == own.title {
+                return None;
+            }
+            let to = layout::clean_name(&story.folder_name(part, title))?;
+            let taken = shelves.iter().any(|shelf| shelf.series.title == to);
+            (!taken).then(|| Rename {
+                series: own.id,
+                from: own.title.clone(),
+                to,
+            })
+        })
+        .collect()
+}
+
 pub fn place_of(app: &App, id: u64) -> Result<Option<Place>> {
-    let (stories, _) = tell(app)?;
+    let (stories, shelves) = tell(app)?;
     for story in stories {
         let part = |part: &&Part| part.id == id && part.role == Role::Season;
         let Some(part) = story.parts.iter().find(part) else {
             continue;
         };
-        let first = story.parts.iter().find(|own| own.line == part.line);
-        let titles = first.iter().flat_map(|first| &first.titles);
+        let run = story.parts.iter().filter(|own| own.line == part.line);
+        let first = run.clone().find(|own| own.role == Role::Season);
+        // The folder of its show has the name people know it by.
+        let named = story.home(part.line).and_then(|id| {
+            let shelf = shelves.iter().find(|shelf| shelf.series.id == id)?;
+            Some(shelf.series.title.clone())
+        });
+        let title = |id: i64| {
+            let shelf = shelves.iter().find(|shelf| shelf.series.id == id);
+            shelf.map(|shelf| shelf.series.title.clone())
+        };
         return Ok(Some(Place {
             season: part.season,
             before: part.before,
+            folder: layout::clean_name(&story.folder_name(part, title)),
             wanted: part.wanted.clone(),
             count: part.count,
-            show: std::iter::once(&story.title)
-                .chain(titles)
+            show: named
+                .iter()
+                .chain(first.iter().flat_map(|first| &first.titles))
                 .cloned()
                 .collect(),
         }));
@@ -564,6 +609,10 @@ pub fn collection(app: &App) -> Result<Collection> {
                 .collect();
             Told {
                 coming,
+                renames: match layout {
+                    Layout::Entries => renames(&story, &shelves),
+                    _ => Vec::new(),
+                },
                 unclear: is_unclear(&story),
                 group: propose::usual(files().filter_map(|(_, file)| file.group.clone())),
                 layout,

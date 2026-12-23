@@ -249,11 +249,47 @@ async fn a_season_that_was_given_up_has_no_place_yet() {
 }
 
 /// AniList calls it `Season 2 Part 2`, and nobody else does.
+#[tokio::test]
+async fn a_season_that_looks_like_another_show_gets_a_better_name() {
+    let mut case = harbor().await;
+    lay_out(&case, Layout::Entries);
+    arrange_all(&case).await.unwrap();
+    let store = &case.app.store;
+    for own in [
+        entry(2, "Harbor: Low Tide Season 2", 3, Some(3)),
+        entry(3, "Harbor: Low Tide Season 3", 3, None),
+    ] {
+        store.put_entry(&own, now()).unwrap();
+    }
+    let told = |case: &Case| collection(&case.app).unwrap().stories.remove(0).renames;
+    assert_eq!(told(&case), []);
+    // One that is still to come is named well from the start.
+    let place = place_of(&case.app, 3).unwrap().unwrap();
+    assert_eq!(place.folder.as_deref(), Some("Harbor Season 3"));
+
+    let all = store.all_series().unwrap();
+    let second = all.iter().find(|own| own.title == "Harbor Season 2");
+    let id = second.unwrap().id;
+    store
+        .set_series_title(id, "Harbor: Low Tide Season 2")
+        .unwrap();
+    let better = Rename {
+        series: id,
+        from: "Harbor: Low Tide Season 2".into(),
+        to: "Harbor Season 2".into(),
+    };
+    assert_eq!(told(&case), [better]);
+    case.restart();
+    lay_out(&case, Layout::Seasons);
+    assert_eq!(told(&case), []);
+}
+
 #[test]
 fn half_a_season_is_found_by_the_name_of_its_show() {
     let place = Place {
         season: Some(2),
         before: 12,
+        folder: None,
         count: Some(12),
         wanted: Vec::new(),
         show: ["Harbor", "Harbor: Low Tide", "Minato"]

@@ -439,13 +439,127 @@ fn new_folders_are_named_in_the_language_of_the_show() {
     for (show, new) in [
         ("Minato no Akari", "Minato no Akari 2nd Season"),
         ("Harbor", "Harbor Season 2"),
-        ("My Show", "Harbor Season 2"),
+        ("My Show", "My Show Season 2"),
     ] {
         let files = run("Season 02", "S02E{}.mkv", 1..=2);
         let shelves = [shelf(1, show, Some(1), &borrowed(&files))];
         let moves = plan(&one(&entries, &shelves), &shelves, &[], Layout::Entries).moves;
         let title = new.to_owned();
         assert_eq!(moves[0].into, Into::New { entry: 2, title });
+    }
+}
+
+#[test]
+fn a_show_that_goes_on_as_another_counts_anew() {
+    let mut shows = vec![
+        entry(1, "TV", &["Lanterns"], 12, 2001),
+        entry(2, "TV", &["Lanterns: The Last Night"], 12, 2005),
+        entry(3, "TV", &["Lighthouse"], 12, 2020),
+        entry(4, "TV", &["Lighthouse - The Second Act"], 12, 2021),
+        entry(5, "TV", &["More of the Keeper"], 12, 2022),
+        // Named like the one before it, which is named like none.
+        entry(6, "TV", &["More of the Keeper Part 2"], 12, 2023),
+    ];
+    // Television counts on in the last, whatever it is called.
+    shows[4].numbering = vec![Aired {
+        season: 3,
+        number: 1,
+        through: None,
+    }];
+    let entries = linked(shows, Vec::new());
+    let shelves = [shelf(
+        7,
+        "Lanterns",
+        Some(1),
+        &[("", "[Oak] Lanterns - 01.mkv")],
+    )];
+    let story = one(&entries, &shelves);
+    let place = |id: u64| {
+        let part = story.parts.iter().find(|part| part.id == id).unwrap();
+        (part.line, part.season, part.before)
+    };
+    assert_eq!([1, 2].map(place), [(0, Some(1), 0), (0, Some(2), 0)]);
+    assert_eq!(
+        [3, 4, 5].map(place),
+        [(1, Some(1), 0), (1, Some(2), 0), (1, Some(3), 0)]
+    );
+    // Its folder is not named after the other show.
+    let title = |_| Some("Lanterns".to_owned());
+    let fourth = story.parts.iter().find(|part| part.id == 4).unwrap();
+    assert_eq!(
+        story.folder_name(fourth, title),
+        "Lighthouse - The Second Act"
+    );
+
+    // `S02E01` in the folder of the last is not the second season of the first.
+    let files = run("Season 02", "S02E{}-The Keeper.mkv", 1..=12);
+    let shelves = [
+        shelf(7, "Lanterns", Some(1), &[("", "[Oak] Lanterns - 01.mkv")]),
+        shelf(8, "Lighthouse - The Second Act", Some(4), &borrowed(&files)),
+    ];
+    let story = one(&entries, &shelves);
+    let fourth = story.parts.iter().find(|part| part.id == 4).unwrap();
+    assert_eq!(fourth.held.len(), 12);
+    assert!(story.lost.is_empty() && story.twice.is_empty());
+    let last = story.parts.iter().find(|part| part.id == 6).unwrap();
+    assert_eq!((last.line, last.season, last.before), (1, Some(3), 12));
+    let moves = plan(&story, &shelves, &[], Layout::Entries).moves;
+    assert!(moves.iter().all(|step| step.into == Into::Series(8)));
+}
+
+#[test]
+fn a_folder_of_one_later_season_needs_none_inside() {
+    let entries = linked(
+        vec![
+            entry(1, "TV", &["Harbor"], 12, 2019),
+            entry(2, "TV", &["Harbor Season 2"], 12, 2021),
+        ],
+        Vec::new(),
+    );
+    let first = run("Season 01", "[Oak] Harbor - S01E{}.mkv", 1..=2);
+    let shelves = [
+        shelf(1, "Harbor", Some(1), &borrowed(&first)),
+        shelf(
+            2,
+            "Harbor Season 2",
+            Some(2),
+            &[
+                ("Season 02", "[Oak] Harbor - S02E01.mkv"),
+                ("Season 02", "[Oak] Harbor - S02E01.ass"),
+                ("Season 02", "[Oak] Harbor - 02.mkv"),
+            ],
+        ),
+    ];
+    let story = one(&entries, &shelves);
+    let moves = plan(&story, &shelves, &[], Layout::Entries).moves;
+    assert_eq!(moves.len(), 3, "{moves:?}");
+    for step in &moves {
+        assert_eq!((&step.into, step.season), (&Into::Series(2), None));
+    }
+    // Without its folder, nothing else says that it is of season two.
+    let bare = moves.iter().find(|step| step.name.contains("- 02"));
+    assert_eq!(
+        bare.unwrap().rename.as_deref(),
+        Some("Harbor Season 2 - S02E02 [Oak].mkv")
+    );
+}
+
+#[test]
+fn a_season_is_named_after_the_first_one_here() {
+    for (name, first, new) in [
+        ("Harbor: Low Tide Season 2", "Harbor", "Harbor Season 2"),
+        (
+            "Harbor: Low Tide Season 2 Part 2",
+            "Harbor",
+            "Harbor Season 2 Part 2",
+        ),
+        ("Minato 3rd Season", "Harbor", "Harbor 3rd Season"),
+        // The same show, and names that are of one season by themselves.
+        ("HARBOR Season 2", "Harbor", "HARBOR Season 2"),
+        ("Harbor: Last Light", "Harbor", "Harbor: Last Light"),
+        ("Harbor III Part One", "Harbor", "Harbor III Part One"),
+    ] {
+        assert_eq!(beside(name, first), new, "{name}");
     }
 }
 

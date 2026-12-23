@@ -45,7 +45,8 @@ pub struct EngineConfig {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct FeedEntry {
     pub title: String,
-    /// Where the torrent is: a `.torrent` address or a magnet link.
+    /// Where the torrent is: the address of a `.torrent` or of the page it is
+    /// on, a magnet link, or the file itself as a `data:` address.
     pub source: String,
     /// What identifies the entry when the feed is read again.
     pub id: String,

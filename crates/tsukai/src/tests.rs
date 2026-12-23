@@ -31,6 +31,8 @@ struct State {
     running: HashMap<String, Vec<usize>>,
     adds: usize,
     down: bool,
+    /// Nobody shares anything.
+    unshared: bool,
 }
 
 pub struct FakeEngine {
@@ -142,9 +144,9 @@ impl Engine for FakeEngine {
                     .sum();
                 TorrentStatus {
                     info_hash: hash.clone(),
-                    finished: true,
+                    finished: !state.unshared,
                     total,
-                    done: total,
+                    done: if state.unshared { 0 } else { total },
                     ..TorrentStatus::default()
                 }
             })
@@ -432,6 +434,51 @@ async fn signed_out_of_proton_downloads_wait_and_one_mail_goes_out() {
     case.drive.sign_out(false);
     case.run().await;
     assert_eq!(case.states(), [JobState::Cleaned]);
+}
+
+#[tokio::test]
+async fn what_nobody_shares_is_told_once_and_given_up_together() {
+    let mut case = Case::new(Kind::Anime);
+    let follow = case.follow(season_three());
+    case.engine.state.lock().unshared = true;
+    for number in 1..=3 {
+        let title = format!("[Oak] Harbor - S03E{number:02}");
+        let file = format!("{title}.mkv");
+        case.engine.release(number, &title, &[(&file, b"video")]);
+    }
+    case.run().await;
+    assert_eq!(case.states(), [JobState::Downloading; 3]);
+    assert!(case.events(EventKind::Held).is_empty());
+
+    let jobs = case.app.store.open_jobs().unwrap();
+    let ids: Vec<i64> = jobs.iter().map(|job| job.id).collect();
+    for id in &ids {
+        let begun = now() - 4000;
+        case.app
+            .store
+            .set_job(*id, JobState::Downloading, begun)
+            .unwrap();
+    }
+    case.work().await;
+    case.restart();
+    case.work().await;
+    let told = case.events(EventKind::Held);
+    assert_eq!(told.len(), 1);
+    assert!(
+        told[0].starts_with("Harbor: nobody seems to share 3 downloads."),
+        "{told:?}"
+    );
+
+    pipeline::cancel_all(&case.app, &ids, true).await.unwrap();
+    assert_eq!(case.states(), [JobState::Cancelled; 3]);
+    assert!(
+        case.app
+            .store
+            .follows()
+            .unwrap()
+            .iter()
+            .all(|own| own.id != follow)
+    );
 }
 
 #[tokio::test]

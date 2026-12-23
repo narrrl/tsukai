@@ -41,7 +41,7 @@
   })
   const wanted = (parts: StoryPart[]) => parts.flatMap((part) => part.wanted)
   function lack(parts: StoryPart[]): string {
-    if (parts.some(here)) return `Missing in ${name(parts[0]).replace(/^./, (first) => first.toLowerCase())}`
+    if (parts.some(here)) return `Missing in ${name(parts[0]).replace(/^(Season|Episodes)\b/, (first) => first.toLowerCase())}`
     if (parts.length === 1) return `${name(parts[0])} is not here`
     return `${parts.length} seasons are not here`
   }
@@ -51,10 +51,13 @@
   /** `Season 2`, or which stretch of it where it is several entries. */
   function name(part: StoryPart): string {
     if (part.role !== 'season') return part.title
-    if (seasons.length === 1 && (part.season ?? 1) === 1) return 'Episodes'
-    const split = seasons.some((other) => other !== part && other.season === part.season)
+    const own = seasons.filter((other) => other.line === part.line)
+    // The show went on under another name, which has a first season again.
+    const other = part.line === seasons[0].line ? '' : own[0].title
+    if (own.length === 1 && (part.season ?? 1) === 1) return other || 'Episodes'
+    const split = own.some((other) => other !== part && other.season === part.season)
     const from = part.before + 1
-    return `Season ${part.season}${!split ? '' : part.count ? `, E${from} to E${part.before + part.count}` : `, from E${from}`}`
+    return `${other && `${other}, `}Season ${part.season}${!split ? '' : part.count ? `, E${from} to E${part.before + part.count}` : `, from E${from}`}`
   }
   function told(part: StoryPart): string {
     if (part.status === 'NOT_YET_RELEASED') return 'not out yet'
@@ -165,6 +168,12 @@
         {/if}
       </li>
     {/if}
+    {#each story.renames as own (own.series)}
+      <li class="row spread">
+        <span class="grow">“{own.from}” looks like another show in Proton Stream <span class="soft small block">Beside the other seasons it would be called “{own.to}”.</span></span>
+        <button disabled={task.busy} onclick={() => task.run(async () => { await post(`/series/${own.series}/rename`, { title: own.to }); await changed() })}>Rename it</button>
+      </li>
+    {/each}
     {#if story.lost.length}
       <li>
         <details>

@@ -4,7 +4,7 @@
 //! crash the same state is worked on again, and every step looks at what is
 //! there before it acts.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -22,6 +22,8 @@ use crate::app::{App, free_space, now};
 
 /// How often a step is tried before a person is asked to look.
 const ATTEMPTS: u32 = 8;
+/// How long nothing at all may arrive before nobody is said to share it.
+const UNSHARED: i64 = 3600;
 
 /// Move every open job on as far as it goes.
 pub async fn advance(app: &App) -> Result<()> {
@@ -58,7 +60,47 @@ pub async fn advance(app: &App) -> Result<()> {
         }
     }
     if let Some(torrents) = torrents {
+        tell_unshared(app, &torrents).await?;
         clean(app, &torrents).await?;
+    }
+    Ok(())
+}
+
+/// Say it once when nothing of a download arrives, in one mail for a series.
+async fn tell_unshared(app: &App, torrents: &HashMap<String, TorrentStatus>) -> Result<()> {
+    let mut quiet: BTreeMap<i64, Vec<Job>> = BTreeMap::new();
+    for job in app.store.open_jobs()? {
+        let waits = job.state == JobState::Downloading
+            && !job.unshared_told
+            && now() - job.updated_at >= UNSHARED;
+        let nothing = torrents
+            .get(&job.info_hash)
+            .is_some_and(|status| !status.finished && status.done == 0 && status.down_speed == 0);
+        if let Some(series) = series_of(&job).filter(|_| waits && nothing) {
+            quiet.entry(series).or_default().push(job);
+        }
+    }
+    // Without the VPN nothing arrives either, and that is told by itself.
+    if quiet.is_empty() || !app.engine.status().await?.ready {
+        return Ok(());
+    }
+    for (id, jobs) in quiet {
+        let title = app.store.series(id)?.map_or(String::new(), |own| own.title);
+        let what = match &jobs[..] {
+            [job] => job.title.clone(),
+            _ => format!("{} downloads", jobs.len()),
+        };
+        app.tell(
+            EventKind::Held,
+            Some(id),
+            &format!(
+                "{title}: nobody seems to share {what}. Nothing has arrived in an hour. \
+                 It goes on by itself when somebody does; another release may be quicker."
+            ),
+        );
+        for job in jobs {
+            app.store.job_unshared_told(job.id)?;
+        }
     }
     Ok(())
 }
@@ -295,6 +337,7 @@ async fn put_away(app: &App, job: &Job, file: &JobFile, series: &Series) -> Resu
             && old.item.as_ref() == Some(&file.item)
             && owned.is_corrected_by(&file.rule, file.version, &edition)
     });
+    *app.uploading.lock() = Some((job.id, file.index));
     let filed = tsukai_drive::file(
         &*app.drive,
         &Filing {
@@ -307,7 +350,9 @@ async fn put_away(app: &App, job: &Job, file: &JobFile, series: &Series) -> Resu
             corrects: earlier.map(|old| old.uid.as_str()),
         },
     )
-    .await?;
+    .await;
+    *app.uploading.lock() = None;
+    let filed = filed?;
 
     app.store
         .set_series_folder(series.id, &filed.series_folder)?;
@@ -473,5 +518,24 @@ pub async fn cancel(app: &App, id: i64) -> Result<()> {
     app.store.set_job(id, JobState::Cancelled, now())?;
     // A series that was only added for this is not in the library.
     app.store.forget_bare()?;
+    Ok(())
+}
+
+/// Give up on several at once. With `unfollow`, so is what asked for them, or
+/// it would look for the same episodes elsewhere.
+pub async fn cancel_all(app: &App, ids: &[i64], unfollow: bool) -> Result<()> {
+    let mut follows = BTreeSet::new();
+    for id in ids {
+        let job = app.store.job(*id)?.context("no such job")?;
+        follows.extend(job.files.iter().filter_map(|file| file.follow_id));
+    }
+    if unfollow {
+        for id in follows {
+            app.store.remove_follow(id)?;
+        }
+    }
+    for id in ids {
+        cancel(app, *id).await?;
+    }
     Ok(())
 }

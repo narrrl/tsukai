@@ -20,7 +20,7 @@
   } = $props()
 
   // svelte-ignore state_referenced_locally
-  let folder = $state(title)
+  let folder = $state(place?.folder ?? title)
   // svelte-ignore state_referenced_locally
   let root = $state(roots[0].id)
   let groups = $state<Group[]>()
@@ -45,19 +45,33 @@
   /** One that is over is wanted whole, and best as one release. */
   const over = $derived(meta?.status === 'FINISHED')
   const fits = (one: Batch) => !!place?.season && one.seasons.includes(place.season)
+  /** Sources that count nobody are often right about it. */
+  const shared = (one: Batch) => one.seeders !== 0
+  const words = (text: string) => new Set(text.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean))
+  /** How much of a name of this one is in the title of a release. */
+  const named = (one: Batch) => {
+    const all = words(one.title)
+    return Math.max(...[title, ...names].map((name) => { const own = [...words(name)]; return own.filter((word) => all.has(word)).length / (own.length || 1) }))
+  }
+  /** Whether the number of its season is beyond doubt. The later half of one is a season of its own to many groups. */
+  const sure = $derived(!!place?.season && !place.before)
+  /** The best of several: by season or by name, and the first of a show before later ones. */
+  const best = (batches: Batch[]) => [...batches].sort((a, b) =>
+    (sure ? Number(fits(b)) - Number(fits(a)) : named(b) - named(a) || Number(fits(b)) - Number(fits(a)) || (a.seasons[0] ?? 1) - (b.seasons[0] ?? 1)) || Number(shared(b)) - Number(shared(a)))[0]
   function pick(one: Group) {
     picked = one.name
-    const whole = over ? [one.versions.findIndex((own) => own.batches.some(fits)), one.versions.findIndex((own) => own.batches.length)] : []
+    const whole = over ? [one.versions.findIndex((own) => own.batches.some((held) => fits(held) && shared(held))), one.versions.findIndex((own) => own.batches.some(fits)), one.versions.findIndex((own) => own.batches.length)] : []
     choose(one.versions, whole.find((at) => at >= 0) ?? 0)
   }
   function choose(versions: Version[], at: number) {
     const one = versions[at]
     chosen = at
-    batch = (one.batches.find(fits) ?? one.batches[0])?.source
+    batch = best(one.batches)?.source
     start = batch && (over || !one.items.length) ? 'whole' : 'all'
     const there = new Set(one.items.map((own) => Number(own.match(/^s(\d+)e/)?.[1] ?? 0)).filter(Boolean))
     // Which of several an entry is, only a person can tell when the show does not.
-    season = place?.season && there.has(place.season) ? place.season : there.size > 1 && meta ? null : ([...there].at(-1) ?? null)
+    const known = place?.season && one.items.some((own) => { const [, its, number] = own.match(/^s(\d+)e(\d+)/) ?? []; return Number(its) === place.season && Number(number) > (place.before ?? 0) })
+    season = known ? place!.season! : there.size > 1 && meta ? null : ([...there].at(-1) ?? null)
   }
   looking.run(async () => {
     // Groups release under one of its names; the first with an answer will do.
@@ -69,7 +83,7 @@
       if (found.length) break
     }
     groups = found
-    const whole = over && (found.find((one) => one.batches.some(fits)) ?? found.find((one) => one.batches.length))
+    const whole = over && (found.find((one) => one.batches.some((held) => fits(held) && shared(held))) ?? found.find((one) => one.batches.some(fits)) ?? found.find((one) => one.batches.length))
     if (found.length) pick(whole || found[0])
   })
   const release = $derived(version?.batches.find((one) => one.source === batch))
@@ -105,6 +119,10 @@
   <p class="soft small name">{release.title}</p>
   <TakeForm series={{ root_id: root, title: folder, meta }} {release} wanted={place?.wanted} taken={async (id) => go(`/series/${id}`)} />
 {:else}
+<details class="own">
+  <summary>Use your own link or .torrent file</summary>
+  <TakeForm series={{ root_id: root, title: folder, meta }} wanted={place?.wanted} taken={async (id) => go(`/series/${id}`)} />
+</details>
 <h2>Who should it come from?</h2>
 {#if looking.busy}<p class="soft">Asking your sources…</p>{/if}
 <Say task={looking} />
@@ -157,6 +175,8 @@
         </label>
         {#if start === 'whole'}
           <label class="wide"><span>Release</span><select bind:value={batch}>{#each version?.batches ?? [] as one (one.source)}<option value={one.source}>{[one.title, bytes(one.size), one.seeders != null && `${one.seeders} seeders`].filter(Boolean).join(', ')}</option>{/each}</select></label>
+          {#if release && !shared(release)}<p class="warn small wide">Nobody shares this one right now, so it may never arrive.</p>{/if}
+          {#if release && sure && release.seasons.length && !fits(release)}<p class="warn small wide">This says it is season {release.seasons.join(' and ')}. You are looking for season {place?.season}.</p>{/if}
         {/if}
         {#if start !== 'whole' && kind === 'anime' && seasons.length > 1}
           <label><span>Season</span><select bind:value={season} required>{#if !season}<option value={null} disabled>Which one is it?</option>{/if}{#each seasons as one (one)}<option value={one}>{one}</option>{/each}</select></label>
@@ -183,6 +203,7 @@
   .groups { max-height: 26rem; overflow-y: auto; }
   .block { display: block; }
   .go { margin-top: 1rem; }
+  .own { margin-top: 1rem; }
   .wide { grid-column: 1 / -1; min-width: 0; }
   form { margin-top: 1.2rem; }
 </style>

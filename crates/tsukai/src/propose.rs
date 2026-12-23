@@ -124,6 +124,15 @@ pub fn is_later_season_alone(files: &[LibraryFile]) -> bool {
     seasons.len() == 1 && !seasons.contains(&1)
 }
 
+/// Whether what comes next lies in the series' folder without one for its
+/// season. In a new series that depends on how the library is laid out.
+pub fn is_season_alone(files: &[LibraryFile], coming: &BTreeSet<u32>, by_entry: bool) -> bool {
+    match files.is_empty() {
+        true => by_entry && coming.len() == 1,
+        false => is_later_season_alone(files),
+    }
+}
+
 /// The numbers missing in between, by season for anime.
 pub fn missing(series: &Series, items: &[Item]) -> Vec<Item> {
     let known = series.meta.as_ref().and_then(|meta| {
@@ -684,5 +693,13 @@ mod tests {
         assert!(matches!(&changes[1], Change::Move { uid, season: 1, .. } if uid == "s"));
         assert!(matches!(&changes[0], Change::Move { uid, season: 1, .. } if uid == "b"));
         assert!(matches!(&changes[2], Change::Trash { uid, .. } if uid == "d"));
+    }
+
+    #[test]
+    fn a_new_season_lies_as_the_library_does() {
+        let (one, two) = (BTreeSet::from([4]), BTreeSet::from([1, 2]));
+        assert!(is_season_alone(&[], &one, true));
+        assert!(!is_season_alone(&[], &one, false));
+        assert!(!is_season_alone(&[], &two, true));
     }
 }

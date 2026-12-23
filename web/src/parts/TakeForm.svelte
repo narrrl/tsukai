@@ -24,7 +24,22 @@
   let seasons = $state<(number | null)[]>([])
   let chosen = $state<number[]>([])
   const task = new Task()
-  const source = $derived(release?.source ?? pasted.trim())
+  /** A `.torrent` from this computer, as an address that holds all of it. */
+  let file = $state('')
+  const source = $derived(release?.source ?? (file || pasted.trim()))
+  async function open(event: Event & { currentTarget: HTMLInputElement }) {
+    const given = event.currentTarget.files?.[0]
+    event.currentTarget.value = ''
+    if (!given) return
+    if (given.size > 1_000_000) {
+      task.error = 'This is too large for a .torrent file.'
+      return
+    }
+    const bytes = new Uint8Array(await given.arrayBuffer())
+    file = `data:application/x-bittorrent;base64,${btoa(Array.from(bytes, (byte) => String.fromCharCode(byte)).join(''))}`
+    pasted = ''
+    look()
+  }
 
   const two = (number: number) => String(number).padStart(2, '0')
   function read(file: File): string | null {
@@ -72,7 +87,7 @@
       if (!looked) return
       const into = await post<number>('/take', { ...goal, source, title: looked.title, files: picked.map((file) => ({ index: file.index, item: read(file) })) })
       looked = undefined
-      pasted = ''
+      pasted = file = ''
       await taken(into)
       return 'In the queue.'
     })
@@ -87,9 +102,10 @@
 </script>
 
 {#if !release}
-  <form class="row" onsubmit={(event) => { event.preventDefault(); look() }}>
-    <input bind:value={pasted} aria-label="Address of a .torrent file, or a magnet link" placeholder="Address of a .torrent file, or a magnet link" required />
+  <form class="row" onsubmit={(event) => { event.preventDefault(); file = ''; look() }}>
+    <input bind:value={pasted} aria-label="Magnet link, or address of a torrent" placeholder="Magnet link, or address of a torrent or its page" required />
     <button disabled={task.busy}>{task.busy && !looked ? 'Reading…' : 'Show files'}</button>
+    <label class="file">or <input type="file" accept=".torrent,application/x-bittorrent" disabled={task.busy} onchange={open} /></label>
   </form>
 {:else if task.busy && !looked}<p class="soft">Reading what is in it…</p>{/if}
 <Say {task} />
@@ -139,6 +155,7 @@
 
 <style>
   form input { flex: 1 1 18rem; width: auto; }
+  .file { display: flex; align-items: center; gap: 0.5rem; }
   .part { padding: 0.6rem 0; }
   .season { display: flex; align-items: center; gap: 0.5rem; }
   .season input { width: 4.5rem; }

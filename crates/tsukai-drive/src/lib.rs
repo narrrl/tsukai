@@ -73,6 +73,10 @@ pub trait Drive: Send + Sync {
     async fn upload(&self, parent: &str, name: &str, from: &Path) -> Result<String>;
     /// Upload a new revision, which keeps the file's id.
     async fn revise(&self, file: &str, from: &Path) -> Result<()>;
+    /// How much of the file being uploaded has been read for it so far.
+    fn sent(&self) -> u64 {
+        0
+    }
     async fn rename(&self, uid: &str, name: &str) -> Result<()>;
     async fn move_to(&self, uids: &[String], folder: &str) -> Result<()>;
     async fn trash(&self, uids: &[String]) -> Result<()>;

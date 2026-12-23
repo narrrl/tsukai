@@ -10,10 +10,11 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
-use crate::fetch::Fetcher;
+use crate::fetch::{Fetcher, torrent_on};
 use crate::torrents::{Source, Torrents};
 use crate::{AddTorrent, EngineConfig, EngineStatus, FeedEntry, TorrentInfo, TorrentStatus, feed};
 
@@ -222,6 +223,9 @@ async fn status(State(running): State<Arc<Running>>) -> Json<EngineStatus> {
     })
 }
 
+/// What a `.torrent` file given as an address begins with.
+const TORRENT_DATA: &str = "data:application/x-bittorrent;base64,";
+
 async fn read_feed(
     State(running): State<Arc<Running>>,
     Json(url): Json<Address>,
@@ -235,7 +239,22 @@ impl Running {
         if address.starts_with("magnet:") {
             return Ok(Source::Magnet(address.to_owned()));
         }
-        Ok(Source::File(self.fetcher.get(address).await?))
+        if let Some(file) = address.strip_prefix(TORRENT_DATA) {
+            let bytes = base64::engine::general_purpose::STANDARD.decode(file);
+            return Ok(Source::File(
+                bytes.context("the file did not arrive whole")?,
+            ));
+        }
+        let body = self.fetcher.get(address).await?;
+        // A torrent is a dictionary, which begins with a `d`.
+        if body.first() == Some(&b'd') {
+            return Ok(Source::File(body));
+        }
+        let link = torrent_on(&String::from_utf8_lossy(&body), address)?;
+        if link.starts_with("magnet:") {
+            return Ok(Source::Magnet(link));
+        }
+        Ok(Source::File(self.fetcher.get(&link).await?))
     }
 }
 

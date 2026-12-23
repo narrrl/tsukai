@@ -180,8 +180,8 @@ pub struct Part {
     pub aired: Vec<Aired>,
     /// The series folder with most of it.
     pub series: Option<i64>,
-    /// Which run it is part of: entries that follow one another share it.
-    #[serde(skip)]
+    /// Which run it is part of: the entries of one show that follow one another
+    /// share it.
     pub line: usize,
 }
 
@@ -215,7 +215,40 @@ impl Part {
     }
 }
 
+/// A name for the folder of a later season that lies beside the one called
+/// `first`. Proton Stream takes what stands before `Season 2` for the show, so
+/// `Harbor: Low Tide Season 2` would be another one than `Harbor`.
+pub fn beside(name: &str, first: &str) -> String {
+    let read = |name: &str| match naming::classify_folder(name) {
+        naming::FolderRole::Title(parsed) => Some((parsed.title, parsed.season)),
+        _ => None,
+    };
+    let (Some((show, Some(season))), Some((first, _))) = (read(name), read(first)) else {
+        return name.to_owned();
+    };
+    if first.is_empty() || layout::same_series(&show, &first) {
+        return name.to_owned();
+    }
+    match name.strip_prefix(show.as_str()) {
+        Some(rest) => format!("{first}{rest}"),
+        None => format!("{first} Season {season}"),
+    }
+}
+
 impl Story {
+    /// What the folder of a season is to be called where each has its own.
+    /// `title` tells what a series is called.
+    pub fn folder_name(&self, part: &Part, title: impl Fn(i64) -> Option<String>) -> String {
+        let first = match part.role {
+            Role::Season => self.home(part.line).and_then(title),
+            _ => None,
+        };
+        match first {
+            Some(first) => beside(part.titled_like(&first), &first),
+            None => part.titled_like(&self.title).to_owned(),
+        }
+    }
+
     /// The entry and number of a file.
     pub fn place_of(&self, uid: &str) -> Option<(&Part, u32)> {
         self.parts.iter().find_map(|part| {
@@ -388,8 +421,8 @@ fn tell(
 ) -> Story {
     let mut slots = lines(entries, ids);
     let mut lost: Vec<Spot> = Vec::new();
-    let mut from_zero: HashSet<u32> = HashSet::new();
-    let mut as_aired = 0usize;
+    let mut from_zero: HashSet<(usize, u32)> = HashSet::new();
+    let mut as_aired: HashSet<usize> = HashSet::new();
     let mut groups = 0;
     for shelf in shelves {
         shelve(
@@ -415,7 +448,10 @@ fn tell(
         .collect();
     let parts: Vec<Part> = slots
         .iter()
-        .map(|slot| part(slot, begun.contains(&slot.line), &from_zero, as_aired > 0))
+        .map(|slot| {
+            let (begun, aired) = (begun.contains(&slot.line), as_aired.contains(&slot.line));
+            part(slot, begun, &from_zero, aired)
+        })
         .collect();
 
     let mut sizes: Vec<(usize, i64)> = shelves
@@ -489,19 +525,52 @@ fn lines<'a>(entries: &'a HashMap<u64, Entry>, ids: &BTreeSet<u64>) -> Vec<Slot<
             .copied()
             .filter(|at| slots[*at].entry.is_season())
             .collect();
-        let numbers = count_seasons(seasons.iter().map(|at| {
-            let meta = &slots[*at].entry.meta;
-            (meta.titles.as_slice(), meta.count)
-        }));
-        for (at, place) in seasons.into_iter().zip(numbers) {
-            slots[at].place = Some(place);
+        // A show may go on as another: `Lanterns` ends, and `Lighthouse` tells
+        // of the children. Everyone counts the seasons of each on their own.
+        let mut shows: Vec<Vec<usize>> = Vec::new();
+        for at in seasons {
+            match shows.last_mut() {
+                Some(show)
+                    if goes_on(show.iter().map(|own| slots[*own].entry), slots[at].entry) =>
+                {
+                    show.push(at);
+                }
+                _ => shows.push(vec![at]),
+            }
         }
+        for show in &shows {
+            let numbers = count_seasons(show.iter().map(|at| {
+                let meta = &slots[*at].entry.meta;
+                (meta.titles.as_slice(), meta.count)
+            }));
+            for (at, place) in show.iter().zip(numbers) {
+                slots[*at].place = Some(place);
+            }
+        }
+        // A film or special goes with the show that was on before it.
         for at in own {
-            slots[at].line = line;
+            let show = shows.iter().rposition(|show| show[0] <= at).unwrap_or(0);
+            slots[at].line = line + show;
         }
-        line += 1;
+        line += shows.len().max(1);
     }
     slots
+}
+
+/// Whether `entry` goes on with a show, going by its name.
+fn goes_on<'a>(mut show: impl Iterator<Item = &'a Entry>, entry: &Entry) -> bool {
+    let best = |entry: &'a Entry| &entry.meta.titles[..entry.meta.titles.len().min(2)];
+    let titles = || entry.meta.titles.iter().take(2);
+    // Television counts on where only the name has changed.
+    let anew = |own: &Aired| (own.season, own.number) == (1, 1);
+    !entry.numbering.first().is_none_or(anew)
+        || show.any(|own| {
+            let known = best(own);
+            titles().any(|title| {
+                let same = known.iter().any(|own| layout::same_series(own, title));
+                same || pack::is_sequel(title, known)
+            })
+        })
 }
 
 /// The first episode of a file that holds a few, given the last: 133 for
@@ -528,8 +597,8 @@ fn shelve<'a>(
     shelf: &'a Shelf,
     slots: &mut [Slot<'a>],
     lost: &mut Vec<Spot<'a>>,
-    from_zero: &mut HashSet<u32>,
-    as_aired: &mut usize,
+    from_zero: &mut HashSet<(usize, u32)>,
+    as_aired: &mut HashSet<usize>,
     groups: &mut usize,
 ) {
     let own = shelf
@@ -598,10 +667,10 @@ fn shelve<'a>(
         }
         let main = best.map(|(_, scheme)| scheme);
         if main == Some(Scheme::FromZero) {
-            from_zero.extend(season);
+            from_zero.extend(season.map(|season| (line, season)));
         }
         if matches!(main, Some(Scheme::Aired | Scheme::AiredThrough)) {
-            *as_aired += run.len();
+            as_aired.insert(line);
         }
         let mut open = Vec::new();
         for (number, file) in run {
@@ -877,7 +946,7 @@ fn finish_run<'a>(slots: &mut [Slot<'a>], lost: &mut Vec<Spot<'a>>) {
     }
 }
 
-fn part(slot: &Slot, main: bool, from_zero: &HashSet<u32>, as_aired: bool) -> Part {
+fn part(slot: &Slot, main: bool, from_zero: &HashSet<(usize, u32)>, as_aired: bool) -> Part {
     let entry = slot.entry;
     let role = match slot.place {
         Some(_) if main => Role::Season,
@@ -905,7 +974,7 @@ fn part(slot: &Slot, main: bool, from_zero: &HashSet<u32>, as_aired: bool) -> Pa
         (Some(aired), Some(_)) => (Some(aired.season), aired.number.saturating_sub(1)),
         (_, None) => (None, 0),
         (_, Some((season, before))) => {
-            let zero = u32::from(from_zero.contains(&season));
+            let zero = u32::from(from_zero.contains(&(slot.line, season)));
             (Some(season), before.saturating_sub(zero))
         }
     };
@@ -914,7 +983,7 @@ fn part(slot: &Slot, main: bool, from_zero: &HashSet<u32>, as_aired: bool) -> Pa
         let (season, number) = match (aired, numbering.get(*number as usize - 1)) {
             (Some(_), Some(own)) => (own.season, own.number),
             (Some(first), None) => (first.season, first.number + number - 1),
-            _ if from_zero.contains(&season) => (season, before + number - 1),
+            _ if from_zero.contains(&(slot.line, season)) => (season, before + number - 1),
             _ => (season, before + number),
         };
         Some(Item::Episode { season, number })

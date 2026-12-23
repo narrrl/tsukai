@@ -4,12 +4,14 @@
 //! request never reaches a private address: beside this process sit the VPN
 //! container's control server and, in the embedded setup, the whole network.
 
+use std::collections::BTreeSet;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use regex::Regex;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use url::{Host, Url};
 
@@ -141,9 +143,51 @@ impl Fetcher {
     }
 }
 
+/// The one torrent a page is about: its file, or else its magnet link.
+pub fn torrent_on(page: &str, address: &str) -> Result<String> {
+    static LINK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)href\s*=\s*["'](magnet:\?[^"']+|[^"']+\.torrent(?:\?[^"']*)?)["']"#)
+            .unwrap()
+    });
+    let base = Url::parse(address).context("this is not a valid address")?;
+    let (mut magnets, mut files) = (BTreeSet::new(), BTreeSet::new());
+    for found in LINK.captures_iter(page) {
+        let link = found[1].replace("&amp;", "&");
+        if link.starts_with("magnet:") {
+            magnets.insert(link);
+        } else if let Ok(link) = base.join(&link) {
+            files.insert(link.to_string());
+        }
+    }
+    if files.is_empty() && magnets.is_empty() {
+        bail!("there is no torrent at this address");
+    }
+    let mut one = [files, magnets]
+        .into_iter()
+        .filter(|links| links.len() == 1);
+    let one = one.next().and_then(|links| links.into_iter().next());
+    one.context("this page lists several torrents; open the one you want and copy its address")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_page_about_one_torrent_leads_to_it() {
+        let page = "https://example.org/view/7";
+        let file = r#"<a href="/download/7.torrent">Torrent</a>"#;
+        let magnet = r#"<a href='magnet:?xt=urn:btih:ab&amp;dn=Harbor'>Magnet</a>"#;
+        let read = |html: &str| torrent_on(html, page);
+        assert_eq!(
+            read(&format!("{file}{magnet}{file}")).unwrap(),
+            "https://example.org/download/7.torrent"
+        );
+        assert_eq!(read(magnet).unwrap(), "magnet:?xt=urn:btih:ab&dn=Harbor");
+        assert!(read("<p>Not found</p>").is_err());
+        let list = format!("{file}{}", file.replace('7', "8"));
+        assert!(read(&list).unwrap_err().to_string().contains("several"));
+    }
 
     #[test]
     fn private_addresses_are_told_from_public_ones() {

@@ -125,7 +125,7 @@
   {#if aside}<p class="small"><button class="link" onclick={() => (wide = true)}>Show {aside} {aside === 1 ? 'release' : 'releases'} that {aside === 1 ? 'says it is' : 'say they are'} of another season</button> <span class="soft">Groups do not always count seasons like AniList.</span></p>{/if}
 {/if}
 <details>
-  <summary>Paste a torrent address or magnet link</summary>
+  <summary>Use your own link or .torrent file</summary>
   <TakeForm {series} {taken} />
 </details>
 

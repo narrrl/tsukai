@@ -24,6 +24,7 @@ use crate::story::{Aired, Entry};
 const STEPS: &[Step] = &[
     Step::Sql(include_str!("schema.sql")),
     Step::Sql(include_str!("schema-2.sql")),
+    Step::Sql(include_str!("schema-3.sql")),
 ];
 /// "TSUK"
 const SCHEMA: Schema = Schema::new(STEPS).application_id(0x5453_554b);
@@ -181,7 +182,9 @@ pub struct Follow {
 pub struct Job {
     pub id: i64,
     pub info_hash: String,
-    /// Where the torrent came from: a `.torrent` address or a magnet link.
+    /// Where the torrent came from: an address, a magnet link, or the file
+    /// itself, which is too much to list.
+    #[serde(skip_serializing)]
     pub source: String,
     pub title: String,
     pub state: JobState,
@@ -191,6 +194,8 @@ pub struct Job {
     pub created_at: i64,
     pub updated_at: i64,
     pub filed_at: Option<i64>,
+    /// Its owner knows that nobody shares it.
+    pub unshared_told: bool,
     pub files: Vec<JobFile>,
 }
 
@@ -334,6 +339,7 @@ fn job(row: &Row<'_>) -> rusqlite::Result<Job> {
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
         filed_at: row.get("filed_at")?,
+        unshared_told: row.get("unshared_told")?,
         files: Vec::new(),
     })
 }
@@ -986,6 +992,11 @@ impl Store {
              WHERE id = ?1",
             params![id, state.as_str(), now],
         )?;
+        Ok(())
+    }
+
+    pub fn job_unshared_told(&self, id: i64) -> Result<()> {
+        self.run("UPDATE jobs SET unshared_told = 1 WHERE id = ?1", [id])?;
         Ok(())
     }
 

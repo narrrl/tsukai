@@ -592,7 +592,7 @@ fn strip_notes(text: &str) -> String {
 /// Whether a bracket says something about the release and is no other name.
 fn is_note(text: &str) -> bool {
     static NOTE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)^(?:ep(?:isode)?s?\b[:.]?\s?\d|cour \d|part \d|with |fixed|missing|colou?r)|\b(?:seasons|fixed|corrected|disney\+?|only|ncop|nced|ovas?)\b")
+        Regex::new(r"(?i)^(?:ep(?:isode)?s?\b[:.]?\s?\d|cour \d|part \d|with |fixed|missing|colou?r)|\b(?:seasons|fixed|corrected|disney\+?|only|ncop|nced|ovas?|dub(?:bed|s)?)\b")
             .unwrap()
     });
     looks_technical(text) || NOTED_RANGE.is_match(text) || NOTE.is_match(text)
@@ -1002,6 +1002,19 @@ mod tests {
         }
         let both = Release::parse(table[5].0, Kind::Manga);
         assert_eq!(both.aliases[1].title, "Glass Harbor");
+    }
+
+    #[test]
+    fn what_it_is_spoken_in_is_no_name() {
+        let title = "[Oak] Harbor - S04E07 [English Dub] [WEB-DL 1080p] (Glass Harbor III | S4)";
+        let release = Release::parse(title, Kind::Anime);
+        assert_eq!(
+            release.aliases,
+            [
+                alias("Harbor", Some(4), Some(7)),
+                alias("Glass Harbor III", Some(4), Some(7)),
+            ]
+        );
     }
 
     #[test]

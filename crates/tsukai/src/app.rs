@@ -34,6 +34,8 @@ pub struct App {
     pub feeds: Feeds,
     pub browser: Browser,
     pub collecting: Mutex<Progress>,
+    /// The file on its way to Drive, as its job and its place in it.
+    pub uploading: Mutex<Option<(i64, usize)>>,
     /// Work to do now rather than at the next tick.
     pub nudge: Notify,
     pub health: Mutex<Health>,
@@ -70,6 +72,7 @@ impl App {
             feeds: Feeds::default(),
             browser: Browser::default(),
             collecting: Mutex::default(),
+            uploading: Mutex::default(),
             nudge: Notify::new(),
             health: Mutex::default(),
         }

@@ -306,9 +306,13 @@ async fn take(State(web): Shared, Path(id): Path<i64>, Json(body): Json<Choice>)
     Ok(Json(taken))
 }
 
-/// Leave alone what waits for its download.
-async fn stop(State(web): Shared, Path(id): Path<i64>) -> Answer<usize> {
-    Ok(Json(web.app.store.stop_finds(id)?))
+/// Leave out all that waits, for an answer or for its download.
+async fn stop(State(web): Shared, Path(id): Path<i64>, Json(body): Json<OfState>) -> Answer<usize> {
+    let state = body.state.parse().ok().context("there is no such list")?;
+    if !matches!(state, FindState::Found | FindState::Wanted) {
+        return Err(anyhow::anyhow!("nothing there waits").into());
+    }
+    Ok(Json(web.app.store.pass_finds(id, state)?))
 }
 
 #[cfg(test)]

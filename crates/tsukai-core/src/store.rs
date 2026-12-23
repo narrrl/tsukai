@@ -1386,11 +1386,11 @@ impl Store {
         Ok(taken)
     }
 
-    /// Pass on whatever waits for its download.
-    pub fn stop_finds(&self, errand_id: i64) -> Result<usize> {
+    /// Pass on whatever is in a state.
+    pub fn pass_finds(&self, errand_id: i64, state: FindState) -> Result<usize> {
         self.run(
-            "UPDATE finds SET state = 'passed' WHERE errand_id = ?1 AND state = 'wanted'",
-            [errand_id],
+            "UPDATE finds SET state = 'passed' WHERE errand_id = ?1 AND state = ?2",
+            params![errand_id, state.as_str()],
         )
     }
 
@@ -1805,7 +1805,7 @@ mod tests {
         assert_eq!(store.count_finds(id, FindState::Found).unwrap().0, 0);
         // Unless its owner thinks better of it.
         assert_eq!(store.take_finds(id, &["a".into()]).unwrap(), 1);
-        assert_eq!(store.stop_finds(id).unwrap(), 1);
+        assert_eq!(store.pass_finds(id, FindState::Wanted).unwrap(), 1);
     }
 
     #[test]

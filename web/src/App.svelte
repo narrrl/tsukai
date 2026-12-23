@@ -37,7 +37,7 @@
   const title = $derived(route.path.match(/^\/title\/(anime|manga)\/(\d+)$/))
   const here = (path: string) =>
     route.path === path ||
-    (path === '/library' && (!!series || ['/review', '/collection'].includes(route.path))) ||
+    (path === '/library' && (!!series || ['/review', '/collection', '/other'].includes(route.path))) ||
     (path === '/discover' && (!!title || !!entry || route.path === '/add'))
 
   let searching = $state(false)
@@ -78,7 +78,7 @@
   <main>
     {#if series}
       {#key series}<Series id={Number(series)} />{/key}
-    {:else if route.path === '/library' || route.path === '/collection'}
+    {:else if ['/library', '/collection', '/other'].includes(route.path)}
       <Library />
     {:else if title}
       {#key route.path}<Title kind={title[1] as 'anime' | 'manga'} id={Number(title[2])} />{/key}

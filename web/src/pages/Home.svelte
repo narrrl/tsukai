@@ -111,6 +111,9 @@
   {#each home.decisions as decision (decision.id)}
     <Question {decision} answered={load} />
   {/each}
+  {#each home.looked_back as one (one.series)}
+    <p class="card row spread"><span><strong>{one.title}</strong>: the look back found {one.count} {one.count === 1 ? 'release' : 'releases'}{one.bytes ? `, ${bytes(one.bytes)}` : ''}</span><a class="button main" href="/series/{one.series}">Choose</a></p>
+  {/each}
   {#each troubles as trouble (trouble)}<p class="card warn">{trouble}</p>{/each}
 
   {#if steps.some(([done]) => !done)}
@@ -144,7 +147,7 @@
     <ul class="shelf">
       {#each arrived as one (one.id)}
         {const title = $derived(titles[one.id] ?? one.text)}
-        <li><a class="tile" href="/series/{one.id}">{@render cover(one.id, title)}<strong>{title}</strong><span class="small soft">{one.count > 1 ? `${one.count} files` : one.text.replace(title, '').trim() || 'New'}, {when(one.at)}</span></a></li>
+        <li><a class="tile" href="/series/{one.id}">{@render cover(one.id, title)}<strong>{title}</strong><span class="small soft">{one.count > 1 ? `${one.count} files` : one.text.replace(title, '').replace(/^:/, '').trim() || 'New'}, {when(one.at)}</span></a></li>
       {/each}
     </ul>
   {/if}

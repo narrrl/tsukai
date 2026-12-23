@@ -1,4 +1,4 @@
-export type Kind = 'anime' | 'manga'
+export type Kind = 'anime' | 'manga' | 'other'
 
 export interface Seeding {
   mode: 'ratio_or_time' | 'none' | 'disk_budget'
@@ -218,7 +218,7 @@ export interface Group {
 /** Files of a release that belong together, such as one season. */
 export interface Part {
   name: string
-  sort: 'season' | 'film' | 'extras' | 'books'
+  sort: 'season' | 'film' | 'extras' | 'books' | 'files'
   season: number | null
 }
 
@@ -339,6 +339,64 @@ export interface Home {
   free_bytes: number | null
   mail_error: string | null
   scan_error: string | null
+  /** Look backs whose finds wait for a choice. */
+  looked_back: { series: number; title: string; count: number; bytes: number }[]
+}
+
+/** A site to look at, with `{query}`, `{user}` and `{page}` left open. */
+export interface Site {
+  feed: string
+  /** Null for one that shows nothing but its feed. */
+  pages: string | null
+}
+
+/** What a watch looks for. Times are epoch seconds. */
+export interface Errand {
+  places: Site[]
+  words: string
+  pattern: string | null
+  excluded: string[]
+  uploader: string | null
+  min_size: number | null
+  max_size: number | null
+  new: boolean
+  past: { from: number | null; until: number | null } | null
+  seeding: Seeding | null
+}
+
+export interface Watch {
+  id: number
+  series_id: number
+  title: string
+  enabled: boolean
+  rule: Errand
+  progress: { trails: { feed: string; reached: number | null; entries: number; catching_up: boolean; done: boolean; span: { from: number | null; until: number | null } }[] }
+  looking_back: boolean
+  /** How many, and their size. */
+  found: [number, number]
+  wanted: [number, number]
+  queued: [number, number]
+  passed: [number, number]
+  failed: [number, number]
+  found_at: number | null
+  read_at: number | null
+  trouble: string | null
+}
+
+export interface Find {
+  release: string
+  title: string
+  size: number | null
+  published: number | null
+  error: string | null
+}
+
+/** What a rule makes of one entry of a site. */
+export interface Judged {
+  title: string
+  published: number | null
+  size: number | null
+  refused: string | null
 }
 
 export interface Found {

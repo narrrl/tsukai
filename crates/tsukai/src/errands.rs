@@ -288,7 +288,7 @@ async fn turn_page(app: &App, mut errand: StoredErrand) -> Result<bool> {
     } else {
         errand.progress.trails[at] = trail;
     }
-    app.store.note_finds(&errand, &finds, now())
+    Ok(app.store.note_finds(&errand, &finds, now())?)
 }
 
 /// Say it once when a look back is through.

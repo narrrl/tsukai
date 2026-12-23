@@ -5,6 +5,7 @@
   import { live, Task } from '../lib/task.svelte'
   import type { Change, Collection, Follow, Found, Job, LibraryFile, Preset, Rule, Series, Tile, Waiting } from '../lib/types'
   import Episodes from '../parts/Episodes.svelte'
+  import Folder from './Folder.svelte'
   import Ghosts from '../parts/Ghosts.svelte'
   import Icon from '../parts/Icon.svelte'
   import PresetForm from '../parts/PresetForm.svelte'
@@ -142,7 +143,9 @@
     change.do === 'trash' ? 'To Drive’s trash' : change.do === 'move' ? `To season ${change.season}` : `Rename to ${change.to}`
 </script>
 
-{#if page}
+{#if page?.series.kind === 'other'}
+  <Folder series={page.series} files={page.files} jobs={page.jobs} {load} />
+{:else if page}
   {const { series, follows, jobs, missing } = $derived(page)}
   <div class="head">
     {#if page.cover}<img src="/api/series/{id}/cover" alt="" />{/if}

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { get, post } from '../lib/api'
-  import { bytes, ranges, when } from '../lib/format'
+  import { bytes, item, ranges, when } from '../lib/format'
   import { live, Task } from '../lib/task.svelte'
   import type { Job, Torrent, Upload } from '../lib/types'
   import Ghosts from '../parts/Ghosts.svelte'
@@ -28,6 +28,7 @@
   /** Episodes as ranges, and extras counted rather than named. */
   const summary = (job: Job) => {
     const items = [...new Set(job.files.map((file) => file.item))]
+    if (items[0]?.startsWith('/')) return items.length === 1 ? item(items[0]) : `${items.length} files`
     const extras = items.filter((one) => one.startsWith('x')).length
     const run = items.filter((one) => !one.startsWith('x')).sort((a, b) => a.localeCompare(b, 'en', { numeric: true }))
     return [run.length && ranges(run), extras && `${extras} ${extras === 1 ? 'extra' : 'extras'}`].filter(Boolean).join(', ')

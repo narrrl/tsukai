@@ -1,12 +1,13 @@
 <script lang="ts">
   import { get, post, put, remove } from '../lib/api'
-  import { bytes, edition, item, onDay, ranges, when } from '../lib/format'
+  import { bytes, edition, item, onDay, ranges, wanted, when } from '../lib/format'
   import { go } from '../lib/route.svelte'
   import { live, Task } from '../lib/task.svelte'
-  import type { Change, Collection, Follow, Found, Job, LibraryFile, Rule, Series, Tile } from '../lib/types'
+  import type { Change, Collection, Follow, Found, Job, LibraryFile, Preset, Rule, Series, Tile, Waiting } from '../lib/types'
   import Episodes from '../parts/Episodes.svelte'
   import Ghosts from '../parts/Ghosts.svelte'
   import Icon from '../parts/Icon.svelte'
+  import PresetForm from '../parts/PresetForm.svelte'
   import RuleForm from '../parts/RuleForm.svelte'
   import Say from '../parts/Say.svelte'
   import Films from '../parts/Films.svelte'
@@ -65,6 +66,26 @@
     editing = undefined
     await load()
   }
+  /** A follow nobody has released anything for yet, and who may. */
+  let asking = $state<{ follow: Follow; preset: Preset }>()
+  const ask = () => task.run(async () => {
+    const { follow, preset } = asking!
+    await put(`/follows/${follow.id}`, { rule: { ...follow.rule, waits: { ...follow.rule.waits, preset, told: false } }, enabled: follow.enabled })
+    asking = undefined
+    await load()
+    return 'Saved.'
+  })
+  /** Name a group by hand instead of waiting for the first. */
+  const decide = (follow: Follow) => task.run(async () => {
+    const rule = await get<Rule>(`/series/${id}/proposal`)
+    asking = undefined
+    editing = { follow, rule: { ...rule, season: follow.rule.waits!.season !== 1 ? follow.rule.waits!.season : null, flat: follow.rule.flat, from: null } }
+  })
+  const due = (one: Waiting) => (one.airs && one.airs * 1000 > Date.now() ? `episode 1 airs ${onDay(one.airs).replace(/^To/, 'to')}` : one.airs || one.out ? 'looking for episode 1' : 'no day is known yet')
+  const doing = (one: Follow) => ({
+    waiting: '', paused: 'paused', done: 'complete, so its feeds are not read any more',
+    active: one.found_at ? `last found something ${when(one.found_at)}` : 'nothing found yet',
+  })[one.standing]
   const pause = (follow: Follow) => task.run(async () => {
     await put(`/follows/${follow.id}`, { rule: follow.rule, enabled: !follow.enabled })
     await load()
@@ -142,7 +163,7 @@
       {#if missing.length && !story}<p class="warn">Missing: {ranges(missing)}</p>{/if}
       <div class="row actions">
         {#if !follows.length}<button class="main" disabled={task.busy} onclick={() => { propose(); show('following') }}>Follow</button>
-        {:else}<a class="button" href="#following" onclick={(event) => { event.preventDefault(); event.stopPropagation(); show('following') }}>{follows.some((one) => one.enabled) ? `Following ${follows.find((one) => one.enabled)!.rule.group ?? 'any group'}` : 'Paused'}</a>{/if}
+        {:else}<a class="button" href="#following" onclick={(event) => { event.preventDefault(); event.stopPropagation(); show('following') }}>{follows.every((one) => !one.enabled) ? 'Paused' : follows.some((one) => one.standing === 'waiting') ? 'Waiting for episode 1' : `Following ${follows.find((one) => one.enabled)!.rule.group ?? 'any group'}`}</a>{/if}
         <button class={{ main: follows.length > 0 && missing.length > 0 }} onclick={() => { finding = true; show('releases') }}>Find releases</button>
         <details class="menu" bind:this={menu}>
           <summary aria-label="More"><Icon name="more" /></summary>
@@ -195,7 +216,7 @@
   {#if story}
     <h2>Episodes</h2>
     <section class="card">
-      {#if !story.unclear && story.parts.some((part) => part.role === 'season')}<Episodes {story} {jobs} series={id} />{/if}
+      {#if !story.unclear && story.parts.some((part) => part.role === 'season')}<Episodes {story} {jobs} series={id} entry={series.meta?.anilist_id} />{/if}
       <Story {story} choices={all!.choices} group={follows[0]?.rule.group ?? usual} {changed} head={false} bars={story.unclear} />
     </section>
   {/if}
@@ -204,16 +225,30 @@
   {#each follows as follow (follow.id)}
     <div class="card row spread">
       <span>
+        {#if follow.rule.waits}
+          <strong>{follow.rule.waits.title}</strong>, {due(follow.rule.waits)}
+          <span class="soft small block">{wanted(follow.rule.waits.preset)}{follow.enabled ? '' : ', paused'}</span>
+        {:else}
         <strong>{follow.rule.group ?? 'Any group'}</strong>{edition(follow.rule.edition, follow.rule.height) && `, ${edition(follow.rule.edition, follow.rule.height)}`}{follow.rule.season ? `, season ${follow.rule.season}` : ''}
-        <span class="soft small">{follow.enabled ? (follow.found_at ? `last found something ${when(follow.found_at)}` : 'nothing found yet') : 'paused'}</span>
+        <span class="soft small">{doing(follow)}</span>
+        {/if}
       </span>
       <span class="row">
-        <button onclick={() => (editing = { follow, rule: follow.rule })}>Edit</button>
+        {#if follow.rule.waits}
+          <button onclick={() => (asking = { follow, preset: $state.snapshot(follow.rule.waits!.preset) })}>Edit</button>
+          {#if follow.rule.waits.out}<button disabled={task.busy} onclick={() => decide(follow)}>Choose a group</button>{/if}
+        {:else}<button onclick={() => (editing = { follow, rule: follow.rule })}>Edit</button>{/if}
         <button onclick={() => pause(follow)}>{follow.enabled ? 'Pause' : 'Resume'}</button>
         <button onclick={() => stop(follow)}>Stop following</button>
       </span>
     </div>
   {/each}
+  {#if asking}
+    <form class="card" onsubmit={(event) => { event.preventDefault(); ask() }}>
+      <PresetForm bind:value={asking.preset} needed />
+      <div class="row last"><button class="main" disabled={task.busy}>Save</button><button type="button" onclick={() => (asking = undefined)}>Close</button></div>
+    </form>
+  {/if}
   {#if editing}
     <section class="card">
       {#key editing}<RuleForm start={editing.rule} series={id} {bound} action={editing.follow ? 'Save' : 'Follow'} {save} />{/key}

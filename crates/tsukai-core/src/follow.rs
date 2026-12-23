@@ -11,6 +11,7 @@ use crate::numbers::Numbers;
 use crate::plan::TorrentFile;
 use crate::release::{Item, Kind, Release, fold};
 use crate::seeding::SeedPolicy;
+use crate::waiting::Waiting;
 
 /// What a manga follow takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -71,6 +72,12 @@ pub struct Rule {
     /// File name to use, with `{series}`, `{season}`, `{number}`, `{group}`.
     /// `None` keeps the release's own.
     pub rename: Option<String>,
+    /// Nothing published before this moment is taken: an older show may have
+    /// the same name.
+    pub since: Option<i64>,
+    /// Nobody has released it yet. Until somebody does, this has neither a
+    /// group nor feeds, and matches nothing.
+    pub waits: Option<Waiting>,
     /// What is known of the season's numbers at the moment, to notice a wrong
     /// one. Looked up when it is needed and never stored.
     #[serde(skip)]
@@ -98,6 +105,8 @@ impl Default for Rule {
             corrections: true,
             seeding: None,
             rename: None,
+            since: None,
+            waits: None,
             numbers: Numbers::default(),
         }
     }
@@ -115,6 +124,11 @@ pub enum Match {
 }
 
 impl Rule {
+    /// Whether something was published too early to be of this show.
+    pub fn is_older(&self, published: Option<i64>) -> bool {
+        matches!((self.since, published), (Some(since), Some(at)) if at < since)
+    }
+
     pub(crate) fn is_titled(&self, name: &str) -> bool {
         let name = fold(name);
         !name.is_empty() && self.titles.iter().any(|title| fold(title) == name)

@@ -208,6 +208,15 @@ impl AniList {
 
     /// What is known of some titles today.
     pub async fn several(&self, kind: Kind, ids: &[u64]) -> Result<Vec<Found>> {
+        self.titles(kind, ids, 12 * HOUR).await
+    }
+
+    /// The same, as fresh as it has to be on the day a show begins.
+    pub async fn schedule(&self, ids: &[u64]) -> Result<Vec<Found>> {
+        self.titles(Kind::Anime, ids, HOUR / 2).await
+    }
+
+    async fn titles(&self, kind: Kind, ids: &[u64], age: Duration) -> Result<Vec<Found>> {
         let query = format!(
             "query ($ids: [Int], $type: MediaType) {{ Page(perPage: 50) {{ \
              media(id_in: $ids, type: $type) {{ {FIELDS} }} }} }}"
@@ -215,7 +224,7 @@ impl AniList {
         let mut out = Vec::new();
         for ids in ids.chunks(50) {
             let variables = json!({ "ids": ids, "type": media_type(kind) });
-            let body = self.cached(query.clone(), variables, 12 * HOUR).await?;
+            let body = self.cached(query.clone(), variables, age).await?;
             out.extend(titles(&body["data"]["Page"]["media"])?);
         }
         Ok(out)

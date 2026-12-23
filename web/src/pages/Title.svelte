@@ -5,6 +5,7 @@
   import { Task } from '../lib/task.svelte'
   import type { Found, Kind, Place, Root, Settings, Told } from '../lib/types'
   import Chooser from '../parts/Chooser.svelte'
+  import First from '../parts/First.svelte'
   import Ghosts from '../parts/Ghosts.svelte'
   import Icon from '../parts/Icon.svelte'
   import Say from '../parts/Say.svelte'
@@ -19,6 +20,7 @@
   let place = $state<Place>()
   // svelte-ignore state_referenced_locally
   let open = $state(getting)
+  let first = $state(false)
   let whole = $state(false)
   const task = new Task()
   const placing = new Task()
@@ -75,6 +77,8 @@
     return told!.saved ? 'Saved for later.' : 'No longer saved.'
   })
   const early = $derived(told?.meta.status === 'NOT_YET_RELEASED')
+  /** Few have a release yet, so who is first is still open. */
+  const fresh = $derived(kind === 'anime' && (early || (told?.meta.status === 'RELEASING' && (told.meta.next?.[0] ?? 9) <= 2)))
 </script>
 
 {#if told && roots}
@@ -88,8 +92,11 @@
       <p class="soft small">{facts}</p>
       <div class="row actions">
         {#if told.series}<a class="button main" href="/series/{told.series}">Open in your library</a>
-        {:else if roots.length}<button class={{ main: !early }} disabled={open} onclick={look}>Add to the library</button>{/if}
-        {#if !told.series}<button class={{ main: early && !told.saved }} disabled={saving.busy} aria-pressed={told.saved} onclick={save}><span class="row icon"><Icon name="save" size={18} />{told.saved ? 'Saved' : 'Save for later'}</span></button>{/if}
+        {:else if roots.length}
+          {#if fresh}<button class="main" disabled={first} onclick={() => { first = true; open = false }}>Follow from episode 1</button>{/if}
+          {#if !early}<button class={{ main: !fresh }} disabled={open} onclick={() => { first = false; look() }}>Add to the library</button>{/if}
+        {/if}
+        {#if !told.series}<button class={{ main: early && !fresh && !told.saved }} disabled={saving.busy} aria-pressed={told.saved} onclick={save}><span class="row icon"><Icon name="save" size={18} />{told.saved ? 'Saved' : 'Save for later'}</span></button>{/if}
         {#if told.trailer}<a class="button" href={told.trailer} target="_blank" rel="noreferrer">Trailer</a>{/if}
         <a class="small" href="https://anilist.co/{kind}/{id}" target="_blank" rel="noreferrer">AniList</a>
       </div>
@@ -97,6 +104,12 @@
     </div>
   </div>
 
+  {#if first}
+    <section class="card get">
+      {#if !sourced}<p class="warn">No source for {kind} yet, so no release can be found. Paste a site’s address under <a href="/settings">Settings</a>.</p>
+      {:else}<First one={told} {roots} close={() => (first = false)} />{/if}
+    </section>
+  {/if}
   {#if open}
     <section class="card get">
       {#if !roots.length}<p>Choose a folder for {kind} under <a href="/settings">Settings</a> first.</p>

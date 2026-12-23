@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use tsukai_core::release::Kind;
 use tsukai_core::seeding::SeedPolicy;
+use tsukai_core::waiting::Preset;
 use tsukai_engine::EngineConfig;
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -178,6 +179,8 @@ pub struct Settings {
     pub digest_hour: u32,
     /// Look titles up on AniList, which tells AniList what is in the library.
     pub anilist: bool,
+    /// Who may start a show that is followed before its first episode.
+    pub first: Preset,
     /// Ask ani.zip how television numbers the episodes of what AniList knows.
     pub numbering: bool,
     pub sources: Vec<Source>,
@@ -198,6 +201,7 @@ impl Default for Settings {
             digest: Digest::Each,
             digest_hour: 19,
             anilist: false,
+            first: Preset::default(),
             numbering: false,
             sources: Vec::new(),
             min_free_bytes: 5 << 30,

@@ -1,6 +1,6 @@
 //! Reading feeds and queueing what the follows want from them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::{Context, Result, bail};
 use parking_lot::Mutex;
@@ -10,22 +10,28 @@ use tsukai_core::numbers::Numbers;
 use tsukai_core::pack::Season;
 use tsukai_core::plan::{self, Library, Pick, Plan, TorrentFile};
 use tsukai_core::release::{Item, Kind, Release, version};
-use tsukai_core::store::{Decision, EventKind, FileState, Follow, JobFile, Meta};
+use tsukai_core::store::{Decision, EventKind, FileState, Follow, JobFile, Meta, Series};
 use tsukai_engine::{FeedEntry, TorrentInfo};
 
 use crate::app::{App, now};
-use crate::{pipeline, propose};
+use crate::{pipeline, propose, upcoming};
 
 /// Give up on a torrent whose file list cannot be had after this many polls.
 const LOOKS: u32 = 5;
 /// The longest a failing feed is left alone.
 const MAX_BACKOFF: i64 = 6 * 3600;
 /// How often the feeds of finished, complete series are read at most.
-const QUIET: i64 = 6 * 3600;
+pub const QUIET: i64 = 6 * 3600;
+/// How long after its last file a complete series may still be corrected.
+const SETTLED: i64 = 14 * 86_400;
 
 #[derive(Default)]
 pub struct Feeds {
     states: Mutex<HashMap<String, FeedState>>,
+    /// The same for the searches of shows nobody has released yet.
+    searches: Mutex<HashMap<String, FeedState>>,
+    /// Which shows the schedule was asked about, and when to ask again.
+    schedule: Mutex<(BTreeSet<u64>, i64)>,
     /// One reading at a time: two would each queue what the other has not yet.
     reading: tokio::sync::Mutex<()>,
     /// Feeds to read now rather than at the next tick.
@@ -55,9 +61,34 @@ impl Feeds {
 
     /// Read every feed again at the next chance.
     pub fn wake(&self) {
-        for state in self.states.lock().values_mut() {
-            state.next_at = 0;
+        for states in [&self.states, &self.searches] {
+            for state in states.lock().values_mut() {
+                state.next_at = 0;
+            }
         }
+    }
+
+    pub fn keep_searches(&self, wanted: impl Fn(&str) -> bool) {
+        self.searches.lock().retain(|url, _| wanted(url));
+    }
+
+    #[cfg(test)]
+    pub fn searches_anything(&self) -> bool {
+        !self.searches.lock().is_empty()
+    }
+
+    /// Whether it is time to ask when these shows begin.
+    pub fn may_ask_schedule(&self, ids: &BTreeSet<u64>) -> bool {
+        let mut last = self.schedule.lock();
+        if last.0 == *ids && now() < last.1 {
+            return false;
+        }
+        *last = (ids.clone(), now() + 3600);
+        true
+    }
+
+    pub fn schedule_failed(&self) {
+        self.schedule.lock().1 = now() + 600;
     }
 }
 
@@ -75,17 +106,102 @@ fn key(entry: &FeedEntry) -> &str {
     entry.info_hash.as_deref().unwrap_or(&entry.id)
 }
 
+/// Read a feed if it is time to. A failing one is left alone for longer each
+/// time, up to `most`.
+async fn read_due(
+    app: &App,
+    states: &Mutex<HashMap<String, FeedState>>,
+    url: &str,
+    every: i64,
+    most: i64,
+) -> Option<Vec<FeedEntry>> {
+    let mut state = states.lock().get(url).cloned().unwrap_or_default();
+    if state.next_at > now() {
+        return None;
+    }
+    app.browser.turn().await;
+    let entries = match app.engine.feed(url).await {
+        Ok(entries) => {
+            state = FeedState {
+                read_at: Some(now()),
+                entries: entries.len(),
+                next_at: now() + jitter(every),
+                ..FeedState::default()
+            };
+            Some(entries)
+        }
+        Err(e) => {
+            let e = format!("{e:#}");
+            tracing::warn!("a feed could not be read: {e}");
+            state.failures += 1;
+            state.next_at = now() + jitter((every << state.failures.min(6)).min(most));
+            state.error = Some(e);
+            None
+        }
+    };
+    states.lock().insert(url.to_owned(), state);
+    entries
+}
+
+/// The same for a search that belongs to no feed of a follow.
+pub async fn search_due(app: &App, url: &str, every: i64, most: i64) -> Option<Vec<FeedEntry>> {
+    read_due(app, &app.feeds.searches, url, every, most).await
+}
+
+/// Whether a series has ended and all its follow is about is here. Then only
+/// corrections can come.
+fn is_over(app: &App, series: &Series, rule: &Rule) -> Result<bool> {
+    let finished = series
+        .meta
+        .as_ref()
+        .is_some_and(|meta| meta.status.as_deref() == Some("FINISHED") && meta.count.is_some());
+    if !finished {
+        return Ok(false);
+    }
+    let items: Vec<Item> = app.store.library(series.id)?.into_keys().collect();
+    // Beside another season, what ended may not be the one that is followed.
+    let its_own = items.iter().all(|item| match item {
+        Item::Episode { season, .. } => *season == rule.season.unwrap_or(1),
+        _ => true,
+    });
+    Ok(its_own && !items.is_empty() && propose::missing(series, &items).is_empty())
+}
+
+/// Whether a follow has nothing left to do. Its feeds are not read any more,
+/// and are again if the series turns out to go on.
+pub fn is_done(app: &App, series: &Series, follow: &Follow) -> Result<bool> {
+    let last = follow.found_at.unwrap_or(0).max(follow.created_at);
+    Ok(
+        follow.rule.waits.is_none()
+            && now() - last > SETTLED
+            && is_over(app, series, &follow.rule)?,
+    )
+}
+
 /// Read the feeds that are due and queue what is wanted.
 pub async fn poll(app: &App) -> Result<()> {
     let _reading = app.feeds.reading.lock().await;
     settle_questions(app)?;
+    if let Err(e) = upcoming::choose(app).await {
+        tracing::warn!("could not look for first releases: {e:#}");
+    }
     let every = i64::from(app.settings()?.poll_minutes) * 60;
-    let follows: Vec<Follow> = app
-        .store
-        .follows()?
-        .into_iter()
-        .filter(|follow| follow.enabled)
-        .collect();
+    let mut follows = Vec::new();
+    let mut over = HashSet::new();
+    for follow in app.store.follows()? {
+        if !follow.enabled || follow.rule.waits.is_some() {
+            continue;
+        }
+        if let Some(series) = app.store.series(follow.series_id)? {
+            if is_done(app, &series, &follow)? {
+                continue;
+            }
+            if is_over(app, &series, &follow.rule)? {
+                over.insert(follow.id);
+            }
+        }
+        follows.push(follow);
+    }
     let mut urls: Vec<&String> = follows
         .iter()
         .flat_map(|follow| &follow.rule.feeds)
@@ -94,60 +210,22 @@ pub async fn poll(app: &App) -> Result<()> {
     urls.dedup();
     app.feeds.states.lock().retain(|url, _| urls.contains(&url));
 
-    // Of a series that is over and complete only corrections can come.
-    let mut over = HashSet::new();
-    for series in app.store.all_series()? {
-        let finished = series
-            .meta
-            .as_ref()
-            .is_some_and(|meta| meta.status.as_deref() == Some("FINISHED") && meta.count.is_some());
-        if finished && follows.iter().any(|follow| follow.series_id == series.id) {
-            let items: Vec<Item> = app.store.library(series.id)?.into_keys().collect();
-            if !items.is_empty() && propose::missing(&series, &items).is_empty() {
-                over.insert(series.id);
-            }
-        }
-    }
-
     let mut looked = HashMap::new();
     for url in urls {
-        let mut state = app.feeds.state(url);
-        if state.next_at > now() {
+        let own = || follows.iter().filter(|own| own.rule.feeds.contains(url));
+        let quiet = own().all(|follow| over.contains(&follow.id));
+        let pace = if quiet { every.max(QUIET) } else { every };
+        let states = &app.feeds.states;
+        let Some(mut entries) = read_due(app, states, url, pace, MAX_BACKOFF).await else {
             continue;
-        }
-        let quiet = follows
-            .iter()
-            .filter(|follow| follow.rule.feeds.contains(url))
-            .all(|follow| over.contains(&follow.series_id));
-        app.browser.turn().await;
-        match app.engine.feed(url).await {
-            Ok(mut entries) => {
-                // The newest first: a corrected release before the one it corrects.
-                entries.sort_by_key(|entry| std::cmp::Reverse(entry.published));
-                state = FeedState {
-                    read_at: Some(now()),
-                    entries: entries.len(),
-                    next_at: now() + jitter(if quiet { every.max(QUIET) } else { every }),
-                    ..FeedState::default()
-                };
-                for follow in follows
-                    .iter()
-                    .filter(|follow| follow.rule.feeds.contains(url))
-                {
-                    if let Err(e) = serve(app, follow, &entries, &mut looked).await {
-                        tracing::warn!(follow = follow.id, "could not serve a follow: {e:#}");
-                    }
-                }
-            }
-            Err(e) => {
-                let e = format!("{e:#}");
-                tracing::warn!("a feed could not be read: {e}");
-                state.failures += 1;
-                state.next_at = now() + jitter((every << state.failures.min(6)).min(MAX_BACKOFF));
-                state.error = Some(e);
+        };
+        // The newest first: a corrected release before the one it corrects.
+        entries.sort_by_key(|entry| std::cmp::Reverse(entry.published));
+        for follow in own() {
+            if let Err(e) = serve(app, follow, &entries, &mut looked).await {
+                tracing::warn!(follow = follow.id, "could not serve a follow: {e:#}");
             }
         }
-        app.feeds.states.lock().insert(url.clone(), state);
     }
     Ok(())
 }
@@ -241,6 +319,9 @@ async fn serve(
     let follow = &follow;
     let mut library = app.store.library(follow.series_id)?;
     for entry in entries {
+        if follow.rule.is_older(entry.published) {
+            continue;
+        }
         let promised = follow.rule.judge(&entry.title);
         let worth = match &promised {
             Match::No(_) => false,
@@ -642,6 +723,9 @@ pub fn verdicts(rule: &Rule, entries: &[FeedEntry], library: &Library) -> Vec<Ve
         .cloned()
         .map(|entry| {
             let (refused, item) = match rule.judge(&entry.title) {
+                _ if rule.is_older(entry.published) => {
+                    (Some("from before this show began".to_owned()), None)
+                }
                 Match::No(why) => (Some(why.to_owned()), None),
                 Match::One(item) => (None, Some(item)),
                 Match::Look => (None, None),

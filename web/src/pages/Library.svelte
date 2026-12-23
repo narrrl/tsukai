@@ -111,7 +111,7 @@
       {/if}
       <span class="small soft">{one.last === 'film' ? 'Film' : one.last ? `Up to ${item(one.last)}` : 'Empty'}, {bytes(one.bytes)}</span>
       {#if one.next}<span class="small soft">Episode {one.next[0]} {when(one.next[1])}</span>{/if}
-      {#if one.followed}<span class={one.following ? 'small good' : 'small soft'}>{one.following ? (one.group ?? 'Any group') : 'Paused'}</span>{/if}
+      {#if one.standing}<span class={['active', 'waiting'].includes(one.standing) ? 'small good' : 'small soft'}>{{ waiting: 'Waiting for episode 1', active: one.group ?? 'Any group', done: 'Complete', paused: 'Paused' }[one.standing]}</span>{/if}
       {#if one.missing}<span class="small warn">{one.missing} missing</span>{/if}
       {#if one.strays}<span class="small warn">{one.strays} leftover {one.strays === 1 ? 'file' : 'files'}</span>{/if}
     </li>

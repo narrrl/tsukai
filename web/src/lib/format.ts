@@ -1,4 +1,4 @@
-import type { Edition } from './types'
+import type { Edition, Preset } from './types'
 
 export function bytes(count: number | null | undefined): string {
   if (count == null) return ''
@@ -84,4 +84,11 @@ export function edition(one: Edition, height: number | null): string {
     one.codec && codecs[one.codec],
   ].filter(Boolean).join(', ')
   return text.charAt(0).toUpperCase() + text.slice(1)
+}
+
+const either = (all: string[]) => (all.length > 1 ? `${all.slice(0, -1).join(', ')} or ${all.at(-1)}` : (all[0] ?? ''))
+
+/** `Oak, Elm or Birch, in HEVC or AV1, 1080p or more`. */
+export function wanted(one: Preset): string {
+  return [either(one.groups), one.codecs.length && `in ${either(one.codecs.map((codec) => codecs[codec]))}`, one.min_height && `${one.min_height}p or more`].filter(Boolean).join(', ')
 }

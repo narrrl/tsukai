@@ -287,6 +287,8 @@ async fn a_season_that_looks_like_another_show_gets_a_better_name() {
 #[test]
 fn half_a_season_is_found_by_the_name_of_its_show() {
     let place = Place {
+        into: None,
+        group: None,
         season: Some(2),
         before: 12,
         folder: None,

@@ -13,9 +13,10 @@ It runs headless on a small server with Docker, and fills the libraries that Pro
 - **Follows the library you have.** It looks up which of your series go on, with the group your files come from, and follows them in one go.
 - **Finds new ones.** Browse what is talked about, this season and the next, or filter by genre, year and score. Each title has a page with its trailer, its seasons and what is like it. Choose who it should come from, and it is set up.
 - **Keeps track of what is coming.** A calendar shows what airs each day with your own shows marked, and a title can be saved for later.
+- **Follows a show before it is out.** Name the groups you like, best first, with the codecs and the resolution you want. When the first episode is due, Tsukai looks closely, and the first good release decides which group and version it follows from then on. If a day passes without one, a mail says who else has it.
 - **Shows what is missing.** The library is set beside AniList: every season, film and special of each show, which episodes you have, and which files are double. What is missing is a click away, from the group you have the rest from.
 - **Lays folders out as you like.** One folder for a show with its seasons inside, a folder for each season, or as it is, with exceptions for single shows. You see every move before it is made.
-- **Follows one group per series.** Another group is never taken by itself. When yours goes quiet, you get a mail that says who has the next one.
+- **Follows one group per series.** Another group is never taken by itself. When yours goes quiet, you get a mail that says who has the next one. When a series is over and complete, its feeds are left alone.
 - **Reads releases file by file.** Weekly packs, growing batches and corrected `v2` releases work: it downloads only the files you lack.
 - **Takes whole shows apart.** In a release of every season, each season is recognised by its own name and filed as `Season 02`, `Season 03` and so on. OVAs and specials go into `Extras`. When it cannot tell which season something is, it asks.
 - **Keeps versions apart.** When a group has a show from the stream and from the disc, or with a dub and without, you pick one, and nothing of the other is mixed in.

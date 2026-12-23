@@ -1,0 +1,5 @@
+{
+  "extends": "@tsconfig/svelte/tsconfig.json",
+  "compilerOptions": { "strict": true, "target": "ES2022", "module": "ESNext", "types": ["vite/client"] },
+  "include": ["src/**/*.ts", "src/**/*.svelte"]
+}

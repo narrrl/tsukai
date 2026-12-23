@@ -1,0 +1,1216 @@
+//! The service from feed to Drive, against an engine and a Drive in memory.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
+use parking_lot::Mutex;
+use tsukai_core::follow::{Rule, VolumePolicy};
+use tsukai_core::plan::TorrentFile;
+use tsukai_core::release::Kind;
+use tsukai_core::seeding::SeedPolicy;
+use tsukai_core::store::{EventKind, JobState, Store};
+use tsukai_drive::Drive;
+use tsukai_drive::fake::FakeDrive;
+use tsukai_engine::{AddTorrent, Engine, EngineStatus, FeedEntry, TorrentInfo, TorrentStatus};
+
+use crate::app::{App, now};
+use crate::config::Settings;
+use crate::{pipeline, watch};
+
+pub const FEED: &str = "https://example.org/feed";
+
+/// Files of a torrent and what is in them.
+type Contents = Vec<(String, Vec<u8>)>;
+
+#[derive(Default)]
+struct State {
+    feed: Vec<FeedEntry>,
+    torrents: HashMap<String, (String, Contents)>,
+    running: HashMap<String, Vec<usize>>,
+    adds: usize,
+    down: bool,
+}
+
+pub struct FakeEngine {
+    state: Mutex<State>,
+    downloads: std::path::PathBuf,
+}
+
+impl FakeEngine {
+    /// Put a release into the feed. The hash is made from `id`.
+    pub fn release(&self, id: u8, title: &str, files: &[(&str, &[u8])]) {
+        let hash = format!("{id:02x}").repeat(20);
+        let mut state = self.state.lock();
+        state.feed.push(FeedEntry {
+            title: title.into(),
+            source: format!("https://example.org/{hash}.torrent"),
+            id: hash.clone(),
+            published: Some(i64::from(id)),
+            info_hash: Some(hash.clone()),
+            ..FeedEntry::default()
+        });
+        let files = files
+            .iter()
+            .map(|(name, body)| ((*name).to_owned(), body.to_vec()))
+            .collect();
+        state.torrents.insert(hash, (title.into(), files));
+    }
+
+    fn enter(&self) -> Result<parking_lot::MutexGuard<'_, State>> {
+        let state = self.state.lock();
+        if state.down {
+            bail!("the engine is down");
+        }
+        Ok(state)
+    }
+}
+
+#[async_trait]
+impl Engine for FakeEngine {
+    async fn status(&self) -> Result<EngineStatus> {
+        drop(self.enter()?);
+        Ok(EngineStatus {
+            protected: true,
+            ready: true,
+            ..EngineStatus::default()
+        })
+    }
+
+    async fn feed(&self, url: &str) -> Result<Vec<FeedEntry>> {
+        assert!(url.starts_with(FEED), "{url}");
+        let words = url.split_once("?q=").map_or("", |(_, words)| words);
+        let words = words.to_lowercase();
+        let mut feed = self.enter()?.feed.clone();
+        feed.retain(|entry| {
+            let title = entry.title.to_lowercase();
+            words.split('+').all(|word| title.contains(word))
+        });
+        Ok(feed)
+    }
+
+    async fn inspect(&self, source: &str) -> Result<TorrentInfo> {
+        let hash = source
+            .trim_start_matches("https://example.org/")
+            .trim_end_matches(".torrent");
+        let state = self.enter()?;
+        let (name, files) = state.torrents.get(hash).context("no such torrent")?;
+        Ok(TorrentInfo {
+            info_hash: hash.into(),
+            name: name.clone(),
+            files: files
+                .iter()
+                .enumerate()
+                .map(|(index, (path, body))| TorrentFile {
+                    index,
+                    path: path.clone(),
+                    size: body.len() as u64,
+                })
+                .collect(),
+        })
+    }
+
+    /// Everything asked for is there at once.
+    async fn add(&self, torrent: &AddTorrent) -> Result<()> {
+        let mut state = self.enter()?;
+        state.adds += 1;
+        let (_, files) = &state.torrents[&torrent.info_hash];
+        for index in &torrent.files {
+            let path = self
+                .downloads
+                .join(&torrent.info_hash)
+                .join(&files[*index].0);
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            std::fs::write(path, &files[*index].1)?;
+        }
+        state
+            .running
+            .insert(torrent.info_hash.clone(), torrent.files.clone());
+        Ok(())
+    }
+
+    async fn torrents(&self) -> Result<Vec<TorrentStatus>> {
+        let state = self.enter()?;
+        Ok(state
+            .running
+            .iter()
+            .map(|(hash, files)| {
+                let total = files
+                    .iter()
+                    .map(|index| state.torrents[hash].1[*index].1.len() as u64)
+                    .sum();
+                TorrentStatus {
+                    info_hash: hash.clone(),
+                    finished: true,
+                    total,
+                    done: total,
+                    ..TorrentStatus::default()
+                }
+            })
+            .collect())
+    }
+
+    async fn remove(&self, info_hash: &str) -> Result<()> {
+        self.enter()?.running.remove(info_hash);
+        let _ = std::fs::remove_dir_all(self.downloads.join(info_hash));
+        Ok(())
+    }
+}
+
+pub struct Case {
+    pub app: Arc<App>,
+    pub drive: Arc<FakeDrive>,
+    pub engine: Arc<FakeEngine>,
+    pub root: i64,
+    pub series: i64,
+    dir: tempfile::TempDir,
+}
+
+impl Case {
+    pub fn new(kind: Kind) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("tsukai.db")).unwrap();
+        let settings = Settings {
+            seeding: SeedPolicy::None,
+            min_free_bytes: 0,
+            ..Settings::default()
+        };
+        store.set_setting(Settings::KEY, &settings).unwrap();
+        let root = store.add_root(FakeDrive::ROOT, "Library", kind).unwrap();
+        let series = store.add_series(root, "Harbor", None, now()).unwrap();
+        let drive = Arc::new(FakeDrive::new());
+        let engine = Arc::new(FakeEngine {
+            state: Mutex::default(),
+            downloads: dir.path().join("downloads"),
+        });
+        std::fs::create_dir(dir.path().join("downloads")).unwrap();
+        let app = Self::boot(store, &drive, &engine);
+        Self {
+            app,
+            drive,
+            engine,
+            root,
+            series,
+            dir,
+        }
+    }
+
+    fn boot(store: Store, drive: &Arc<FakeDrive>, engine: &Arc<FakeEngine>) -> Arc<App> {
+        Arc::new(App::new(
+            store,
+            drive.clone(),
+            engine.clone(),
+            crate::anilist::AniList::new().unwrap(),
+            crate::numbering::AniZip::new().unwrap(),
+            engine.downloads.clone(),
+        ))
+    }
+
+    /// The process dies and comes back: only the database is kept.
+    pub fn restart(&mut self) {
+        let store = Store::open(&self.dir.path().join("tsukai.db")).unwrap();
+        self.app = Self::boot(store, &self.drive, &self.engine);
+    }
+
+    pub fn follow(&self, rule: Rule) -> i64 {
+        let rule = Rule {
+            titles: vec!["Harbor".into()],
+            feeds: vec![FEED.into()],
+            group: Some("Oak".into()),
+            ..rule
+        };
+        self.app
+            .store
+            .add_follow(self.series, &rule, now())
+            .unwrap()
+    }
+
+    /// Poll, then work until nothing moves.
+    pub async fn run(&self) {
+        self.app.feeds.wake();
+        watch::poll(&self.app).await.unwrap();
+        self.work().await;
+    }
+
+    async fn work(&self) {
+        for _ in 0..5 {
+            pipeline::advance(&self.app).await.unwrap();
+        }
+    }
+
+    fn states(&self) -> Vec<JobState> {
+        let mut jobs = self.app.store.recent_jobs(50).unwrap();
+        jobs.sort_by_key(|job| job.id);
+        jobs.iter().map(|job| job.state).collect()
+    }
+
+    fn events(&self, kind: EventKind) -> Vec<String> {
+        let events = self.app.store.events(50).unwrap();
+        events
+            .into_iter()
+            .filter(|event| event.kind == kind)
+            .map(|event| event.text)
+            .collect()
+    }
+}
+
+fn season_three() -> Rule {
+    Rule {
+        season: Some(3),
+        ..Rule::default()
+    }
+}
+
+fn manga() -> Rule {
+    Rule {
+        kind: Kind::Manga,
+        ..Rule::default()
+    }
+}
+
+/// A comic whose pages say which chapters they are from.
+fn comic(pages: &[&str]) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for page in pages {
+        zip.start_file(*page, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"page").unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+#[tokio::test]
+async fn an_episode_goes_from_the_feed_to_drive_once() {
+    let case = Case::new(Kind::Anime);
+    case.follow(season_three());
+    case.engine.release(
+        1,
+        "[Oak] Harbor - S03E12 [1080p]",
+        &[
+            ("[Oak] Harbor - S03E12 [1080p].mkv", b"video"),
+            ("[Oak] Harbor - S03E12 [1080p].en.ass", b"subtitle"),
+            ("readme.txt", b"hello"),
+        ],
+    );
+    case.engine
+        .release(2, "[Elm] Harbor - S03E13 [1080p]", &[("a.mkv", b"x")]);
+    case.run().await;
+    case.run().await;
+    assert_eq!(
+        case.drive.paths(),
+        [
+            "Harbor/",
+            "Harbor/Season 03/",
+            "Harbor/Season 03/[Oak] Harbor - S03E12 [1080p].en.ass",
+            "Harbor/Season 03/[Oak] Harbor - S03E12 [1080p].mkv",
+        ]
+    );
+    assert_eq!(case.drive.uploads(), 2);
+    assert_eq!(case.states(), [JobState::Cleaned]);
+    assert_eq!(case.events(EventKind::Filed), ["Harbor S03E12"]);
+    // Shared for as long as asked, which was not at all.
+    assert!(
+        std::fs::read_dir(&case.app.downloads)
+            .unwrap()
+            .next()
+            .is_none()
+    );
+}
+
+/// The process dies at each step in turn, and nothing is lost or done twice.
+#[tokio::test]
+async fn a_crash_at_any_step_changes_nothing_in_the_end() {
+    for step in ["entry", "children", "create_folder", "upload", "none"] {
+        for skipped in 0..3 {
+            let mut case = Case::new(Kind::Anime);
+            case.follow(season_three());
+            case.engine.release(
+                1,
+                "[Oak] Harbor - S03E12",
+                &[("[Oak] Harbor - S03E12.mkv", b"video")],
+            );
+            watch::poll(&case.app).await.unwrap();
+            for _ in 0..skipped {
+                pipeline::advance(&case.app).await.unwrap();
+            }
+            case.drive.fail_next(step);
+            pipeline::advance(&case.app).await.unwrap();
+            case.restart();
+            // The wait after a failure is over.
+            for job in case.app.store.open_jobs().unwrap() {
+                if job.error.is_some() {
+                    case.app.store.set_job(job.id, job.state, now()).unwrap();
+                }
+            }
+            case.run().await;
+            // A leftover failure hits a later call, so once more.
+            for job in case.app.store.open_jobs().unwrap() {
+                case.app.store.set_job(job.id, job.state, now()).unwrap();
+            }
+            case.run().await;
+            assert_eq!(case.drive.uploads(), 1, "{step} after {skipped}");
+            assert_eq!(case.states(), [JobState::Cleaned], "{step} after {skipped}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn filed_but_not_noted_is_found_again() {
+    let mut case = Case::new(Kind::Anime);
+    case.follow(season_three());
+    case.engine.release(
+        1,
+        "[Oak] Harbor - S03E12",
+        &[("[Oak] Harbor - S03E12.mkv", b"video")],
+    );
+    // As an upload that arrived just before the power went.
+    let series = case
+        .drive
+        .create_folder(FakeDrive::ROOT, "Harbor")
+        .await
+        .unwrap();
+    let season = case
+        .drive
+        .create_folder(&series, "Season 03")
+        .await
+        .unwrap();
+    let local = case.dir.path().join("video");
+    std::fs::write(&local, b"video").unwrap();
+    case.drive
+        .upload(&season, "[Oak] Harbor - S03E12.mkv", &local)
+        .await
+        .unwrap();
+    case.restart();
+    case.run().await;
+    assert_eq!(case.drive.uploads(), 1);
+    assert_eq!(case.states(), [JobState::Cleaned]);
+}
+
+#[tokio::test]
+async fn a_corrected_episode_replaces_the_first_and_keeps_its_id() {
+    let case = Case::new(Kind::Anime);
+    case.follow(season_three());
+    case.engine.release(
+        1,
+        "[Oak] Harbor - S03E12",
+        &[("[Oak] Harbor - S03E12.mkv", b"video")],
+    );
+    case.run().await;
+    let before = case.app.store.files(case.series).unwrap()[0].uid.clone();
+    case.engine.release(
+        2,
+        "[Oak] Harbor - S03E12v2",
+        &[("[Oak] Harbor - S03E12v2.mkv", b"better video")],
+    );
+    case.run().await;
+    let files = case.app.store.files(case.series).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(
+        (files[0].uid.as_str(), files[0].version),
+        (before.as_str(), 2)
+    );
+    assert_eq!(case.drive.content(&before), b"better video");
+    assert!(case.drive.trashed().is_empty());
+}
+
+#[tokio::test]
+async fn signed_out_of_proton_downloads_wait_and_one_mail_goes_out() {
+    let case = Case::new(Kind::Anime);
+    case.follow(season_three());
+    case.drive.sign_out(true);
+    case.engine.release(
+        1,
+        "[Oak] Harbor - S03E12",
+        &[("[Oak] Harbor - S03E12.mkv", b"video")],
+    );
+    case.run().await;
+    case.run().await;
+    assert_eq!(case.states(), [JobState::Uploading]);
+    assert_eq!(case.events(EventKind::Proton).len(), 1);
+    case.drive.sign_out(false);
+    case.run().await;
+    assert_eq!(case.states(), [JobState::Cleaned]);
+}
+
+#[tokio::test]
+async fn uploads_go_on_while_the_engine_is_away() {
+    let case = Case::new(Kind::Anime);
+    case.follow(season_three());
+    case.engine.release(
+        1,
+        "[Oak] Harbor - S03E12",
+        &[("[Oak] Harbor - S03E12.mkv", b"video")],
+    );
+    watch::poll(&case.app).await.unwrap();
+    pipeline::advance(&case.app).await.unwrap();
+    pipeline::advance(&case.app).await.unwrap();
+    assert_eq!(case.states(), [JobState::Uploading]);
+    case.engine.state.lock().down = true;
+    case.work().await;
+    assert_eq!(case.states(), [JobState::Seeding]);
+    case.engine.state.lock().down = false;
+    case.work().await;
+    assert_eq!(case.states(), [JobState::Cleaned]);
+}
+
+#[tokio::test]
+async fn a_growing_batch_gives_only_its_new_chapter() {
+    let case = Case::new(Kind::Manga);
+    case.follow(manga());
+    let page = comic(&["001.jpg"]);
+    case.engine.release(
+        1,
+        "Harbor 001-002 (Digital) (Oak)",
+        &[
+            ("Harbor 001 (Digital) (Oak).cbz", &page),
+            ("Harbor 002 (Digital) (Oak).cbz", &page),
+        ],
+    );
+    case.run().await;
+    assert_eq!(case.drive.uploads(), 2);
+    case.engine.release(
+        2,
+        "Harbor 001-003 (Digital) (Oak)",
+        &[
+            ("Harbor 001 (Digital) (Oak).cbz", &page),
+            ("Harbor 002 (Digital) (Oak).cbz", &page),
+            ("Harbor 003 (Digital) (Oak).cbz", &page),
+        ],
+    );
+    case.run().await;
+    assert_eq!(case.drive.uploads(), 3);
+    assert_eq!(
+        case.events(EventKind::Filed),
+        ["Harbor chapter 3", "Harbor: 2 new files"]
+    );
+}
+
+#[tokio::test]
+async fn a_volume_waits_for_an_answer_and_then_replaces_its_chapters() {
+    let case = Case::new(Kind::Manga);
+    case.follow(Rule {
+        volumes: VolumePolicy::Ask,
+        ..manga()
+    });
+    let page = comic(&["001.jpg"]);
+    case.engine.release(
+        1,
+        "Harbor 001-003 (Digital) (Oak)",
+        &[
+            ("Harbor 001 (Digital) (Oak).cbz", &page),
+            ("Harbor 002 (Digital) (Oak).cbz", &page),
+            ("Harbor 003 (Digital) (Oak).cbz", &page),
+        ],
+    );
+    let volume = comic(&["Harbor - c001 - p001.jpg", "Harbor - c002 - p020.jpg"]);
+    case.engine.release(
+        2,
+        "Harbor v01 (Digital) (Oak)",
+        &[("Harbor v01 (Digital) (Oak).cbz", &volume)],
+    );
+    case.run().await;
+    case.run().await;
+    let open = case.app.store.open_decisions().unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(case.drive.uploads(), 3);
+
+    watch::decide(&case.app, open[0].id, "replace")
+        .await
+        .unwrap();
+    assert!(watch::decide(&case.app, open[0].id, "keep").await.is_err());
+    case.work().await;
+    assert_eq!(
+        case.drive.paths(),
+        [
+            "Harbor/",
+            "Harbor/Harbor 003 (Digital) (Oak).cbz",
+            "Harbor/Harbor v01 (Digital) (Oak).cbz",
+        ]
+    );
+    assert_eq!(case.drive.trashed().len(), 2);
+}
+
+#[tokio::test]
+async fn pages_nobody_can_read_are_held_back() {
+    let case = Case::new(Kind::Manga);
+    case.follow(manga());
+    let pages = comic(&["001.jxl", "002.jxl"]);
+    case.engine.release(
+        1,
+        "Harbor 001 (Digital) (Oak)",
+        &[("Harbor 001 (Digital) (Oak).cbz", &pages)],
+    );
+    case.run().await;
+    assert_eq!(case.states(), [JobState::Held]);
+    assert_eq!(case.drive.uploads(), 0);
+    assert_eq!(case.events(EventKind::Held).len(), 1);
+    pipeline::cancel(&case.app, 1).await.unwrap();
+    assert_eq!(case.states(), [JobState::Cancelled]);
+}
+
+#[tokio::test]
+async fn a_path_out_of_the_torrent_is_never_followed() {
+    let case = Case::new(Kind::Anime);
+    case.follow(season_three());
+    case.engine.release(
+        1,
+        "[Oak] Harbor - S03E12",
+        &[("[Oak] Harbor - S03E12.mkv", b"video")],
+    );
+    watch::poll(&case.app).await.unwrap();
+    pipeline::advance(&case.app).await.unwrap();
+    // An engine someone has taken over puts a link where the file should be.
+    let secret = case.dir.path().join("secret");
+    std::fs::write(&secret, b"key!!").unwrap();
+    let file = case
+        .app
+        .downloads
+        .join("01".repeat(20))
+        .join("[Oak] Harbor - S03E12.mkv");
+    std::fs::remove_file(&file).unwrap();
+    std::os::unix::fs::symlink(&secret, &file).unwrap();
+    case.work().await;
+    assert_eq!(case.drive.uploads(), 0);
+    assert_eq!(case.states(), [JobState::Held]);
+}
+
+#[tokio::test]
+async fn a_full_disk_holds_downloads_back() {
+    let case = Case::new(Kind::Anime);
+    case.follow(season_three());
+    let settings = Settings {
+        min_free_bytes: u64::MAX / 2,
+        ..case.app.settings().unwrap()
+    };
+    case.app
+        .store
+        .set_setting(Settings::KEY, &settings)
+        .unwrap();
+    case.engine.release(
+        1,
+        "[Oak] Harbor - S03E12",
+        &[("[Oak] Harbor - S03E12.mkv", b"video")],
+    );
+    case.run().await;
+    assert_eq!(case.states(), [JobState::Queued]);
+    assert_eq!(case.engine.state.lock().adds, 0);
+    assert_eq!(case.events(EventKind::Disk).len(), 1);
+}
+
+mod site {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode, header};
+    use serde_json::{Value, json};
+    use tower::ServiceExt as _;
+    use tsukai_drive::{Account, SessionStore};
+
+    use super::*;
+    use crate::web;
+
+    struct Site {
+        case: Case,
+        router: axum::Router,
+        code: String,
+        cookie: Option<String>,
+    }
+
+    impl Site {
+        fn new() -> Self {
+            let case = Case::new(Kind::Anime);
+            let folder = case.dir.path();
+            let sessions =
+                SessionStore::open(folder.join("session"), &folder.join("key"), true).unwrap();
+            let web = web::Web::new(
+                case.app.clone(),
+                Arc::new(Account::open(sessions).unwrap()),
+                None,
+                &crate::config::Web::default(),
+            )
+            .unwrap();
+            let code = web.auth.setup_code().unwrap();
+            Self {
+                router: web::router(Arc::new(web)),
+                case,
+                code,
+                cookie: None,
+            }
+        }
+
+        async fn send(
+            &mut self,
+            method: &str,
+            path: &str,
+            body: Value,
+            origin: &str,
+        ) -> (StatusCode, Value) {
+            let mut request = Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::HOST, "tsukai.test")
+                .header(header::ORIGIN, origin)
+                .header(header::CONTENT_TYPE, "application/json");
+            if let Some(cookie) = &self.cookie {
+                request = request.header(header::COOKIE, cookie);
+            }
+            let request = request.body(Body::from(body.to_string())).unwrap();
+            let response = self.router.clone().oneshot(request).await.unwrap();
+            assert!(response.headers().contains_key("content-security-policy"));
+            if let Some(cookie) = response.headers().get(header::SET_COOKIE) {
+                let cookie = cookie.to_str().unwrap();
+                assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"));
+                self.cookie = cookie.split(';').next().map(ToOwned::to_owned);
+            }
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            (
+                status,
+                serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+            )
+        }
+
+        async fn ask(&mut self, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
+            self.send(method, path, body, "http://tsukai.test").await
+        }
+
+        async fn set_up(&mut self) {
+            let body = json!({ "code": self.code, "password": "a long password" });
+            let (status, _) = self.ask("POST", "/api/setup", body).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+    }
+
+    #[tokio::test]
+    async fn nothing_is_shown_before_a_login() {
+        let mut site = Site::new();
+        for path in [
+            "/api/home",
+            "/api/series",
+            "/api/settings",
+            "/api/drive",
+            "/api/jobs",
+        ] {
+            let (status, _) = site.ask("GET", path, Value::Null).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+        }
+        let (_, session) = site.ask("GET", "/api/session", Value::Null).await;
+        assert_eq!(session, json!({ "setup": true, "signed_in": false }));
+    }
+
+    #[tokio::test]
+    async fn the_first_password_takes_the_code_from_the_log() {
+        let mut site = Site::new();
+        let guess = json!({ "code": "guess", "password": "a long password" });
+        assert_eq!(
+            site.ask("POST", "/api/setup", guess).await.0,
+            StatusCode::FORBIDDEN
+        );
+        let short = json!({ "code": site.code, "password": "short" });
+        assert_eq!(
+            site.ask("POST", "/api/setup", short).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        site.set_up().await;
+        assert_eq!(
+            site.ask("GET", "/api/home", Value::Null).await.0,
+            StatusCode::OK
+        );
+        // The code is spent.
+        let again = json!({ "code": site.code, "password": "another password" });
+        assert_eq!(
+            site.ask("POST", "/api/setup", again).await.0,
+            StatusCode::FORBIDDEN
+        );
+
+        site.ask("POST", "/api/logout", Value::Null).await;
+        assert_eq!(
+            site.ask("GET", "/api/home", Value::Null).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        let wrong = json!({ "password": "wrong" });
+        for _ in 0..3 {
+            let (status, _) = site.ask("POST", "/api/login", wrong.clone()).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+        // Even the right one has to wait now.
+        let right = json!({ "password": "a long password" });
+        assert_eq!(
+            site.ask("POST", "/api/login", right).await.0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+
+    #[tokio::test]
+    async fn another_site_cannot_write() {
+        let mut site = Site::new();
+        site.set_up().await;
+        for origin in ["http://evil.test", "null", ""] {
+            let (status, _) = site.send("POST", "/api/poll", Value::Null, origin).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{origin:?}");
+        }
+        assert_eq!(
+            site.ask("POST", "/api/poll", Value::Null).await.0,
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn a_series_is_followed_from_the_interface() {
+        let mut site = Site::new();
+        site.set_up().await;
+        site.case.engine.release(
+            1,
+            "[Oak] Harbor - S03E12",
+            &[("[Oak] Harbor - S03E12.mkv", b"video")],
+        );
+        let id = site.case.series;
+        let rule = json!({ "kind": "anime", "titles": ["Harbor"], "feeds": [FEED], "group": "Oak", "season": 3 });
+        let body = json!({ "series_id": id, "rule": rule });
+        let (status, verdicts) = site.ask("POST", "/api/preview", body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{verdicts}");
+        assert_eq!(verdicts[0]["item"], "s03e12");
+        assert_eq!(
+            site.ask("POST", "/api/follows", body).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            site.ask("POST", "/api/poll", Value::Null).await.0,
+            StatusCode::OK
+        );
+        watch::poll(&site.case.app).await.unwrap();
+        site.case.work().await;
+        let (_, series) = site
+            .ask("GET", &format!("/api/series/{id}"), Value::Null)
+            .await;
+        assert_eq!(series["files"][0]["item"], "s03e12", "{series}");
+        let (_, all) = site.ask("GET", "/api/series", Value::Null).await;
+        assert_eq!(
+            (&all[0]["last"], &all[0]["following"]),
+            (&json!("s03e12"), &json!(true))
+        );
+        // It is in Drive now, so it is not just forgotten.
+        let gone = site
+            .ask("DELETE", &format!("/api/series/{id}"), Value::Null)
+            .await;
+        assert_eq!(gone.0, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn files_are_changed_only_within_their_series() {
+        let mut site = Site::new();
+        site.set_up().await;
+        let drive = site.case.drive.clone();
+        let root = FakeDrive::ROOT;
+        let ours = drive.create_folder(root, "Harbor").await.unwrap();
+        let other = drive.create_folder(root, "Lighthouse").await.unwrap();
+        let local = site.case.dir.path().join("video");
+        std::fs::write(&local, b"video").unwrap();
+        let stray = drive
+            .upload(&ours, ".Harbor - 01.mkv.51EoBz", &local)
+            .await
+            .unwrap();
+        let foreign = drive
+            .upload(&other, "Lighthouse - 01.mkv", &local)
+            .await
+            .unwrap();
+        let scan = format!("/api/roots/{}/scan", site.case.root);
+        assert_eq!(site.ask("POST", &scan, Value::Null).await.0, StatusCode::OK);
+
+        let id = site.case.series;
+        let (_, tidy) = site
+            .ask("GET", &format!("/api/series/{id}/tidy"), Value::Null)
+            .await;
+        assert_eq!(tidy[0]["uid"], json!(stray));
+        let changes = format!("/api/series/{id}/changes");
+        let bad = json!([{ "do": "trash", "uid": foreign, "name": "x" }]);
+        assert_eq!(
+            site.ask("POST", &changes, bad).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert!(drive.trashed().is_empty());
+        assert_eq!(site.ask("POST", &changes, tidy).await.0, StatusCode::OK);
+        assert_eq!(drive.trashed(), [stray]);
+
+        // Merging moves everything before the empty folder goes.
+        let store = &site.case.app.store;
+        let from = store
+            .all_series()
+            .unwrap()
+            .into_iter()
+            .find(|series| series.title == "Lighthouse")
+            .unwrap();
+        let merge = format!("/api/series/{}/merge", from.id);
+        let (status, answer) = site.ask("POST", &merge, json!({ "into": id })).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(drive.paths(), ["Harbor/", "Harbor/Lighthouse - 01.mkv"]);
+    }
+
+    fn episodes(site: &Site, group: &str, season: u32, numbers: std::ops::RangeInclusive<u8>) {
+        for number in numbers {
+            let title = format!("[{group}] Harbor - S{season:02}E{number:02} [1080p]");
+            let id = number + 20 * season as u8 + 100 * u8::from(group != "Oak");
+            site.case
+                .engine
+                .release(id, &title, &[(&format!("{title}.mkv"), b"video")]);
+        }
+    }
+
+    async fn with_source(site: &mut Site) {
+        site.set_up().await;
+        let mut settings = site.case.app.settings().unwrap();
+        settings.sources = vec![crate::config::Source {
+            name: "Site".into(),
+            kind: Kind::Anime,
+            url: format!("{FEED}?q={{query}}"),
+        }];
+        let store = &site.case.app.store;
+        store.set_setting(Settings::KEY, &settings).unwrap();
+    }
+
+    /// Put the first three episodes of a season into Drive and scan it.
+    async fn with_library(site: &Site, have: &[u8]) {
+        let drive = &site.case.drive;
+        let folder = drive
+            .create_folder(FakeDrive::ROOT, "Harbor")
+            .await
+            .unwrap();
+        for number in have {
+            let name = format!("[Oak] Harbor - S01E{number:02} [1080p].mkv");
+            let local = site.case.dir.path().join(&name);
+            std::fs::write(&local, b"video").unwrap();
+            drive.upload(&folder, &name, &local).await.unwrap();
+        }
+        crate::upkeep::scan_all(&site.case.app).await.unwrap();
+    }
+
+    async fn reviewed(site: &mut Site) -> Value {
+        site.ask("POST", "/api/review", Value::Null).await;
+        for _ in 0..200 {
+            let (_, review) = site.ask("GET", "/api/review", Value::Null).await;
+            if review["running"] == false {
+                assert_eq!(review["error"], Value::Null, "{review}");
+                return review;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the review does not end");
+    }
+
+    #[tokio::test]
+    async fn the_library_is_followed_in_one_go() {
+        let mut site = Site::new();
+        with_source(&mut site).await;
+        with_library(&site, &[1, 3]).await;
+        episodes(&site, "Oak", 1, 1..=5);
+        episodes(&site, "Elm", 1, 1..=6);
+
+        let review = reviewed(&mut site).await;
+        let found = &review["found"][0];
+        assert_eq!(found["group"], "Oak", "{review}");
+        assert_eq!(found["new"], json!(["s01e04", "s01e05"]));
+        assert_eq!(found["gaps"], json!(["s01e02"]));
+
+        let body = json!({ "series": [found["series"]], "gaps": true });
+        let (status, answer) = site.ask("POST", "/api/follow-all", body.clone()).await;
+        assert_eq!((status, &answer["followed"]), (StatusCode::OK, &json!(1)));
+        // A second click follows nothing twice.
+        let (_, again) = site.ask("POST", "/api/follow-all", body).await;
+        assert_eq!(again["followed"], 0);
+        watch::poll(&site.case.app).await.unwrap();
+        assert_eq!(site.case.states().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn the_next_season_is_suggested_when_this_one_is_done() {
+        let mut site = Site::new();
+        with_source(&mut site).await;
+        with_library(&site, &[1, 2]).await;
+        episodes(&site, "Oak", 1, 1..=2);
+        episodes(&site, "Oak", 2, 1..=1);
+        let review = reviewed(&mut site).await;
+        assert_eq!(review["found"][0]["new"], json!(["s02e01"]), "{review}");
+        assert_eq!(review["found"][0]["rule"]["season"], 2);
+    }
+
+    #[tokio::test]
+    async fn a_missing_episode_is_found_and_taken() {
+        let mut site = Site::new();
+        with_source(&mut site).await;
+        with_library(&site, &[1, 3]).await;
+        episodes(&site, "Oak", 1, 1..=3);
+        let id = site.case.series;
+        let path = format!("/api/series/{id}/offers");
+        let (_, offers) = site.ask("GET", &path, Value::Null).await;
+        let wanted: Vec<&Value> = offers
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|offer| offer["owned"] == false)
+            .collect();
+        assert_eq!(wanted.len(), 1, "{offers}");
+        assert_eq!(wanted[0]["item"], "s01e02");
+        let grab =
+            json!({ "series_id": id, "source": wanted[0]["source"], "title": wanted[0]["title"] });
+        let (status, count) = site.ask("POST", "/api/grab", grab.clone()).await;
+        assert_eq!((status, count), (StatusCode::OK, json!(1)));
+        // It is on its way now, and not taken again.
+        let (status, _) = site.ask("POST", "/api/grab", grab).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn a_new_series_is_started_from_a_group() {
+        let mut site = Site::new();
+        with_source(&mut site).await;
+        site.case.engine.release(
+            9,
+            "[Oak] Minato no Akari (Paper Lanterns) - S01E04 [1080p]",
+            &[("[Oak] Paper Lanterns - S01E04.mkv", b"video")],
+        );
+        let mut body = json!({
+            "root_id": site.case.root, "title": "Paper Lanterns", "meta": null, "group": "Elm",
+            "height": 1080, "season": 1, "from": null, "names": ["Minato no Akari"],
+        });
+        let (status, _) = site.ask("POST", "/api/start", body.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(site.case.app.store.all_series().unwrap().len(), 1);
+
+        body["group"] = json!("Oak");
+        let (status, id) = site.ask("POST", "/api/start", body).await;
+        assert_eq!(status, StatusCode::OK, "{id}");
+        watch::poll(&site.case.app).await.unwrap();
+        site.case.work().await;
+        let (_, series) = site
+            .ask("GET", &format!("/api/series/{id}"), Value::Null)
+            .await;
+        assert_eq!(series["files"][0]["item"], "s01e04", "{series}");
+    }
+
+    #[tokio::test]
+    async fn a_source_is_found_from_a_pasted_address() {
+        let mut site = Site::new();
+        site.set_up().await;
+        episodes(&site, "Oak", 1, 1..=1);
+        let body = json!({ "address": format!("{FEED}?q=harbor"), "kind": "anime" });
+        let (status, found) = site.ask("POST", "/api/sources/find", body).await;
+        assert_eq!(status, StatusCode::OK, "{found}");
+        assert_eq!(found["source"]["url"], format!("{FEED}?q={{query}}"));
+        assert_eq!(found["source"]["name"], "example.org");
+    }
+
+    /// Two seasons that go by their own names, with an OVA and an ending.
+    fn whole_show(site: &Site) -> String {
+        site.case.engine.release(
+            7,
+            "[Oak] Harbor (Complete Series+OVA) [BD 1080p]",
+            &[
+                ("Harbor Dawn/[Oak]Harbor Dawn_-_01_(BD).mkv", b"three"),
+                ("Harbor/Extras/[Oak]Harbor_-_NCED_(BD).mkv", b"ending"),
+                ("Harbor/Extras/[Oak]Harbor_-_OVA_(BD).mkv", b"ova"),
+                ("Harbor/[Oak]Harbor_-_01_(BD).mkv", b"one"),
+            ],
+        );
+        format!("https://example.org/{}.torrent", "07".repeat(20))
+    }
+
+    #[tokio::test]
+    async fn a_whole_show_is_filed_season_by_season() {
+        let mut site = Site::new();
+        site.set_up().await;
+        let source = whole_show(&site);
+        let id = site.case.series;
+        let ask = json!({ "series_id": id, "source": source });
+        let (status, looked) = site.ask("POST", "/api/look", ask).await;
+        assert_eq!(status, StatusCode::OK, "{looked}");
+        let parts = looked["parts"].as_array().unwrap();
+        let told: Vec<_> = parts.iter().map(|p| (&p["name"], &p["season"])).collect();
+        assert_eq!(
+            told,
+            [
+                (&json!("Harbor"), &json!(1)),
+                (&json!("Harbor Dawn"), &Value::Null),
+                (&json!(""), &Value::Null)
+            ]
+        );
+        let files = looked["files"].as_array().unwrap();
+        assert_eq!(files.len(), 3, "the ending stays out: {looked}");
+
+        // One click does not guess, and neither do two files for one episode.
+        let title = &looked["title"];
+        let grab = json!({ "series_id": id, "source": source, "title": title });
+        let (status, answer) = site.ask("POST", "/api/grab", grab).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(answer.to_string().contains("Harbor Dawn"), "{answer}");
+        let mut chosen: Vec<Value> = files
+            .iter()
+            .map(|file| match file["item"].is_null() {
+                true => json!({ "index": file["index"], "item": "s01e01" }),
+                false => json!({ "index": file["index"], "item": file["item"] }),
+            })
+            .collect();
+        let take = |files: &[Value]| json!({ "series_id": id, "source": source, "title": title, "files": files });
+        let (status, _) = site.ask("POST", "/api/take", take(&chosen)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        chosen[1]["item"] = json!("s03e01");
+        let (status, answer) = site.ask("POST", "/api/take", take(&chosen)).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        site.case.work().await;
+        assert_eq!(
+            site.case.drive.paths(),
+            [
+                "Harbor/",
+                "Harbor/Extras/",
+                "Harbor/Extras/[Oak]Harbor_-_OVA_(BD).mkv",
+                "Harbor/Season 01/",
+                "Harbor/Season 01/[Oak]Harbor_-_01_(BD).mkv",
+                "Harbor/Season 03/",
+                "Harbor/Season 03/[Oak]Harbor Dawn_-_01_(BD).mkv",
+            ]
+        );
+        // A scan reads the same back.
+        let before = site.case.app.store.library(id).unwrap();
+        crate::upkeep::scan_all(&site.case.app).await.unwrap();
+        assert_eq!(site.case.app.store.library(id).unwrap(), before);
+        assert_eq!(before.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_follow_takes_only_its_season_from_a_whole_show() {
+        let mut site = Site::new();
+        with_source(&mut site).await;
+        whole_show(&site);
+        let id = site.case.follow(Rule::default());
+        assert!(id > 0);
+        site.case.run().await;
+        assert_eq!(
+            site.case.drive.paths(),
+            ["Harbor/", "Harbor/[Oak]Harbor_-_01_(BD).mkv"]
+        );
+    }
+
+    /// The group counts the opener of a season on from the one before, and puts
+    /// it right a day later.
+    /// One group has the show from the disc and from the stream, and a file
+    /// in the second is a `V2`: it corrects the stream's, not the disc's.
+    #[tokio::test]
+    async fn two_versions_of_one_group_are_not_mixed() {
+        const DISC: &str =
+            "[Oak] Paper Lanterns (Season 1) [BDRip] [1080p Dual Audio HEVC] (Batch)";
+        const WEB: &str =
+            "[Oak] Paper Lanterns (Season 1) [1080p] [Dual Audio HEVC WEBRip] (Batch)";
+        let releases = |site: &Site| {
+            site.case.engine.release(
+                1,
+                WEB,
+                &[
+                    ("[Oak] Paper Lanterns - 01.mkv", b"web one"),
+                    ("[Oak] Paper Lanterns - 02 V2.mkv", b"web two"),
+                ],
+            );
+            site.case.engine.release(
+                2,
+                DISC,
+                &[
+                    ("S01E01-Dusk.mkv", b"disc 1"),
+                    ("S01E02-Dawn.mkv", b"disc 2"),
+                ],
+            );
+        };
+        for (chosen, marker) in [("any", "Dusk"), ("bluray", "Dusk"), ("web", "V2")] {
+            let mut site = Site::new();
+            with_source(&mut site).await;
+            releases(&site);
+            let path = "/api/groups?kind=anime&query=paper+lanterns";
+            let (_, groups) = site.ask("GET", path, Value::Null).await;
+            let versions = groups[0]["versions"].as_array().unwrap().clone();
+            assert_eq!(versions.len(), 2, "{groups}");
+            let edition = versions
+                .iter()
+                .map(|one| one["edition"].clone())
+                .find(|edition| edition["medium"] == chosen)
+                .unwrap_or(json!({}));
+            let body = json!({
+                "root_id": site.case.root, "title": "Paper Lanterns", "meta": null, "group": "Oak",
+                "height": 1080, "edition": edition, "season": 1, "from": null, "names": [],
+            });
+            let (status, id) = site.ask("POST", "/api/start", body).await;
+            assert_eq!(status, StatusCode::OK, "{id}");
+            for _ in 0..2 {
+                site.case.run().await;
+            }
+            let paths = site.case.drive.paths();
+            let videos: Vec<_> = paths.iter().filter(|path| path.ends_with(".mkv")).collect();
+            assert_eq!(videos.len(), 2, "{chosen}: {videos:?}");
+            assert!(
+                videos.iter().any(|path| path.contains(marker)),
+                "{chosen}: {videos:?}"
+            );
+            assert_eq!(
+                site.case.app.store.recent_jobs(9).unwrap().len(),
+                1,
+                "{chosen}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wrong_episode_number_is_put_right() {
+        let mut site = Site::new();
+        with_source(&mut site).await;
+        with_library(&site, &[1, 2, 3]).await;
+        let id = site.case.series;
+        site.case.engine.release(
+            1,
+            "[Oak] Harbor - S02E04 [1080p]",
+            &[("[Oak] Harbor - S02E04.mkv", b"opener")],
+        );
+        site.case.follow(Rule {
+            season: Some(2),
+            ..Rule::default()
+        });
+        site.case.run().await;
+        let paths = site.case.drive.paths();
+        assert!(
+            paths.contains(&"Harbor/Season 02/Harbor - S02E01 [Oak].mkv".to_owned()),
+            "{paths:?}"
+        );
+
+        // Its correction takes the same place, and the next one follows on.
+        site.case.engine.release(
+            2,
+            "[Oak] Harbor - S02E01v2 [1080p]",
+            &[("[Oak] Harbor - S02E01v2.mkv", b"opener again")],
+        );
+        site.case.engine.release(
+            3,
+            "[Oak] Harbor - S02E02 [1080p]",
+            &[("[Oak] Harbor - S02E02.mkv", b"second")],
+        );
+        site.case.run().await;
+        let seconds: Vec<String> = site
+            .case
+            .drive
+            .paths()
+            .into_iter()
+            .filter(|path| path.contains("Season 02/") && path.ends_with(".mkv"))
+            .collect();
+        assert_eq!(
+            seconds,
+            [
+                "Harbor/Season 02/[Oak] Harbor - S02E01v2.mkv",
+                "Harbor/Season 02/[Oak] Harbor - S02E02.mkv",
+            ]
+        );
+        // Nor is the first one offered as something that is missing.
+        let path = format!("/api/series/{id}/offers");
+        let (_, offers) = site.ask("GET", &path, Value::Null).await;
+        for offer in offers.as_array().unwrap() {
+            assert_eq!(offer["owned"], true, "{offers}");
+        }
+        assert_eq!(site.case.app.store.library(id).unwrap().len(), 5);
+    }
+}

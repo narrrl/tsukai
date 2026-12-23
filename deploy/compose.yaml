@@ -1,0 +1,84 @@
+# Tsukai behind Proton VPN. See docs/INSTALL.md.
+#
+# Only `engine` talks to feeds and peers, and it has no network but the VPN's.
+# Only `app` holds the Proton session, and it never talks to either.
+name: tsukai
+
+x-hardened: &hardened
+  image: ${TSUKAI_IMAGE:-tsukai:latest}
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  logging: &logs
+    driver: json-file
+    options: { max-size: 10m, max-file: "3" }
+
+services:
+  vpn:
+    image: qmcgaw/gluetun:v3.41.3
+    restart: unless-stopped
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, NET_RAW, CHOWN, DAC_OVERRIDE, FOWNER, MKNOD, SETUID, SETGID]
+    devices: [/dev/net/tun:/dev/net/tun]
+    environment:
+      VPN_SERVICE_PROVIDER: protonvpn
+      VPN_TYPE: wireguard
+      WIREGUARD_PRIVATE_KEY_SECRETFILE: /run/secrets/wireguard_key
+      SERVER_COUNTRIES: ${VPN_COUNTRIES:-Switzerland}
+      VPN_PORT_FORWARDING: "on"
+      PORT_FORWARD_ONLY: "on"
+    secrets: [wireguard_key]
+    volumes: [vpn:/tmp/gluetun]
+    mem_limit: 256m
+    logging: *logs
+
+  engine:
+    <<: *hardened
+    command: [engine]
+    network_mode: service:vpn
+    depends_on:
+      vpn: { condition: service_healthy, restart: true }
+    volumes:
+      - ./tsukai.toml:/etc/tsukai/tsukai.toml:ro
+      - downloads:/downloads
+      - engine:/engine
+      - run:/run/tsukai
+      - vpn:/run/vpn:ro
+    mem_limit: 1g
+    healthcheck:
+      test: [CMD, /usr/local/bin/tsukai, healthcheck, --engine]
+      interval: 60s
+      timeout: 15s
+      start_period: 90s
+
+  app:
+    <<: *hardened
+    command: [serve]
+    ports: ["${TSUKAI_BIND:-127.0.0.1}:${TSUKAI_PORT:-8486}:8486"]
+    environment:
+      TZ: ${TZ:-UTC}
+    volumes:
+      - ./tsukai.toml:/etc/tsukai/tsukai.toml:ro
+      - data:/data
+      - downloads:/downloads:ro
+      - run:/run/tsukai
+    secrets: [session_key, smtp_password]
+    mem_limit: 1g
+    healthcheck:
+      test: [CMD, /usr/local/bin/tsukai, healthcheck]
+      interval: 60s
+      timeout: 10s
+      start_period: 20s
+
+volumes:
+  data:
+  downloads:
+  engine:
+  run:
+  vpn:
+
+secrets:
+  wireguard_key: { file: ./secrets/wireguard_key }
+  session_key: { file: ./secrets/session_key }
+  smtp_password: { file: ./secrets/smtp_password }

@@ -1,0 +1,1331 @@
+//! What Tsukai remembers, in one SQLite file.
+//!
+//! Files and series are a copy of what is in Drive and can be scanned again.
+//! Follows, jobs and answers cannot, and a scan leaves them alone.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::str::FromStr;
+
+use parking_lot::Mutex;
+use proton_base_rs::{Schema, Step};
+use rusqlite::types::Type;
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use crate::edition::Edition;
+use crate::follow::Rule;
+use crate::plan::{Library, Owned};
+use crate::release::{Item, Kind};
+use crate::story::{Aired, Entry};
+
+/// Never edit a step that has shipped; add one.
+const STEPS: &[Step] = &[
+    Step::Sql(include_str!("schema.sql")),
+    Step::Sql(include_str!("schema-2.sql")),
+];
+/// "TSUK"
+const SCHEMA: Schema = Schema::new(STEPS).application_id(0x5453_554b);
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    Sql(#[from] rusqlite::Error),
+    #[error(transparent)]
+    Schema(#[from] proton_base_rs::Error),
+    #[error("stored data does not read back: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+macro_rules! text_enum {
+    ($(#[$meta:meta])* $name:ident { $($(#[$inner:meta])* $variant:ident => $text:literal),+ $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        pub enum $name { $($(#[$inner])* #[serde(rename = $text)] $variant),+ }
+        impl $name {
+            pub fn as_str(self) -> &'static str {
+                match self { $(Self::$variant => $text),+ }
+            }
+        }
+        impl FromStr for $name {
+            type Err = String;
+            fn from_str(text: &str) -> Result<Self, String> {
+                match text { $($text => Ok(Self::$variant),)+ _ => Err(format!("unknown state {text:?}")) }
+            }
+        }
+    };
+}
+
+text_enum! {
+    /// Where a torrent stands. Each state is written before its work starts, so
+    /// the work of any state can be begun again after a crash.
+    JobState {
+        Queued => "queued",
+        Downloading => "downloading",
+        /// Downloaded; being checked and uploaded.
+        Uploading => "uploading",
+        /// All in Drive; the local copy is still shared.
+        Seeding => "seeding",
+        /// Finished, and the local copy is gone.
+        Cleaned => "cleaned",
+        /// Waiting for the owner.
+        Held => "held",
+        Cancelled => "cancelled",
+    }
+}
+
+text_enum! {
+    FileState {
+        Wanted => "wanted",
+        Filed => "filed",
+        Held => "held",
+    }
+}
+
+text_enum! {
+    EventKind {
+        Filed => "filed",
+        Held => "held",
+        Question => "question",
+        Late => "late",
+        Vpn => "vpn",
+        Proton => "proton",
+        Disk => "disk",
+        Info => "info",
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Root {
+    pub id: i64,
+    pub uid: String,
+    pub name: String,
+    pub kind: Kind,
+    pub scanned_at: Option<i64>,
+}
+
+/// What a metadata provider knows about a series.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Meta {
+    pub anilist_id: Option<u64>,
+    pub titles: Vec<String>,
+    pub description: String,
+    /// How many episodes or chapters there are, once that is settled.
+    pub count: Option<u32>,
+    pub status: Option<String>,
+    pub year: Option<u32>,
+    pub cover: Option<String>,
+    /// The next episode's number and air time in epoch seconds.
+    pub next: Option<(u32, i64)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Series {
+    pub id: i64,
+    pub root_id: i64,
+    pub kind: Kind,
+    pub folder_uid: Option<String>,
+    pub title: String,
+    pub meta: Option<Meta>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LibraryFile {
+    pub uid: String,
+    pub parent_uid: String,
+    /// The folders between the series and the file, such as `Season 03`.
+    pub folder: String,
+    pub name: String,
+    pub size: u64,
+    pub item: Option<Item>,
+    pub group: Option<String>,
+    pub height: Option<u32>,
+    pub version: u32,
+    pub leftover: bool,
+}
+
+/// An entry, when it was last fetched, and when its numbering was.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KnownEntry {
+    pub entry: Entry,
+    pub fetched_at: i64,
+    pub numbered_at: Option<i64>,
+}
+
+/// A series folder as a scan found it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScannedSeries {
+    pub folder_uid: String,
+    pub title: String,
+    pub files: Vec<LibraryFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Follow {
+    pub id: i64,
+    pub series_id: i64,
+    pub enabled: bool,
+    pub rule: Rule,
+    pub created_at: i64,
+    /// When it last found something.
+    pub found_at: Option<i64>,
+    #[serde(skip)]
+    pub late_told_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Job {
+    pub id: i64,
+    pub info_hash: String,
+    /// Where the torrent came from: a `.torrent` address or a magnet link.
+    pub source: String,
+    pub title: String,
+    pub state: JobState,
+    pub error: Option<String>,
+    pub attempts: u32,
+    pub retry_at: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub filed_at: Option<i64>,
+    pub files: Vec<JobFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct JobFile {
+    pub index: usize,
+    pub series_id: i64,
+    pub follow_id: Option<i64>,
+    pub path: String,
+    pub size: u64,
+    pub item: Item,
+    pub version: u32,
+    /// A subtitle filed beside its video. It does not count as the episode.
+    pub companion: bool,
+    pub replace_chapters: bool,
+    #[serde(skip)]
+    pub rule: Rule,
+    pub state: FileState,
+    pub node_uid: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Decision {
+    pub id: i64,
+    pub series_id: i64,
+    pub subject: String,
+    pub question: serde_json::Value,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Event {
+    pub id: i64,
+    pub at: i64,
+    pub kind: EventKind,
+    pub series_id: Option<i64>,
+    pub text: String,
+}
+
+pub struct Store {
+    conn: Mutex<Connection>,
+}
+
+fn json<T: DeserializeOwned>(row: &Row<'_>, column: &str) -> rusqlite::Result<T> {
+    let text: String = row.get(column)?;
+    serde_json::from_str(&text)
+        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(e)))
+}
+
+fn parsed<T>(row: &Row<'_>, column: &str) -> rusqlite::Result<T>
+where
+    T: FromStr,
+    T::Err: std::fmt::Display,
+{
+    let text: String = row.get(column)?;
+    text.parse().map_err(|e: T::Err| {
+        rusqlite::Error::FromSqlConversionFailure(0, Type::Text, e.to_string().into())
+    })
+}
+
+fn kind(row: &Row<'_>) -> rusqlite::Result<Kind> {
+    let text: String = row.get("kind")?;
+    Ok(if text == "manga" {
+        Kind::Manga
+    } else {
+        Kind::Anime
+    })
+}
+
+fn root(row: &Row<'_>) -> rusqlite::Result<Root> {
+    Ok(Root {
+        id: row.get("id")?,
+        uid: row.get("uid")?,
+        name: row.get("name")?,
+        kind: kind(row)?,
+        scanned_at: row.get("scanned_at")?,
+    })
+}
+
+const SERIES: &str = "SELECT s.id, s.root_id, r.kind, s.folder_uid, s.title, s.meta \
+                      FROM series s JOIN roots r ON r.id = s.root_id";
+
+fn series(row: &Row<'_>) -> rusqlite::Result<Series> {
+    let meta: Option<String> = row.get("meta")?;
+    Ok(Series {
+        id: row.get("id")?,
+        root_id: row.get("root_id")?,
+        kind: kind(row)?,
+        folder_uid: row.get("folder_uid")?,
+        title: row.get("title")?,
+        // Metadata can be fetched again; a shape from another version is none.
+        meta: meta.and_then(|meta| serde_json::from_str(&meta).ok()),
+    })
+}
+
+fn library_file(row: &Row<'_>) -> rusqlite::Result<LibraryFile> {
+    let item: Option<String> = row.get("item")?;
+    Ok(LibraryFile {
+        uid: row.get("uid")?,
+        parent_uid: row.get("parent_uid")?,
+        folder: row.get("folder")?,
+        name: row.get("name")?,
+        size: row.get::<_, i64>("size")? as u64,
+        item: item.and_then(|item| item.parse().ok()),
+        group: row.get("release_group")?,
+        height: row.get("height")?,
+        version: row.get("version")?,
+        leftover: row.get("leftover")?,
+    })
+}
+
+fn follow(row: &Row<'_>) -> rusqlite::Result<Follow> {
+    Ok(Follow {
+        id: row.get("id")?,
+        series_id: row.get("series_id")?,
+        enabled: row.get("enabled")?,
+        rule: json(row, "rule")?,
+        created_at: row.get("created_at")?,
+        found_at: row.get("found_at")?,
+        late_told_at: row.get("late_told_at")?,
+    })
+}
+
+fn job(row: &Row<'_>) -> rusqlite::Result<Job> {
+    Ok(Job {
+        id: row.get("id")?,
+        info_hash: row.get("info_hash")?,
+        source: row.get("source")?,
+        title: row.get("title")?,
+        state: parsed(row, "state")?,
+        error: row.get("error")?,
+        attempts: row.get("attempts")?,
+        retry_at: row.get("retry_at")?,
+        created_at: row.get("created_at")?,
+        updated_at: row.get("updated_at")?,
+        filed_at: row.get("filed_at")?,
+        files: Vec::new(),
+    })
+}
+
+fn job_file(row: &Row<'_>) -> rusqlite::Result<JobFile> {
+    Ok(JobFile {
+        index: row.get::<_, i64>("idx")? as usize,
+        series_id: row.get("series_id")?,
+        follow_id: row.get("follow_id")?,
+        path: row.get("path")?,
+        size: row.get::<_, i64>("size")? as u64,
+        item: parsed(row, "item")?,
+        version: row.get("version")?,
+        companion: row.get("companion")?,
+        replace_chapters: row.get("replace_chapters")?,
+        rule: json(row, "rule")?,
+        state: parsed(row, "state")?,
+        node_uid: row.get("node_uid")?,
+        error: row.get("error")?,
+    })
+}
+
+fn insert_file(conn: &Connection, series_id: i64, file: &LibraryFile) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO files
+         (uid, series_id, parent_uid, folder, name, size, item, release_group, height, version, leftover)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            file.uid,
+            series_id,
+            file.parent_uid,
+            file.folder,
+            file.name,
+            file.size as i64,
+            file.item.as_ref().map(Item::to_string),
+            file.group,
+            file.height,
+            file.version,
+            file.leftover,
+        ],
+    )?;
+    Ok(())
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        Self::with(Connection::open(path)?)
+    }
+
+    pub fn in_memory() -> Result<Self> {
+        Self::with(Connection::open_in_memory()?)
+    }
+
+    fn with(mut conn: Connection) -> Result<Self> {
+        // Before any pragma that writes, so a refused file is left untouched.
+        SCHEMA.check(&conn)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        SCHEMA.migrate(&mut conn)?;
+        conn.pragma_update(None, "foreign_keys", true)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn all<T>(
+        &self,
+        sql: &str,
+        params: impl rusqlite::Params,
+        read: fn(&Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>> {
+        let conn = self.conn.lock();
+        let mut statement = conn.prepare_cached(sql)?;
+        let rows = statement.query_map(params, read)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn one<T>(
+        &self,
+        sql: &str,
+        params: impl rusqlite::Params,
+        read: fn(&Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Option<T>> {
+        let conn = self.conn.lock();
+        Ok(conn.query_row(sql, params, read).optional()?)
+    }
+
+    fn run(&self, sql: &str, params: impl rusqlite::Params) -> Result<usize> {
+        Ok(self.conn.lock().execute(sql, params)?)
+    }
+
+    // Settings
+
+    pub fn setting<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
+        let text: Option<String> =
+            self.one("SELECT value FROM settings WHERE key = ?1", [key], |row| {
+                row.get(0)
+            })?;
+        Ok(text.map(|text| serde_json::from_str(&text)).transpose()?)
+    }
+
+    pub fn set_setting<T: Serialize + ?Sized>(&self, key: &str, value: &T) -> Result<()> {
+        self.run(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            params![key, serde_json::to_string(value)?],
+        )?;
+        Ok(())
+    }
+
+    // Roots
+
+    pub fn roots(&self) -> Result<Vec<Root>> {
+        self.all("SELECT * FROM roots ORDER BY name", [], root)
+    }
+
+    pub fn root(&self, id: i64) -> Result<Option<Root>> {
+        self.one("SELECT * FROM roots WHERE id = ?1", [id], root)
+    }
+
+    pub fn add_root(&self, uid: &str, name: &str, kind: Kind) -> Result<i64> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO roots (uid, name, kind) VALUES (?1, ?2, ?3)
+             ON CONFLICT (uid) DO UPDATE SET name = excluded.name",
+            params![uid, name, kind.as_str()],
+        )?;
+        Ok(
+            conn.query_row("SELECT id FROM roots WHERE uid = ?1", [uid], |row| {
+                row.get(0)
+            })?,
+        )
+    }
+
+    /// Forget a root and everything known about it. Drive is not touched.
+    pub fn remove_root(&self, id: i64) -> Result<()> {
+        self.run("DELETE FROM roots WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// Take over what a scan of a root found.
+    ///
+    /// A series whose folder is gone is dropped, unless something still hangs
+    /// on it: then only its folder and files are forgotten, and the folder is
+    /// made again when the next file arrives.
+    pub fn record_scan(&self, root_id: i64, found: &[ScannedSeries], now: i64) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let mut present = Vec::with_capacity(found.len());
+        for scanned in found {
+            let known: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM series WHERE folder_uid = ?1",
+                    [&scanned.folder_uid],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let id = match known {
+                Some(id) => {
+                    tx.execute(
+                        "UPDATE series SET title = ?2, root_id = ?3 WHERE id = ?1",
+                        params![id, scanned.title, root_id],
+                    )?;
+                    id
+                }
+                None => {
+                    // A series added before its folder existed.
+                    let waiting: Option<i64> = tx
+                        .query_row(
+                            "SELECT id FROM series
+                             WHERE root_id = ?1 AND folder_uid IS NULL AND title = ?2",
+                            params![root_id, scanned.title],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    if let Some(id) = waiting {
+                        tx.execute(
+                            "UPDATE series SET folder_uid = ?2 WHERE id = ?1",
+                            params![id, scanned.folder_uid],
+                        )?;
+                        id
+                    } else {
+                        tx.execute(
+                            "INSERT INTO series (root_id, folder_uid, title, created_at)
+                             VALUES (?1, ?2, ?3, ?4)",
+                            params![root_id, scanned.folder_uid, scanned.title, now],
+                        )?;
+                        tx.last_insert_rowid()
+                    }
+                }
+            };
+            present.push(id);
+            tx.execute("DELETE FROM files WHERE series_id = ?1", [id])?;
+            for file in &scanned.files {
+                insert_file(&tx, id, file)?;
+            }
+        }
+        let known: Vec<i64> = {
+            let mut statement =
+                tx.prepare("SELECT id FROM series WHERE root_id = ?1 AND folder_uid IS NOT NULL")?;
+            let rows = statement.query_map([root_id], |row| row.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        for id in known.into_iter().filter(|id| !present.contains(id)) {
+            let dropped = tx.execute(
+                "DELETE FROM series WHERE id = ?1
+                 AND NOT EXISTS (SELECT 1 FROM follows WHERE series_id = ?1)
+                 AND NOT EXISTS (SELECT 1 FROM job_files WHERE series_id = ?1 AND state != 'filed')",
+                [id],
+            )?;
+            if dropped == 0 {
+                tx.execute("UPDATE series SET folder_uid = NULL WHERE id = ?1", [id])?;
+                tx.execute("DELETE FROM files WHERE series_id = ?1", [id])?;
+            }
+        }
+        tx.execute(
+            "UPDATE roots SET scanned_at = ?2 WHERE id = ?1",
+            params![root_id, now],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    // Series
+
+    pub fn all_series(&self) -> Result<Vec<Series>> {
+        self.all(
+            &format!("{SERIES} ORDER BY s.title COLLATE NOCASE"),
+            [],
+            series,
+        )
+    }
+
+    pub fn series(&self, id: i64) -> Result<Option<Series>> {
+        self.one(&format!("{SERIES} WHERE s.id = ?1"), [id], series)
+    }
+
+    pub fn add_series(
+        &self,
+        root_id: i64,
+        title: &str,
+        meta: Option<&Meta>,
+        now: i64,
+    ) -> Result<i64> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO series (root_id, title, meta, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                root_id,
+                title,
+                meta.map(serde_json::to_string).transpose()?,
+                now
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn set_series_folder(&self, id: i64, folder_uid: &str) -> Result<()> {
+        self.run(
+            "UPDATE series SET folder_uid = ?2 WHERE id = ?1",
+            params![id, folder_uid],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_series_title(&self, id: i64, title: &str) -> Result<()> {
+        self.run(
+            "UPDATE series SET title = ?2 WHERE id = ?1",
+            params![id, title],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_meta(&self, id: i64, meta: Option<&Meta>) -> Result<()> {
+        self.run(
+            "UPDATE series SET meta = ?2 WHERE id = ?1",
+            params![id, meta.map(serde_json::to_string).transpose()?],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_series(&self, id: i64) -> Result<()> {
+        self.run("DELETE FROM series WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    pub fn cover(&self, series_id: i64) -> Result<Option<(String, Vec<u8>)>> {
+        self.one(
+            "SELECT media_type, bytes FROM covers WHERE series_id = ?1",
+            [series_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+    }
+
+    pub fn set_cover(&self, series_id: i64, media_type: &str, bytes: &[u8]) -> Result<()> {
+        self.run(
+            "INSERT OR REPLACE INTO covers (series_id, media_type, bytes) VALUES (?1, ?2, ?3)",
+            params![series_id, media_type, bytes],
+        )?;
+        Ok(())
+    }
+
+    // Library files
+
+    pub fn files(&self, series_id: i64) -> Result<Vec<LibraryFile>> {
+        self.all(
+            "SELECT * FROM files WHERE series_id = ?1 ORDER BY folder, name",
+            [series_id],
+            library_file,
+        )
+    }
+
+    pub fn put_file(&self, series_id: i64, file: &LibraryFile) -> Result<()> {
+        insert_file(&self.conn.lock(), series_id, file)?;
+        Ok(())
+    }
+
+    /// Note that files filed for one series lie in another now.
+    pub fn refile(&self, uids: &[String], series_id: i64) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        for uid in uids {
+            let to = params![uid, series_id];
+            tx.execute(
+                "UPDATE job_files SET series_id = ?2 WHERE node_uid = ?1",
+                to,
+            )?;
+            tx.execute("UPDATE files SET series_id = ?2 WHERE uid = ?1", to)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    // Entries
+
+    pub fn entries(&self) -> Result<HashMap<u64, KnownEntry>> {
+        let read = |row: &Row<'_>| -> rusqlite::Result<KnownEntry> {
+            let numbering: Vec<Aired> = json(row, "numbering")?;
+            Ok(KnownEntry {
+                entry: Entry {
+                    numbering,
+                    ..json(row, "body")?
+                },
+                fetched_at: row.get("fetched_at")?,
+                numbered_at: row.get("numbered_at")?,
+            })
+        };
+        let found = self.all("SELECT * FROM entries", [], read)?;
+        Ok(found
+            .into_iter()
+            .map(|known| (known.entry.id, known))
+            .collect())
+    }
+
+    /// Remember an entry. Its numbering comes from elsewhere and stays.
+    pub fn put_entry(&self, entry: &Entry, now: i64) -> Result<()> {
+        let body = Entry {
+            numbering: Vec::new(),
+            ..entry.clone()
+        };
+        self.run(
+            "INSERT INTO entries (id, body, fetched_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT (id) DO UPDATE SET body = ?2, fetched_at = ?3",
+            params![entry.id as i64, serde_json::to_string(&body)?, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_numbering(&self, id: u64, numbering: &[Aired], now: i64) -> Result<()> {
+        self.run(
+            "UPDATE entries SET numbering = ?2, numbered_at = ?3 WHERE id = ?1",
+            params![id as i64, serde_json::to_string(numbering)?, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn forget_file(&self, uid: &str) -> Result<()> {
+        self.run("DELETE FROM files WHERE uid = ?1", [uid])?;
+        Ok(())
+    }
+
+    /// What a series has, counting what is on its way there.
+    pub fn library(&self, series_id: i64) -> Result<Library> {
+        let mut library = Library::new();
+        let mut add = |item: Item, version: u32, group: Option<String>, edition: Edition| {
+            let owned = library.entry(item).or_default();
+            if version > owned.version {
+                *owned = Owned {
+                    version,
+                    group,
+                    edition,
+                };
+            }
+        };
+        let editions = self.editions(series_id)?;
+        for file in self.files(series_id)? {
+            if let (Some(item), false) = (file.item, file.leftover) {
+                let edition = editions.get(&file.uid).copied();
+                let edition = edition.unwrap_or_else(|| Edition::stated(&file.name));
+                add(item, file.version, file.group, edition);
+            }
+        }
+        let coming = self.all(
+            "SELECT f.*, j.title AS job_title FROM job_files f JOIN jobs j ON j.id = f.job_id
+             WHERE f.series_id = ?1 AND f.companion = 0 AND f.state != 'filed'
+             AND j.state NOT IN ('cancelled', 'cleaned')",
+            [series_id],
+            |row| Ok((job_file(row)?, row.get::<_, String>("job_title")?)),
+        )?;
+        for (file, title) in coming {
+            add(
+                file.item,
+                file.version,
+                file.rule.group,
+                Edition::of(&title),
+            );
+        }
+        Ok(library)
+    }
+
+    /// Which version the files are that came through the queue, by their id in
+    /// Drive. The title of a release says it where its files often do not.
+    pub fn editions(&self, series_id: i64) -> Result<HashMap<String, Edition>> {
+        let filed = self.all(
+            "SELECT f.node_uid, j.title FROM job_files f JOIN jobs j ON j.id = f.job_id
+             WHERE f.series_id = ?1 AND f.companion = 0 AND f.state = 'filed'
+             AND f.node_uid IS NOT NULL ORDER BY f.version, j.id",
+            [series_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )?;
+        Ok(filed
+            .into_iter()
+            .map(|(uid, title)| (uid, Edition::of(&title)))
+            .collect())
+    }
+
+    // Follows
+
+    pub fn follows(&self) -> Result<Vec<Follow>> {
+        self.all("SELECT * FROM follows ORDER BY id", [], follow)
+    }
+
+    pub fn follow(&self, id: i64) -> Result<Option<Follow>> {
+        self.one("SELECT * FROM follows WHERE id = ?1", [id], follow)
+    }
+
+    pub fn add_follow(&self, series_id: i64, rule: &Rule, now: i64) -> Result<i64> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO follows (series_id, rule, created_at) VALUES (?1, ?2, ?3)",
+            params![series_id, serde_json::to_string(rule)?, now],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Change a rule. What it has looked at counts for nothing any more, since
+    /// the new rule may want what the old one refused.
+    pub fn update_follow(&self, id: i64, rule: &Rule, enabled: bool) -> Result<bool> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE follows SET rule = ?2, enabled = ?3 WHERE id = ?1",
+            params![id, serde_json::to_string(rule)?, enabled],
+        )?;
+        tx.execute("DELETE FROM seen WHERE follow_id = ?1", [id])?;
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
+    /// Hand a follow over to another series. What it has seen still counts.
+    pub fn move_follow(&self, id: i64, series_id: i64, rule: &Rule) -> Result<()> {
+        self.run(
+            "UPDATE follows SET series_id = ?2, rule = ?3 WHERE id = ?1",
+            params![id, series_id, serde_json::to_string(rule)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_follow(&self, id: i64) -> Result<()> {
+        self.run("DELETE FROM follows WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    pub fn follow_found(&self, id: i64, now: i64) -> Result<()> {
+        self.run(
+            "UPDATE follows SET found_at = ?2, late_told_at = NULL WHERE id = ?1",
+            params![id, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn follow_late_told(&self, id: i64, now: i64) -> Result<()> {
+        self.run(
+            "UPDATE follows SET late_told_at = ?2 WHERE id = ?1",
+            params![id, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn has_seen(&self, follow_id: i64, release: &str) -> Result<bool> {
+        Ok(self
+            .one(
+                "SELECT 1 FROM seen WHERE follow_id = ?1 AND release = ?2",
+                params![follow_id, release],
+                |_| Ok(()),
+            )?
+            .is_some())
+    }
+
+    pub fn mark_seen(&self, follow_id: i64, release: &str, now: i64) -> Result<()> {
+        self.run(
+            "INSERT OR REPLACE INTO seen (follow_id, release, at) VALUES (?1, ?2, ?3)",
+            params![follow_id, release, now],
+        )?;
+        Ok(())
+    }
+
+    // Jobs
+
+    fn fill(&self, mut jobs: Vec<Job>) -> Result<Vec<Job>> {
+        for job in &mut jobs {
+            job.files = self.all(
+                "SELECT * FROM job_files WHERE job_id = ?1 ORDER BY idx",
+                [job.id],
+                job_file,
+            )?;
+        }
+        Ok(jobs)
+    }
+
+    /// Jobs with something left to do, the oldest first.
+    pub fn open_jobs(&self) -> Result<Vec<Job>> {
+        let jobs = self.all(
+            "SELECT * FROM jobs WHERE state NOT IN ('cleaned', 'cancelled') ORDER BY id",
+            [],
+            job,
+        )?;
+        self.fill(jobs)
+    }
+
+    pub fn recent_jobs(&self, limit: u32) -> Result<Vec<Job>> {
+        let jobs = self.all(
+            "SELECT * FROM jobs ORDER BY updated_at DESC, id DESC LIMIT ?1",
+            [limit],
+            job,
+        )?;
+        self.fill(jobs)
+    }
+
+    pub fn job(&self, id: i64) -> Result<Option<Job>> {
+        let found = self.one("SELECT * FROM jobs WHERE id = ?1", [id], job)?;
+        Ok(self.fill(found.into_iter().collect())?.pop())
+    }
+
+    /// Queue files of a torrent.
+    ///
+    /// A torrent that is already known gets the new files added: a weekly pack
+    /// serves several series, and a rule changed later may want more of it.
+    /// Returns the job, and whether anything was new.
+    pub fn queue(
+        &self,
+        info_hash: &str,
+        source: &str,
+        title: &str,
+        files: &[JobFile],
+        now: i64,
+    ) -> Result<(i64, bool)> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO jobs (info_hash, source, title, state, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'queued', ?4, ?4) ON CONFLICT (info_hash) DO NOTHING",
+            params![info_hash, source, title, now],
+        )?;
+        let (id, state): (i64, String) = tx.query_row(
+            "SELECT id, state FROM jobs WHERE info_hash = ?1",
+            [info_hash],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        // The leftovers of a job the owner cancelled are not wanted again.
+        if state == JobState::Cancelled.as_str() {
+            tx.execute(
+                "DELETE FROM job_files WHERE job_id = ?1 AND state != 'filed'",
+                [id],
+            )?;
+        }
+        let mut added = 0;
+        for file in files {
+            added += tx.execute(
+                "INSERT INTO job_files
+                 (job_id, idx, series_id, follow_id, path, size, item, version, companion,
+                  replace_chapters, rule, state)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'wanted')
+                 ON CONFLICT (job_id, idx) DO NOTHING",
+                params![
+                    id,
+                    file.index as i64,
+                    file.series_id,
+                    file.follow_id,
+                    file.path,
+                    file.size as i64,
+                    file.item.to_string(),
+                    file.version,
+                    file.companion,
+                    file.replace_chapters,
+                    serde_json::to_string(&file.rule)?,
+                ],
+            )?;
+        }
+        if added > 0 {
+            tx.execute(
+                "UPDATE jobs SET state = 'queued', source = ?2, error = NULL, attempts = 0,
+                 retry_at = 0, filed_at = NULL, updated_at = ?3 WHERE id = ?1",
+                params![id, source, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok((id, added > 0))
+    }
+
+    /// Move a job on. Success clears what went wrong before.
+    pub fn set_job(&self, id: i64, state: JobState, now: i64) -> Result<()> {
+        self.run(
+            "UPDATE jobs SET state = ?2, updated_at = ?3, error = NULL, attempts = 0, retry_at = 0,
+             filed_at = CASE WHEN ?2 = 'seeding' THEN coalesce(filed_at, ?3) ELSE filed_at END
+             WHERE id = ?1",
+            params![id, state.as_str(), now],
+        )?;
+        Ok(())
+    }
+
+    /// Note a failure and when to try the same state again.
+    pub fn job_failed(&self, id: i64, error: &str, retry_at: i64, now: i64) -> Result<()> {
+        self.run(
+            "UPDATE jobs SET error = ?2, retry_at = ?3, attempts = attempts + 1, updated_at = ?4
+             WHERE id = ?1",
+            params![id, error, retry_at, now],
+        )?;
+        Ok(())
+    }
+
+    /// Leave a job be until `retry_at`, through no fault of its own.
+    pub fn postpone_job(&self, id: i64, reason: &str, retry_at: i64, now: i64) -> Result<()> {
+        self.run(
+            "UPDATE jobs SET error = ?2, retry_at = ?3, updated_at = ?4 WHERE id = ?1",
+            params![id, reason, retry_at, now],
+        )?;
+        Ok(())
+    }
+
+    /// Stop a job until the owner says what to do.
+    pub fn hold_job(&self, id: i64, error: &str, now: i64) -> Result<()> {
+        self.run(
+            "UPDATE jobs SET state = 'held', error = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, error, now],
+        )?;
+        Ok(())
+    }
+
+    /// Start a held or failing job over. Files already filed stay filed.
+    pub fn retry_job(&self, id: i64, now: i64) -> Result<()> {
+        self.run(
+            "UPDATE job_files SET state = 'wanted', error = NULL
+             WHERE job_id = ?1 AND state = 'held'",
+            [id],
+        )?;
+        self.set_job(id, JobState::Queued, now)
+    }
+
+    pub fn file_filed(&self, job_id: i64, index: usize, node_uid: &str) -> Result<()> {
+        self.run(
+            "UPDATE job_files SET state = 'filed', node_uid = ?3, error = NULL
+             WHERE job_id = ?1 AND idx = ?2",
+            params![job_id, index as i64, node_uid],
+        )?;
+        Ok(())
+    }
+
+    pub fn file_held(&self, job_id: i64, index: usize, error: &str) -> Result<()> {
+        self.run(
+            "UPDATE job_files SET state = 'held', error = ?3 WHERE job_id = ?1 AND idx = ?2",
+            params![job_id, index as i64, error],
+        )?;
+        Ok(())
+    }
+
+    // Decisions
+
+    /// Ask something once. Asking about the same subject again changes nothing,
+    /// whether it has been answered or not.
+    pub fn ask(
+        &self,
+        series_id: i64,
+        subject: &str,
+        question: &serde_json::Value,
+        now: i64,
+    ) -> Result<bool> {
+        let added = self.run(
+            "INSERT INTO decisions (series_id, subject, question, created_at)
+             VALUES (?1, ?2, ?3, ?4) ON CONFLICT (series_id, subject) DO NOTHING",
+            params![series_id, subject, question.to_string(), now],
+        )?;
+        Ok(added > 0)
+    }
+
+    pub fn open_decisions(&self) -> Result<Vec<Decision>> {
+        self.all(
+            "SELECT * FROM decisions WHERE answer IS NULL ORDER BY id",
+            [],
+            decision,
+        )
+    }
+
+    pub fn decision(&self, id: i64) -> Result<Option<Decision>> {
+        self.one(
+            "SELECT * FROM decisions WHERE id = ?1 AND answer IS NULL",
+            [id],
+            decision,
+        )
+    }
+
+    /// Whether the answer was the first one given.
+    pub fn answer(&self, id: i64, answer: &str) -> Result<bool> {
+        Ok(self.run(
+            "UPDATE decisions SET answer = ?2 WHERE id = ?1 AND answer IS NULL",
+            params![id, answer],
+        )? > 0)
+    }
+
+    // Events
+
+    pub fn event(
+        &self,
+        kind: EventKind,
+        series_id: Option<i64>,
+        text: &str,
+        now: i64,
+    ) -> Result<()> {
+        self.run(
+            "INSERT INTO events (at, kind, series_id, text) VALUES (?1, ?2, ?3, ?4)",
+            params![now, kind.as_str(), series_id, text],
+        )?;
+        Ok(())
+    }
+
+    pub fn events(&self, limit: u32) -> Result<Vec<Event>> {
+        self.all(
+            "SELECT * FROM events ORDER BY id DESC LIMIT ?1",
+            [limit],
+            event,
+        )
+    }
+
+    pub fn unmailed(&self) -> Result<Vec<Event>> {
+        self.all(
+            "SELECT * FROM events WHERE mailed = 0 ORDER BY id",
+            [],
+            event,
+        )
+    }
+
+    /// Mark events as sent, up to and including `last`.
+    pub fn mailed(&self, ids: &[i64]) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        for id in ids {
+            tx.execute("UPDATE events SET mailed = 1 WHERE id = ?1", [id])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    // Web logins
+
+    pub fn add_login(&self, token_hash: &str, expires_at: i64, now: i64) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM logins WHERE expires_at <= ?1", [now])?;
+        conn.execute(
+            "INSERT OR REPLACE INTO logins (token_hash, expires_at) VALUES (?1, ?2)",
+            params![token_hash, expires_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn has_login(&self, token_hash: &str, now: i64) -> Result<bool> {
+        Ok(self
+            .one(
+                "SELECT 1 FROM logins WHERE token_hash = ?1 AND expires_at > ?2",
+                params![token_hash, now],
+                |_| Ok(()),
+            )?
+            .is_some())
+    }
+
+    pub fn remove_login(&self, token_hash: &str) -> Result<()> {
+        self.run("DELETE FROM logins WHERE token_hash = ?1", [token_hash])?;
+        Ok(())
+    }
+
+    pub fn remove_logins(&self) -> Result<()> {
+        self.run("DELETE FROM logins", [])?;
+        Ok(())
+    }
+}
+
+fn decision(row: &Row<'_>) -> rusqlite::Result<Decision> {
+    Ok(Decision {
+        id: row.get("id")?,
+        series_id: row.get("series_id")?,
+        subject: row.get("subject")?,
+        question: json(row, "question")?,
+        created_at: row.get("created_at")?,
+    })
+}
+
+fn event(row: &Row<'_>) -> rusqlite::Result<Event> {
+    Ok(Event {
+        id: row.get("id")?,
+        at: row.get("at")?,
+        kind: parsed(row, "kind")?,
+        series_id: row.get("series_id")?,
+        text: row.get("text")?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn library_file(uid: &str, item: &str) -> LibraryFile {
+        LibraryFile {
+            uid: uid.into(),
+            parent_uid: "p".into(),
+            folder: String::new(),
+            name: format!("{uid}.mkv"),
+            size: 5,
+            item: Some(item.parse().unwrap()),
+            group: Some("Rowan".into()),
+            height: Some(1080),
+            version: 1,
+            leftover: false,
+        }
+    }
+
+    fn scanned(uid: &str, title: &str, files: Vec<LibraryFile>) -> ScannedSeries {
+        ScannedSeries {
+            folder_uid: uid.into(),
+            title: title.into(),
+            files,
+        }
+    }
+
+    fn wanted(series_id: i64, index: usize, item: &str) -> JobFile {
+        JobFile {
+            index,
+            series_id,
+            follow_id: None,
+            path: format!("{index}.mkv"),
+            size: 5,
+            item: item.parse().unwrap(),
+            version: 1,
+            companion: false,
+            replace_chapters: false,
+            rule: Rule::default(),
+            state: FileState::Wanted,
+            node_uid: None,
+            error: None,
+        }
+    }
+
+    fn with_series() -> (Store, i64, i64) {
+        let store = Store::in_memory().unwrap();
+        let root = store.add_root("root", "anime", Kind::Anime).unwrap();
+        let series = store.add_series(root, "Harbor", None, 1).unwrap();
+        (store, root, series)
+    }
+
+    #[test]
+    fn a_database_opens_again_and_a_strangers_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tsukai.db");
+        Store::open(&path)
+            .unwrap()
+            .set_setting("a", &vec![1, 2])
+            .unwrap();
+        let again: Option<Vec<i32>> = Store::open(&path).unwrap().setting("a").unwrap();
+        assert_eq!(again, Some(vec![1, 2]));
+
+        let other = dir.path().join("other.db");
+        Connection::open(&other)
+            .unwrap()
+            .execute_batch("CREATE TABLE mine (x)")
+            .unwrap();
+        assert!(Store::open(&other).is_err());
+    }
+
+    #[test]
+    fn a_scan_keeps_a_followed_series_whose_folder_is_gone() {
+        let (store, root, _) = with_series();
+        let both = [
+            scanned("a", "Harbor", vec![library_file("1", "s01e01")]),
+            scanned("b", "Lantern", vec![library_file("2", "s01e01")]),
+        ];
+        store.record_scan(root, &both, 2).unwrap();
+        let all = store.all_series().unwrap();
+        // The series added by hand took over the folder of its name.
+        assert_eq!(all.len(), 2);
+        let harbor = all.iter().find(|s| s.title == "Harbor").unwrap().id;
+        store.add_follow(harbor, &Rule::default(), 2).unwrap();
+
+        store.record_scan(root, &[], 3).unwrap();
+        let left = store.all_series().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!((left[0].id, &left[0].folder_uid), (harbor, &None));
+        assert!(store.files(harbor).unwrap().is_empty());
+        assert_eq!(store.follows().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn what_is_on_its_way_counts_as_owned_until_cancelled() {
+        let (store, _, series) = with_series();
+        let (job, new) = store
+            .queue("h", "magnet", "t", &[wanted(series, 0, "s01e02")], 1)
+            .unwrap();
+        assert!(new);
+        let two: Item = "s01e02".parse().unwrap();
+        assert!(store.library(series).unwrap().contains_key(&two));
+        store.set_job(job, JobState::Cancelled, 2).unwrap();
+        assert!(!store.library(series).unwrap().contains_key(&two));
+    }
+
+    #[test]
+    fn a_known_torrent_takes_more_files_without_losing_the_filed_ones() {
+        let (store, root, series) = with_series();
+        let other = store.add_series(root, "Lantern", None, 1).unwrap();
+        let (job, _) = store
+            .queue("h", "s", "t", &[wanted(series, 0, "s01e01")], 1)
+            .unwrap();
+        store.file_filed(job, 0, "node").unwrap();
+        store.set_job(job, JobState::Seeding, 5).unwrap();
+
+        let same = [wanted(series, 0, "s01e01")];
+        assert_eq!(store.queue("h", "s", "t", &same, 6).unwrap(), (job, false));
+        assert_eq!(store.job(job).unwrap().unwrap().state, JobState::Seeding);
+
+        let more = [wanted(other, 1, "s01e01")];
+        assert_eq!(store.queue("h", "s", "t", &more, 7).unwrap(), (job, true));
+        let job = store.job(job).unwrap().unwrap();
+        assert_eq!(job.state, JobState::Queued);
+        let states: Vec<_> = job.files.iter().map(|file| file.state).collect();
+        assert_eq!(states, [FileState::Filed, FileState::Wanted]);
+    }
+
+    #[test]
+    fn a_failure_is_counted_and_success_forgets_it() {
+        let (store, _, series) = with_series();
+        let (id, _) = store
+            .queue("h", "s", "t", &[wanted(series, 0, "s01e01")], 1)
+            .unwrap();
+        store.job_failed(id, "no route", 60, 2).unwrap();
+        store.job_failed(id, "no route", 120, 3).unwrap();
+        let job = store.job(id).unwrap().unwrap();
+        assert_eq!((job.attempts, job.retry_at), (2, 120));
+        store.set_job(id, JobState::Seeding, 4).unwrap();
+        store.set_job(id, JobState::Seeding, 9).unwrap();
+        let job = store.job(id).unwrap().unwrap();
+        assert_eq!((job.attempts, job.error, job.filed_at), (0, None, Some(4)));
+    }
+
+    #[test]
+    fn a_question_is_asked_and_answered_once() {
+        let (store, _, series) = with_series();
+        let question = serde_json::json!({"volume": 3});
+        assert!(store.ask(series, "volume:3", &question, 1).unwrap());
+        assert!(!store.ask(series, "volume:3", &question, 2).unwrap());
+        let id = store.open_decisions().unwrap()[0].id;
+        assert!(store.answer(id, "keep").unwrap());
+        assert!(!store.answer(id, "replace").unwrap());
+        assert!(store.open_decisions().unwrap().is_empty());
+        assert!(!store.ask(series, "volume:3", &question, 3).unwrap());
+    }
+
+    #[test]
+    fn a_changed_rule_looks_at_old_releases_again() {
+        let (store, _, series) = with_series();
+        let id = store.add_follow(series, &Rule::default(), 1).unwrap();
+        store.mark_seen(id, "r", 1).unwrap();
+        assert!(store.has_seen(id, "r").unwrap());
+        assert!(store.update_follow(id, &Rule::default(), true).unwrap());
+        assert!(!store.has_seen(id, "r").unwrap());
+    }
+
+    #[test]
+    fn an_expired_login_is_no_login() {
+        let store = Store::in_memory().unwrap();
+        store.add_login("a", 100, 1).unwrap();
+        assert!(store.has_login("a", 99).unwrap());
+        assert!(!store.has_login("a", 100).unwrap());
+    }
+}

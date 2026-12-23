@@ -1,0 +1,475 @@
+//! Taking each torrent from the queue to its place in Drive.
+//!
+//! The state in the database is written before the work it names. After a
+//! crash the same state is worked on again, and every step looks at what is
+//! there before it acts.
+
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use tsukai_core::chapters;
+use tsukai_core::edition::Edition;
+use tsukai_core::layout::{self, Place};
+use tsukai_core::plan::Owned;
+use tsukai_core::release::{Item, Kind, Release};
+use tsukai_core::seeding::{self, Seed};
+use tsukai_core::store::{EventKind, FileState, Job, JobFile, JobState, LibraryFile, Series};
+use tsukai_drive::{Conflict, Filing, is_signed_out};
+use tsukai_engine::{AddTorrent, TorrentStatus, torrent_folder};
+
+use crate::app::{App, free_space, now};
+
+/// How often a step is tried before a person is asked to look.
+const ATTEMPTS: u32 = 8;
+
+/// Move every open job on as far as it goes.
+pub async fn advance(app: &App) -> Result<()> {
+    let jobs = app.store.open_jobs()?;
+    if jobs.is_empty() {
+        return Ok(());
+    }
+    // Uploads go on while the engine is away; everything else has to wait.
+    let torrents: Option<HashMap<String, TorrentStatus>> = match app.engine.torrents().await {
+        Ok(torrents) => Some(
+            torrents
+                .into_iter()
+                .map(|torrent| (torrent.info_hash.clone(), torrent))
+                .collect(),
+        ),
+        Err(e) => {
+            tracing::debug!("the engine does not answer: {e:#}");
+            None
+        }
+    };
+    for job in jobs {
+        if job.retry_at > now() {
+            continue;
+        }
+        let status = torrents.as_ref().and_then(|all| all.get(&job.info_hash));
+        let result = match (job.state, &torrents) {
+            (JobState::Queued, Some(_)) => start(app, &job, status).await,
+            (JobState::Downloading, Some(_)) => check(app, &job, status).await,
+            (JobState::Uploading, _) => upload(app, &job).await,
+            _ => Ok(()),
+        };
+        if let Err(e) = result {
+            failed(app, &job, &e)?;
+        }
+    }
+    if let Some(torrents) = torrents {
+        clean(app, &torrents).await?;
+    }
+    Ok(())
+}
+
+fn failed(app: &App, job: &Job, error: &anyhow::Error) -> Result<()> {
+    if is_signed_out(error) {
+        // Nothing is wrong with the job, so it costs it no attempt.
+        app.tell_signed_out();
+        return Ok(());
+    }
+    let text = format!("{error:#}");
+    tracing::warn!(job = job.id, "{}: {text}", job.title);
+    let attempt = job.attempts + 1;
+    if attempt >= ATTEMPTS {
+        app.store.hold_job(job.id, &text, now())?;
+        app.tell(
+            EventKind::Held,
+            series_of(job),
+            &format!("{} is stuck: {text}", job.title),
+        );
+    } else {
+        // One minute, two, four, up to an hour.
+        let wait = (60i64 << (attempt - 1)).min(3600);
+        app.store.job_failed(job.id, &text, now() + wait, now())?;
+    }
+    Ok(())
+}
+
+fn series_of(job: &Job) -> Option<i64> {
+    job.files.first().map(|file| file.series_id)
+}
+
+async fn start(app: &App, job: &Job, status: Option<&TorrentStatus>) -> Result<()> {
+    // A torrent still being shared keeps the files it has. One that was cleaned
+    // up is only asked for what is missing.
+    let files: Vec<&JobFile> = job
+        .files
+        .iter()
+        .filter(|file| status.is_some() || file.state != FileState::Filed)
+        .collect();
+    if files.iter().all(|file| file.state == FileState::Filed) {
+        app.store.set_job(job.id, JobState::Seeding, now())?;
+        return Ok(());
+    }
+    let coming: u64 = files
+        .iter()
+        .filter(|file| file.state != FileState::Filed)
+        .map(|file| file.size)
+        .sum();
+    let min_free = app.settings()?.min_free_bytes;
+    if free_space(&app.downloads)? < coming.saturating_add(min_free) {
+        app.store
+            .postpone_job(job.id, "waiting for disk space", now() + 300, now())?;
+        let told = std::mem::replace(&mut app.health.lock().disk_told, true);
+        if !told {
+            app.tell(
+                EventKind::Disk,
+                None,
+                "Downloads wait: there is not enough free disk space.",
+            );
+        }
+        return Ok(());
+    }
+    app.health.lock().disk_told = false;
+    app.engine
+        .add(&AddTorrent {
+            source: job.source.clone(),
+            info_hash: job.info_hash.clone(),
+            files: files.iter().map(|file| file.index).collect(),
+        })
+        .await?;
+    app.store.set_job(job.id, JobState::Downloading, now())?;
+    Ok(())
+}
+
+async fn check(app: &App, job: &Job, status: Option<&TorrentStatus>) -> Result<()> {
+    let Some(status) = status else {
+        // The engine lost its state. Files on disk are found again.
+        app.store.set_job(job.id, JobState::Queued, now())?;
+        return Ok(());
+    };
+    if let Some(error) = &status.error {
+        bail!("the download failed: {error}");
+    }
+    // The status may be older than a choice of files that has just grown.
+    let wanted: u64 = job
+        .files
+        .iter()
+        .filter(|file| file.state != FileState::Filed)
+        .map(|file| file.size)
+        .sum();
+    if status.finished && status.total >= wanted {
+        app.store.set_job(job.id, JobState::Uploading, now())?;
+        app.nudge.notify_one();
+    }
+    Ok(())
+}
+
+async fn upload(app: &App, job: &Job) -> Result<()> {
+    let mut filed = Vec::new();
+    // Videos before their subtitles, whose names follow.
+    let mut files: Vec<&JobFile> = job.files.iter().collect();
+    files.sort_by_key(|file| file.companion);
+    for file in files {
+        if file.state != FileState::Wanted {
+            continue;
+        }
+        let series = app
+            .store
+            .series(file.series_id)?
+            .context("the series is gone")?;
+        match put_away(app, job, file, &series).await {
+            Ok(uid) => {
+                app.store.file_filed(job.id, file.index, &uid)?;
+                if !file.companion {
+                    filed.push((series.clone(), file.item.clone()));
+                }
+            }
+            Err(e) if e.is::<Conflict>() || e.is::<Unusable>() => {
+                app.store.file_held(job.id, file.index, &format!("{e:#}"))?;
+                app.tell(
+                    EventKind::Held,
+                    Some(series.id),
+                    &format!("{}: {e:#}", series.title),
+                );
+            }
+            Err(e) => {
+                announce(app, &filed);
+                return Err(e);
+            }
+        }
+    }
+    announce(app, &filed);
+    let job = app.store.job(job.id)?.context("the job is gone")?;
+    if job.files.iter().any(|file| file.state == FileState::Held) {
+        app.store
+            .hold_job(job.id, "some of its files need a look", now())?;
+    } else if job.files.iter().all(|file| file.state == FileState::Filed) {
+        app.store.set_job(job.id, JobState::Seeding, now())?;
+    }
+    Ok(())
+}
+
+/// One line for each series, however many files arrived.
+fn announce(app: &App, filed: &[(Series, Item)]) {
+    let mut ids: Vec<i64> = filed.iter().map(|(series, _)| series.id).collect();
+    ids.dedup();
+    for id in ids {
+        let mut items = filed.iter().filter(|(series, _)| series.id == id);
+        let Some((series, first)) = items.next() else {
+            continue;
+        };
+        let text = match items.count() {
+            0 => format!("{} {}", series.title, spoken(first)),
+            more => format!("{}: {} new files", series.title, more + 1),
+        };
+        app.tell(EventKind::Filed, Some(id), &text);
+    }
+}
+
+/// An item the way people write it.
+pub fn spoken(item: &Item) -> String {
+    match item {
+        Item::Episode { season, number } => format!("S{season:02}E{number:02}"),
+        Item::Chapter(number) => format!("chapter {number}"),
+        Item::Volume(number) => format!("volume {number}"),
+        Item::Film => "film".into(),
+        Item::Extra(name) => name.clone(),
+    }
+}
+
+/// A download that must not go into the library as it is.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct Unusable(String);
+
+/// A torrent file on disk. The path was written by a stranger, and the folder
+/// by a process that talks to strangers: neither may lead out of it.
+fn locate(downloads: &Path, info_hash: &str, path: &str) -> Result<PathBuf> {
+    let folder = downloads.join(torrent_folder(info_hash).context("not a torrent hash")?);
+    let path = Path::new(path);
+    if !path
+        .components()
+        .all(|part| matches!(part, Component::Normal(_)))
+    {
+        return Err(Unusable("its path leads out of the torrent".into()).into());
+    }
+    let found = folder
+        .join(path)
+        .canonicalize()
+        .context("the downloaded file is missing")?;
+    if !found.starts_with(folder.canonicalize()?) {
+        return Err(Unusable("its path leads out of the torrent".into()).into());
+    }
+    Ok(found)
+}
+
+async fn put_away(app: &App, job: &Job, file: &JobFile, series: &Series) -> Result<String> {
+    let from = locate(&app.downloads, &job.info_hash, &file.path)?;
+    let size = std::fs::metadata(&from)?.len();
+    if size != file.size {
+        bail!(
+            "the downloaded file is {size} bytes and should be {}",
+            file.size
+        );
+    }
+    let book = inspect(file, &from).await?;
+    let place =
+        place(job, file, series).ok_or_else(|| Unusable("no name could be found for it".into()))?;
+
+    let _shelf = app.shelf.lock().await;
+    // As it is now: an earlier file of this job may have made the folder.
+    let series = app.store.series(series.id)?.context("the series is gone")?;
+    let root = app
+        .store
+        .root(series.root_id)?
+        .context("the library folder is gone")?;
+    let shelved = app.store.files(series.id)?;
+    let editions = app.store.editions(series.id)?;
+    let edition = match series.kind {
+        Kind::Anime => Edition::of(&job.title),
+        Kind::Manga => Edition::default(),
+    };
+    let earlier = shelved.iter().find(|old| {
+        let owned = Owned {
+            version: old.version,
+            group: old.group.clone(),
+            edition: match editions.get(&old.uid) {
+                Some(edition) => *edition,
+                None => Edition::stated(&old.name),
+            },
+        };
+        !file.companion
+            && old.item.as_ref() == Some(&file.item)
+            && owned.is_corrected_by(&file.rule, file.version, &edition)
+    });
+    let filed = tsukai_drive::file(
+        &*app.drive,
+        &Filing {
+            kind: series.kind,
+            root: &root.uid,
+            series_folder: series.folder_uid.as_deref(),
+            series_title: &series.title,
+            place: &place,
+            from: &from,
+            corrects: earlier.map(|old| old.uid.as_str()),
+        },
+    )
+    .await?;
+
+    app.store
+        .set_series_folder(series.id, &filed.series_folder)?;
+    let release = Release::parse(&filed.entry.name, series.kind);
+    app.store.put_file(
+        series.id,
+        &LibraryFile {
+            uid: filed.entry.uid.clone(),
+            parent_uid: filed.entry.parent.clone().unwrap_or_default(),
+            folder: filed.folder,
+            name: filed.entry.name,
+            size: filed.entry.size,
+            item: (!file.companion).then(|| file.item.clone()),
+            group: file.rule.group.clone().or(release.group),
+            height: release.height,
+            version: file.version,
+            leftover: false,
+        },
+    )?;
+    if let (true, Some(book)) = (file.replace_chapters, book) {
+        retire(app, &series, &file.item, &book, &shelved).await?;
+    }
+    Ok(filed.entry.uid)
+}
+
+/// Look inside a comic before it goes into the library.
+async fn inspect(file: &JobFile, from: &Path) -> Result<Option<chapters::Book>> {
+    let archive = from
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cbz") || ext.eq_ignore_ascii_case("zip"));
+    if file.rule.kind != Kind::Manga || !archive {
+        return Ok(None);
+    }
+    let from = from.to_owned();
+    let book = tokio::task::spawn_blocking(move || {
+        chapters::inspect(std::io::BufReader::new(std::fs::File::open(from)?))
+            .map_err(|_| anyhow::Error::from(Unusable("the archive is damaged".into())))
+    })
+    .await??;
+    if book.pages == 0 {
+        let why = if book.unreadable > 0 {
+            "its pages are in a format Proton Read cannot open"
+        } else {
+            "there are no pages in it"
+        };
+        return Err(Unusable(why.into()).into());
+    }
+    Ok(Some(book))
+}
+
+/// Where a file goes. A subtitle takes the name its video gets.
+fn place(job: &Job, file: &JobFile, series: &Series) -> Option<Place> {
+    let name = |path: &str| path.rsplit('/').next().unwrap_or(path).to_owned();
+    let stem = |name: &str| {
+        name.rsplit_once('.')
+            .map_or(name.to_owned(), |(s, _)| s.to_owned())
+    };
+    if !file.companion {
+        return layout::place(&file.rule, &series.title, &file.item, &name(&file.path));
+    }
+    let own = name(&file.path);
+    let video = job.files.iter().find(|other| {
+        !other.companion
+            && other.series_id == file.series_id
+            && other.item == file.item
+            && own.starts_with(&stem(&name(&other.path)))
+    })?;
+    let placed = layout::place(&video.rule, &series.title, &video.item, &name(&video.path))?;
+    let rest = own.strip_prefix(&stem(&name(&video.path)))?;
+    Some(Place {
+        shelf: placed.shelf,
+        name: layout::clean_name(&format!("{}{rest}", stem(&placed.name)))?,
+    })
+}
+
+/// Move the chapters a volume covers to Drive's trash.
+async fn retire(
+    app: &App,
+    series: &Series,
+    volume: &Item,
+    book: &chapters::Book,
+    shelved: &[LibraryFile],
+) -> Result<()> {
+    if book.chapters.is_empty() {
+        app.tell(
+            EventKind::Info,
+            Some(series.id),
+            &format!(
+                "{} {} does not say which chapters it covers, so none were moved to the trash.",
+                series.title,
+                spoken(volume)
+            ),
+        );
+        return Ok(());
+    }
+    let covered: Vec<String> = shelved
+        .iter()
+        .filter(|old| {
+            matches!(&old.item, Some(Item::Chapter(number)) if book.chapters.contains(number))
+        })
+        .map(|old| old.uid.clone())
+        .collect();
+    if covered.is_empty() {
+        return Ok(());
+    }
+    app.drive.trash(&covered).await?;
+    for uid in &covered {
+        app.store.forget_file(uid)?;
+    }
+    app.tell(
+        EventKind::Info,
+        Some(series.id),
+        &format!(
+            "{} {} took the place of {} chapters, which are in Drive's trash.",
+            series.title,
+            spoken(volume),
+            covered.len()
+        ),
+    );
+    Ok(())
+}
+
+/// Drop the local copies that have been shared for long enough.
+async fn clean(app: &App, torrents: &HashMap<String, TorrentStatus>) -> Result<()> {
+    let default = app.settings()?.seeding;
+    let jobs: HashMap<i64, Job> = app
+        .store
+        .open_jobs()?
+        .into_iter()
+        .filter(|job| job.state == JobState::Seeding)
+        .map(|job| (job.id, job))
+        .collect();
+    let seeds: Vec<Seed> = jobs
+        .values()
+        .map(|job| Seed {
+            job: job.id,
+            policy: job
+                .files
+                .iter()
+                .find_map(|file| file.rule.seeding)
+                .unwrap_or(default),
+            downloaded: job.files.iter().map(|file| file.size).sum(),
+            uploaded: torrents
+                .get(&job.info_hash)
+                .map_or(0, |torrent| torrent.uploaded),
+            since: job.filed_at.unwrap_or(job.updated_at),
+        })
+        .collect();
+    for id in seeding::finished(&seeds, now()) {
+        if let Err(e) = app.engine.remove(&jobs[&id].info_hash).await {
+            tracing::warn!(job = id, "could not clean up: {e:#}");
+            continue;
+        }
+        app.store.set_job(id, JobState::Cleaned, now())?;
+    }
+    Ok(())
+}
+
+/// Give a job up. What it has filed stays in Drive.
+pub async fn cancel(app: &App, id: i64) -> Result<()> {
+    let job = app.store.job(id)?.context("no such job")?;
+    app.engine.remove(&job.info_hash).await?;
+    app.store.set_job(id, JobState::Cancelled, now())?;
+    Ok(())
+}

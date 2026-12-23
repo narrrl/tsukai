@@ -1,0 +1,143 @@
+<script lang="ts">
+  import { post } from '../lib/api'
+  import { bytes, item } from '../lib/format'
+  import { Task } from '../lib/task.svelte'
+  import type { Looked } from '../lib/types'
+  import Say from './Say.svelte'
+
+  /** Choose files of one release. Without `release`, its address is asked for. */
+  let { series, release, taken }: {
+    series: number
+    release?: { source: string; title: string }
+    taken: () => Promise<void>
+  } = $props()
+
+  type File = Looked['files'][number]
+
+  let pasted = $state('')
+  let looked = $state<Looked>()
+  /** The season of each part, which a person may correct. */
+  let seasons = $state<(number | null)[]>([])
+  let chosen = $state<number[]>([])
+  const task = new Task()
+  const source = $derived(release?.source ?? pasted.trim())
+
+  const two = (number: number) => String(number).padStart(2, '0')
+  function read(file: File): string | null {
+    if (looked?.parts[file.part].sort !== 'season') return file.item
+    const season = seasons[file.part]
+    return season == null || file.number == null ? null : `s${two(season)}e${two(file.number)}`
+  }
+  const owned = (file: File) => {
+    const one = read(file)
+    return !!one && !!looked?.owned.includes(one)
+  }
+  const parts = $derived(
+    (looked?.parts ?? []).map((part, at) => ({ ...part, at, files: looked!.files.filter((file) => file.part === at) })),
+  )
+  const picked = $derived((looked?.files ?? []).filter((file) => chosen.includes(file.index)))
+  const total = $derived(picked.reduce((sum, file) => sum + file.size, 0))
+  const unknown = $derived(parts.filter((part) => part.sort === 'season' && seasons[part.at] == null && part.files.some((file) => chosen.includes(file.index))))
+  /** Two files cannot both be one episode. */
+  const twice = $derived.by(() => {
+    const items = picked.map(read)
+    return items.find((one, at) => one && items.indexOf(one) !== at)
+  })
+
+  /** Everything the library lacks, once each. */
+  function fresh(files: File[]): number[] {
+    const seen = new Set<string | null>()
+    return files.filter((file) => {
+      const one = read(file)
+      if (owned(file) || (one && seen.has(one))) return false
+      seen.add(one)
+      return true
+    }).map((file) => file.index)
+  }
+  const look = () =>
+    task.run(async () => {
+      looked = undefined
+      const found = await post<Looked>('/look', { series_id: series, source, title: release?.title })
+      seasons = found.parts.map((part) => part.season)
+      looked = found
+      chosen = fresh(found.files)
+    })
+  const take = () =>
+    task.run(async () => {
+      if (!looked) return
+      await post('/take', { series_id: series, source, title: looked.title, files: picked.map((file) => ({ index: file.index, item: read(file) })) })
+      looked = undefined
+      pasted = ''
+      await taken()
+      return 'In the queue.'
+    })
+  function toggle(files: File[], on: boolean) {
+    const own = files.map((file) => file.index)
+    chosen = chosen.filter((index) => !own.includes(index))
+    if (on) chosen = [...chosen, ...fresh(files)]
+  }
+  const names = { season: 'Episodes', film: 'Film', extras: 'OVAs and specials', books: 'Chapters and volumes' }
+  // svelte-ignore state_referenced_locally
+  if (release) look()
+</script>
+
+{#if !release}
+  <form class="row" onsubmit={(event) => { event.preventDefault(); look() }}>
+    <input bind:value={pasted} aria-label="Address of a .torrent file, or a magnet link" placeholder="Address of a .torrent file, or a magnet link" required />
+    <button disabled={task.busy}>{task.busy && !looked ? 'Reading…' : 'Show files'}</button>
+  </form>
+{:else if task.busy && !looked}<p class="soft">Reading what is in it…</p>{/if}
+<Say {task} />
+{#if looked}
+  {#if !release}<p class="name"><strong>{looked.title}</strong></p>{/if}
+  {#each parts as part (part.at)}
+    {const own = $derived(part.files.filter((file) => chosen.includes(file.index)))}
+    <div class="part">
+      <div class="row spread">
+        <label class="tick grow">
+          <input
+            type="checkbox"
+            checked={own.length > 0}
+            indeterminate={own.length > 0 && own.length < part.files.length}
+            onchange={(event) => toggle(part.files, event.currentTarget.checked)}
+          />
+          <span class="name">
+            <strong>{part.name || names[part.sort]}</strong>
+            <span class="soft small">{own.length} of {part.files.length} {part.files.length === 1 ? 'file' : 'files'}, {bytes(own.reduce((sum, file) => sum + file.size, 0))}{part.sort === 'extras' ? ', kept in the folder Extras' : ''}</span>
+          </span>
+        </label>
+        {#if part.sort === 'season'}
+          <label class="season">Season <input type="number" min="0" max="99" value={seasons[part.at] ?? ''} class={{ asked: seasons[part.at] == null }} oninput={(event) => { const { value, valueAsNumber } = event.currentTarget; seasons[part.at] = value === '' ? null : valueAsNumber }} /></label>
+        {/if}
+      </div>
+      <details>
+        <summary class="small">Files</summary>
+        <ul class="list">
+          {#each part.files as file (file.index)}
+            <li>
+              <label class="tick">
+                <input type="checkbox" value={file.index} bind:group={chosen} />
+                <span class="name">{item(read(file)) || `Episode ${file.number}`} <span class="soft small">{part.sort === 'extras' ? '' : `${file.path}, `}{bytes(file.size)}{owned(file) ? ', in the library' : ''}</span></span>
+              </label>
+            </li>
+          {/each}
+        </ul>
+      </details>
+    </div>
+  {:else}<p class="soft">No file here is an episode, chapter or volume.</p>{/each}
+  {#if unknown.length}<p class="warn">Which season is {unknown.map((part) => part.name || 'this').join(', and which ')}? Fill in its number, or leave it out.</p>
+  {:else if twice}<p class="warn">Two of these files would be {item(twice)}. Check the season numbers.</p>{/if}
+  {#if parts.length}
+    <button class="main" disabled={task.busy || !chosen.length || !!unknown.length || !!twice} onclick={take}>Download {chosen.length} {chosen.length === 1 ? 'file' : 'files'}, {bytes(total)}</button>
+  {/if}
+{/if}
+
+<style>
+  form input { flex: 1 1 18rem; width: auto; }
+  .part { padding: 0.6rem 0; }
+  .season { display: flex; align-items: center; gap: 0.5rem; }
+  .season input { width: 4.5rem; }
+  .asked { border-color: var(--warn); }
+  details { margin-left: 1.7rem; }
+  summary { margin: 0.2rem 0; }
+</style>

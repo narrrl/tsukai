@@ -1,0 +1,805 @@
+//! The collection as a whole: what is missing around each show, and putting
+//! its folders in the order the owner chose.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use tsukai_core::arrange::{self, Into, Layout, Move, Plan};
+use tsukai_core::follow::Rule;
+use tsukai_core::layout;
+use tsukai_core::pack::Season;
+use tsukai_core::release::{Item, Kind};
+use tsukai_core::store::{FileState, Follow, LibraryFile, Series};
+use tsukai_core::story::{self, Entry, Role, Shelf, Story};
+
+use crate::app::{App, now};
+use crate::{anilist, numbering, propose, upkeep};
+
+const DAY: i64 = 86_400;
+/// Links lead from show to show; this is more than any library reaches.
+const MAX_ENTRIES: usize = 3000;
+
+/// Looking entries up, which takes a while the first time.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Progress {
+    pub running: bool,
+    pub error: Option<String>,
+}
+
+/// What the owner decided about the collection.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Choices {
+    /// How shows are laid out. `None` until it is chosen.
+    pub layout: Option<Layout>,
+    /// Shows laid out another way, by story.
+    pub own: BTreeMap<u64, Layout>,
+    /// Entries that are fine with what is there of them.
+    pub enough: BTreeSet<u64>,
+    /// Entries that are to have more than one file for a number.
+    pub several: BTreeSet<u64>,
+}
+
+impl Choices {
+    pub const KEY: &str = "collection";
+
+    fn layout_of(&self, key: u64) -> Layout {
+        let own = self.own.get(&key).copied();
+        own.or(self.layout).unwrap_or_default()
+    }
+}
+
+/// Whether every season gets a series folder of its own.
+pub fn is_by_entry(app: &App) -> Result<bool> {
+    let choices: Choices = app.store.setting(Choices::KEY)?.unwrap_or_default();
+    Ok(choices.layout == Some(Layout::Entries))
+}
+
+/// Look up what is known of the library. The entries come first: a page waits
+/// for them, while covers take their time. Series matched on the way have
+/// theirs fetched after that.
+pub async fn describe(app: &App) -> Result<()> {
+    refresh(app).await?;
+    upkeep::describe(app).await?;
+    refresh(app).await
+}
+
+/// Fetch the entries around everything in the library, and refresh old ones.
+pub async fn refresh(app: &App) -> Result<()> {
+    let settings = app.settings()?;
+    if !settings.anilist || std::mem::replace(&mut app.collecting.lock().running, true) {
+        return Ok(());
+    }
+    let result = match look_up(app).await {
+        Ok(()) if settings.numbering => number(app).await,
+        result => result,
+    };
+    *app.collecting.lock() = Progress {
+        running: false,
+        error: result.as_ref().err().map(|e| format!("{e:#}")),
+    };
+    result
+}
+
+/// How long an entry stays good: one that has ended hardly changes.
+fn is_old(entry: &Entry, at: i64) -> bool {
+    let settled = entry.meta.status.as_deref() == Some("FINISHED");
+    now() - at > if settled { 30 * DAY } else { DAY }
+}
+
+async fn look_up(app: &App) -> Result<()> {
+    let known = app.store.entries()?;
+    let mut links: HashMap<u64, Vec<u64>> = HashMap::new();
+    let mut open: BTreeSet<u64> = app
+        .store
+        .all_series()?
+        .iter()
+        .filter(|series| series.kind == Kind::Anime)
+        .filter_map(|series| series.meta.as_ref()?.anilist_id)
+        .collect();
+    let mut asked: BTreeSet<u64> = BTreeSet::new();
+    while !open.is_empty() && asked.len() < MAX_ENTRIES {
+        let mut ask = Vec::new();
+        for id in std::mem::take(&mut open) {
+            asked.insert(id);
+            match known.get(&id) {
+                Some(known) if !is_old(&known.entry, known.fetched_at) => {
+                    let next = known.entry.links.iter().map(|link| link.id);
+                    links.insert(id, next.collect());
+                }
+                _ => ask.push(id),
+            }
+        }
+        for ids in ask.chunks(anilist::BATCH) {
+            for entry in app.anilist.entries(ids).await? {
+                app.store.put_entry(&entry, now())?;
+                links.insert(entry.id, entry.links.iter().map(|link| link.id).collect());
+            }
+        }
+        let next = links.values().flatten();
+        open = next.filter(|id| !asked.contains(id)).copied().collect();
+    }
+    match_by_files(app)?;
+    look_up_films(app).await
+}
+
+/// A folder whose name says nothing to AniList is matched by what is in it,
+/// when that is of one entry throughout.
+fn match_by_files(app: &App) -> Result<()> {
+    let (stories, shelves) = tell(app)?;
+    let mut known = app.store.entries()?;
+    for shelf in shelves.iter().filter(|s| anilist_id(&s.series).is_none()) {
+        let id = shelf.series.id;
+        let Some(story) = stories.iter().find(|story| story.series.contains(&id)) else {
+            continue;
+        };
+        let videos = shelf.files.iter().filter(|file| {
+            !file.leftover && matches!(file.item, Some(Item::Film | Item::Episode { .. }))
+        });
+        let own: BTreeSet<Option<u64>> = videos
+            .map(|file| story.place_of(&file.uid).map(|(part, _)| part.id))
+            .collect();
+        if own.len() == 1
+            && let Some(Some(entry)) = own.first()
+            && let Some(known) = known.remove(entry)
+        {
+            app.store.set_meta(id, Some(&known.entry.meta))?;
+        }
+    }
+    Ok(())
+}
+
+/// Names of films in boxes that were looked up, found or not.
+const FILMS: &str = "films";
+
+/// Films that only share a folder have nothing that leads to them, so each is
+/// looked up by its own name, once.
+async fn look_up_films(app: &App) -> Result<()> {
+    let mut asked: BTreeSet<String> = app.store.setting(FILMS)?.unwrap_or_default();
+    let (stories, shelves) = tell(app)?;
+    let boxes = boxes(&stories, &shelves, &app.store.follows()?);
+    for (shelf, _) in boxes.iter().filter(|(_, story)| story.is_none()) {
+        for (_, name) in arrange::boxed(shelf) {
+            if asked.contains(&name) {
+                continue;
+            }
+            let found = app.anilist.search(&name, Kind::Anime).await?;
+            let own = found.iter().filter(|found| {
+                let mut titles = found.meta.titles.iter();
+                titles.any(|title| layout::same_series(title, &name))
+            });
+            let ids: Vec<u64> = own.filter_map(|found| found.meta.anilist_id).collect();
+            if !ids.is_empty() {
+                for entry in app.anilist.entries(&ids).await? {
+                    app.store.put_entry(&entry, now())?;
+                }
+            }
+            asked.insert(name);
+            app.store.set_setting(FILMS, &asked)?;
+        }
+    }
+    Ok(())
+}
+
+/// Folders without an entry of their own that hold several films, and the show
+/// they belong to, if they do.
+fn boxes(stories: &[Story], shelves: &[Shelf], follows: &[Follow]) -> Vec<(Shelf, Option<Story>)> {
+    shelves
+        .iter()
+        .filter(|shelf| anilist_id(&shelf.series).is_none())
+        .filter(|shelf| !follows.iter().any(|own| own.series_id == shelf.series.id))
+        .filter(|shelf| !arrange::boxed(shelf).is_empty())
+        .map(|shelf| {
+            let mut own = stories.iter();
+            let story = own.find(|story| story.series.contains(&shelf.series.id));
+            (shelf.clone(), story.cloned())
+        })
+        .collect()
+}
+
+fn anilist_id(series: &Series) -> Option<u64> {
+    series.meta.as_ref()?.anilist_id
+}
+
+/// Ask how television numbers the seasons the library is about.
+async fn number(app: &App) -> Result<()> {
+    let known = app.store.entries()?;
+    let (stories, _) = tell(app)?;
+    let seasons = stories
+        .iter()
+        .flat_map(|story| &story.parts)
+        .filter(|part| part.role == Role::Season)
+        .filter_map(|part| known.get(&part.id));
+    for season in seasons {
+        let old = season.numbered_at.is_none_or(|at| {
+            // Few shows change once they are numbered.
+            is_old(&season.entry, at + 2 * DAY)
+        });
+        if old {
+            let id = season.entry.id;
+            let found = app.numbering.of(id).await?;
+            app.store.set_numbering(id, &found, now())?;
+            tokio::time::sleep(numbering::SPACING).await;
+        }
+    }
+    Ok(())
+}
+
+fn entries(app: &App) -> Result<HashMap<u64, Entry>> {
+    let known = app.store.entries()?.into_iter();
+    Ok(known.map(|(id, known)| (id, known.entry)).collect())
+}
+
+fn tell(app: &App) -> Result<(Vec<Story>, Vec<Shelf>)> {
+    let mut shelves = Vec::new();
+    for series in app.store.all_series()? {
+        if series.kind == Kind::Anime {
+            let files = app.store.files(series.id)?;
+            shelves.push(Shelf { series, files });
+        }
+    }
+    Ok((story::stories(&entries(app)?, &shelves), shelves))
+}
+
+/// The seasons of a show from its very first one on, whichever of them its
+/// folder is matched with. Empty when they have not been looked up.
+pub fn seasons(app: &App, id: u64) -> Result<Vec<Season>> {
+    Ok(story::seasons(&entries(app)?, id))
+}
+
+/// Files that count in a way nobody knows leave it open what is missing.
+fn is_unclear(story: &Story) -> bool {
+    story.lost.len() > 2
+}
+
+/// What seasons lack that the library has begun, by series. A series that is
+/// not in it is one AniList knows nothing of.
+pub fn missing(app: &App) -> Result<HashMap<i64, Vec<Item>>> {
+    let choices: Choices = app.store.setting(Choices::KEY)?.unwrap_or_default();
+    let mut out: HashMap<i64, Vec<Item>> = HashMap::new();
+    for story in tell(app)?.0 {
+        for series in &story.series {
+            out.entry(*series).or_default();
+        }
+        if is_unclear(&story) {
+            continue;
+        }
+        for part in story.parts {
+            if let Some(series) = part.series.filter(|_| !choices.enough.contains(&part.id)) {
+                out.entry(series).or_default().extend(part.wanted);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// A file as the collection lists it.
+#[derive(Debug, Serialize)]
+pub struct Listed {
+    series: i64,
+    folder: String,
+    name: String,
+    size: u64,
+    group: Option<String>,
+    height: Option<u32>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Told {
+    #[serde(flatten)]
+    story: Story,
+    layout: Layout,
+    /// Files that would move for the layout it is to have.
+    moves: usize,
+    /// The same for either one, to choose by.
+    by_seasons: usize,
+    by_entries: usize,
+    /// Too many of its files fit nowhere for saying what is missing.
+    unclear: bool,
+    /// What is left behind by broken copies.
+    leftovers: Vec<String>,
+    /// The files named above, by id.
+    files: HashMap<String, Listed>,
+    /// The group most of its files are from.
+    group: Option<String>,
+    /// The folder downloads for the run go to, by entry.
+    into: HashMap<u64, i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Collection {
+    pub anilist: bool,
+    pub numbering: bool,
+    pub progress: Progress,
+    pub choices: Choices,
+    pub stories: Vec<Told>,
+    /// Folders of films that have nothing to do with each other.
+    pub boxes: Vec<Films>,
+    /// Series without an entry, which nothing can be said about.
+    pub unmatched: Vec<(i64, String)>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Films {
+    series: i64,
+    title: String,
+    /// The films it is known of which they are, and how many there are.
+    known: usize,
+    all: usize,
+    /// Whether they are among the moves of their show already.
+    listed: bool,
+}
+
+pub fn collection(app: &App) -> Result<Collection> {
+    let settings = app.settings()?;
+    let choices: Choices = app.store.setting(Choices::KEY)?.unwrap_or_default();
+    let (stories, shelves) = tell(app)?;
+    let follows = app.store.follows()?;
+    let told: BTreeSet<i64> = stories
+        .iter()
+        .flat_map(|story| story.series.iter().copied())
+        .collect();
+    let known = entries(app)?;
+    let boxes: Vec<Films> = boxes(&stories, &shelves, &follows)
+        .iter()
+        .map(|(shelf, story)| Films {
+            series: shelf.series.id,
+            title: shelf.series.title.clone(),
+            known: arrange::unbox(shelf, &known, story.as_ref()).moves.len(),
+            all: arrange::boxed(shelf).len(),
+            listed: story
+                .as_ref()
+                .is_some_and(|story| choices.layout_of(story.key) == Layout::Entries),
+        })
+        .filter(|films| films.known > 0)
+        .collect();
+    let unmatched = shelves
+        .iter()
+        .filter(|shelf| !told.contains(&shelf.series.id))
+        .filter(|shelf| boxes.iter().all(|films| films.series != shelf.series.id))
+        .map(|shelf| (shelf.series.id, shelf.series.title.clone()))
+        .collect();
+    let stories = stories
+        .into_iter()
+        .map(|mut story| {
+            let count = |layout| {
+                arrange::plan(&story, &shelves, &follows, layout)
+                    .moves
+                    .len()
+            };
+            let layout = choices.layout_of(story.key);
+            let (moves, by_seasons, by_entries) = (
+                count(layout),
+                count(Layout::Seasons),
+                count(Layout::Entries),
+            );
+            let several: BTreeSet<&String> = story
+                .parts
+                .iter()
+                .filter(|part| choices.several.contains(&part.id))
+                .flat_map(|part| part.held.values().flatten())
+                .collect();
+            let twice = std::mem::take(&mut story.twice);
+            let twice: Vec<Vec<String>> = twice
+                .into_iter()
+                .filter(|files| !files.iter().any(|file| several.contains(file)))
+                .collect();
+            story.twice = twice;
+            let own = shelves
+                .iter()
+                .filter(|shelf| story.series.contains(&shelf.series.id));
+            let files = || {
+                let own = own.clone();
+                own.flat_map(|shelf| shelf.files.iter().map(|file| (shelf.series.id, file)))
+            };
+            let leftovers: Vec<String> = files()
+                .filter(|(_, file)| file.leftover)
+                .map(|(_, file)| file.uid.clone())
+                .collect();
+            let named: BTreeSet<&String> = story
+                .twice
+                .iter()
+                .flatten()
+                .chain(&story.lost)
+                .chain(&leftovers)
+                .collect();
+            let listed = files()
+                .filter(|(_, file)| named.contains(&file.uid))
+                .map(|(series, file)| (file.uid.clone(), list(series, file)))
+                .collect();
+            let into = story
+                .parts
+                .iter()
+                .filter(|part| part.role == Role::Season)
+                .filter_map(|part| {
+                    let matched = |id: u64| {
+                        let mut own = own.clone();
+                        let shelf = own.find(|shelf| {
+                            shelf.series.meta.as_ref().and_then(|meta| meta.anilist_id) == Some(id)
+                        });
+                        shelf.map(|shelf| shelf.series.id)
+                    };
+                    let home = part.series.or_else(|| matched(part.id));
+                    let home = match layout {
+                        // A season on its own gets a folder on its own.
+                        Layout::Entries => home,
+                        // The folder of the show may still be empty.
+                        _ => home.or_else(|| story.home(part.line)).or_else(|| {
+                            let run = story.parts.iter().filter(|own| own.line == part.line);
+                            run.filter(|own| own.role == Role::Season)
+                                .find_map(|own| matched(own.id))
+                        }),
+                    };
+                    Some((part.id, home?))
+                })
+                .collect();
+            Told {
+                unclear: is_unclear(&story),
+                group: propose::usual(files().filter_map(|(_, file)| file.group.clone())),
+                layout,
+                moves,
+                by_seasons,
+                by_entries,
+                leftovers,
+                files: listed,
+                into,
+                story,
+            }
+        })
+        .collect();
+    Ok(Collection {
+        anilist: settings.anilist,
+        numbering: settings.numbering,
+        progress: app.collecting.lock().clone(),
+        choices,
+        stories,
+        boxes,
+        unmatched,
+    })
+}
+
+fn list(series: i64, file: &LibraryFile) -> Listed {
+    Listed {
+        series,
+        folder: file.folder.clone(),
+        name: file.name.clone(),
+        size: file.size,
+        group: file.group.clone(),
+        height: file.height,
+    }
+}
+
+/// A change to one of the choices.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "set")]
+pub enum Choice {
+    Layout {
+        to: Layout,
+    },
+    /// `None` goes back to what all have.
+    Own {
+        key: u64,
+        to: Option<Layout>,
+    },
+    Enough {
+        entry: u64,
+        on: bool,
+    },
+    Several {
+        entry: u64,
+        on: bool,
+    },
+}
+
+pub fn choose(app: &App, choice: &Choice) -> Result<()> {
+    let mut choices: Choices = app.store.setting(Choices::KEY)?.unwrap_or_default();
+    let set = |all: &mut BTreeSet<u64>, entry: u64, on: bool| {
+        if on {
+            all.insert(entry);
+        } else {
+            all.remove(&entry);
+        }
+    };
+    match choice {
+        Choice::Layout { to } => choices.layout = Some(*to),
+        Choice::Own { key, to: Some(to) } => {
+            choices.own.insert(*key, *to);
+        }
+        Choice::Own { key, to: None } => {
+            choices.own.remove(key);
+        }
+        Choice::Enough { entry, on } => set(&mut choices.enough, *entry, *on),
+        Choice::Several { entry, on } => set(&mut choices.several, *entry, *on),
+    }
+    app.store.set_setting(Choices::KEY, &choices)?;
+    Ok(())
+}
+
+fn plan_of(app: &App, key: u64) -> Result<(Story, Plan)> {
+    let choices: Choices = app.store.setting(Choices::KEY)?.unwrap_or_default();
+    let (stories, shelves) = tell(app)?;
+    let story = stories
+        .into_iter()
+        .find(|story| story.key == key)
+        .context("this show is no longer in the library")?;
+    let layout = choices.layout_of(key);
+    let plan = arrange::plan(&story, &shelves, &app.store.follows()?, layout);
+    Ok((story, plan))
+}
+
+/// A move in words.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Step {
+    pub uid: String,
+    pub from: String,
+    pub to: String,
+}
+
+/// What laying a show out would do, for a person to look at.
+pub fn preview(app: &App, key: u64) -> Result<Vec<Step>> {
+    in_words(app, &plan_of(app, key)?.1)
+}
+
+/// What giving each film of a box its own folder would do.
+pub fn preview_films(app: &App, series: i64) -> Result<Vec<Step>> {
+    in_words(app, &films(app, series)?.1)
+}
+
+fn films(app: &App, series: i64) -> Result<(i64, Plan)> {
+    let (stories, shelves) = tell(app)?;
+    let (shelf, story) = boxes(&stories, &shelves, &app.store.follows()?)
+        .into_iter()
+        .find(|(shelf, _)| shelf.series.id == series)
+        .context("this folder is no longer a box of films")?;
+    let plan = arrange::unbox(&shelf, &entries(app)?, story.as_ref());
+    Ok((shelf.series.root_id, plan))
+}
+
+fn in_words(app: &App, plan: &Plan) -> Result<Vec<Step>> {
+    let series: HashMap<i64, String> = app
+        .store
+        .all_series()?
+        .into_iter()
+        .map(|series| (series.id, series.title))
+        .collect();
+    let mut folders: HashMap<String, String> = HashMap::new();
+    for id in plan.sources() {
+        for file in app.store.files(id)? {
+            folders.insert(file.uid, file.folder);
+        }
+    }
+    let path = |parts: [&str; 3]| -> String {
+        let parts = parts.into_iter().filter(|part| !part.is_empty());
+        parts.collect::<Vec<_>>().join("/")
+    };
+    Ok(plan
+        .moves
+        .iter()
+        .map(|step| {
+            let into = match &step.into {
+                Into::Series(id) => series.get(id).cloned().unwrap_or_default(),
+                Into::New { title, .. } => layout::clean_name(title).unwrap_or_default(),
+            };
+            let season = step.season.map(layout::season_folder).unwrap_or_default();
+            let name = step.rename.as_ref().unwrap_or(&step.name);
+            let from = series.get(&step.from).cloned().unwrap_or_default();
+            let folder = folders.get(&step.uid).cloned().unwrap_or_default();
+            Step {
+                uid: step.uid.clone(),
+                from: path([&from, &folder, &step.name]),
+                to: path([&into, &season, name]),
+            }
+        })
+        .collect())
+}
+
+/// A plan that has been started. Kept until it is done, so that a restart in
+/// the middle carries on.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Work {
+    root_id: i64,
+    plan: Plan,
+    /// Folders that go when nothing is left in them, the innermost first.
+    emptied: Vec<String>,
+}
+
+const WORK: &str = "arranging";
+
+/// Carry out what a person has looked at. Returns the files that had to stay.
+pub async fn arrange(app: &App, key: u64, seen: &[String]) -> Result<Vec<String>> {
+    let (story, plan) = plan_of(app, key)?;
+    begin(app, story.root_id, plan, seen).await
+}
+
+/// The same for a box of films.
+pub async fn arrange_films(app: &App, series: i64, seen: &[String]) -> Result<Vec<String>> {
+    let (root_id, plan) = films(app, series)?;
+    begin(app, root_id, plan, seen).await
+}
+
+async fn begin(app: &App, root_id: i64, plan: Plan, seen: &[String]) -> Result<Vec<String>> {
+    let own: BTreeSet<&String> = plan.moves.iter().map(|step| &step.uid).collect();
+    if plan.is_empty() || own != seen.iter().collect() {
+        bail!("the library has changed since; look at the list again");
+    }
+    let sources = plan.sources();
+    let busy = app.store.open_jobs()?.into_iter().any(|job| {
+        job.files
+            .iter()
+            .any(|file| sources.contains(&file.series_id) && file.state == FileState::Wanted)
+    });
+    if busy {
+        bail!("a download for this show is under way; try again when it is filed");
+    }
+    let mut emptied: Vec<String> = Vec::new();
+    let mut folders: Vec<String> = Vec::new();
+    for id in sources {
+        for file in app.store.files(id)? {
+            if own.contains(&file.uid) && !emptied.contains(&file.parent_uid) {
+                emptied.push(file.parent_uid);
+            }
+        }
+        let series = app.store.series(id)?;
+        folders.extend(series.and_then(|series| series.folder_uid));
+    }
+    emptied.retain(|uid| !folders.contains(uid));
+    emptied.extend(folders);
+    let work = Work {
+        root_id,
+        plan,
+        emptied,
+    };
+    app.store.set_setting(WORK, &Some(&work))?;
+    carry_out(app, &work).await
+}
+
+/// Finish what a restart or a lost connection cut short.
+pub async fn resume(app: &App) -> Result<()> {
+    if let Some(work) = app.store.setting::<Option<Work>>(WORK)?.flatten() {
+        carry_out(app, &work).await?;
+    }
+    Ok(())
+}
+
+async fn carry_out(app: &App, work: &Work) -> Result<Vec<String>> {
+    let root = app
+        .store
+        .root(work.root_id)?
+        .context("the library folder is gone")?;
+    let mut stayed = Vec::new();
+    {
+        let _shelf = app.shelf.lock().await;
+        let mut places: HashMap<String, (i64, String)> = HashMap::new();
+        let mut targets: BTreeMap<String, (i64, Vec<&Move>)> = BTreeMap::new();
+        for step in &work.plan.moves {
+            let key = format!("{:?}", step.into);
+            let (series, folder) = match places.get(&key) {
+                Some(place) => place.clone(),
+                None => {
+                    let place = place(app, &root, &step.into).await?;
+                    places.insert(key, place.clone());
+                    place
+                }
+            };
+            let key = format!("{folder}/{:?}", step.season);
+            let parent = match (places.get(&key), step.season) {
+                (Some((_, parent)), _) => parent.clone(),
+                (None, None) => folder,
+                (None, Some(season)) => {
+                    let (made, _) =
+                        tsukai_drive::season_folder(&*app.drive, &folder, season).await?;
+                    places.insert(key, (series, made.clone()));
+                    made
+                }
+            };
+            targets
+                .entry(parent)
+                .or_insert_with(|| (series, Vec::new()))
+                .1
+                .push(step);
+        }
+        for (parent, (series, steps)) in targets {
+            let there = app.drive.children(&parent).await?;
+            let mut names: HashMap<String, String> = there
+                .into_iter()
+                .map(|entry| (entry.name, entry.uid))
+                .collect();
+            let mut go = Vec::new();
+            let mut moved = Vec::new();
+            for step in steps {
+                let name = step.rename.as_ref().unwrap_or(&step.name);
+                if names.get(name).is_some_and(|uid| *uid != step.uid) {
+                    stayed.push(step.name.clone());
+                    continue;
+                }
+                // An earlier try may have come this far, or somebody else.
+                let Some(entry) = app.drive.entry(&step.uid).await? else {
+                    continue;
+                };
+                if entry.name != *name {
+                    app.drive.rename(&step.uid, name).await?;
+                }
+                if entry.parent.as_ref() != Some(&parent) {
+                    go.push(step.uid.clone());
+                }
+                moved.push(step.uid.clone());
+                names.insert(name.clone(), step.uid.clone());
+            }
+            if !go.is_empty() {
+                app.drive.move_to(&go, &parent).await?;
+            }
+            app.store.refile(&moved, series)?;
+        }
+        for change in &work.plan.follows {
+            let Some(follow) = app.store.follow(change.follow)? else {
+                continue;
+            };
+            let (series, _) = place(app, &root, &change.into).await?;
+            let rule = Rule {
+                season: change.season,
+                offset: change.offset,
+                flat: change.flat,
+                ..follow.rule
+            };
+            app.store.move_follow(follow.id, series, &rule)?;
+        }
+        for folder in &work.emptied {
+            let gone = app.drive.entry(folder).await?.is_none();
+            if !gone && *folder != root.uid && app.drive.children(folder).await?.is_empty() {
+                app.drive.trash(std::slice::from_ref(folder)).await?;
+            }
+        }
+        app.store.set_setting(WORK, &None::<Work>)?;
+    }
+    upkeep::scan(app, &root, true).await?;
+    Ok(stayed)
+}
+
+/// The series files go to, and its folder in Drive, both made if need be.
+async fn place(app: &App, root: &tsukai_core::store::Root, into: &Into) -> Result<(i64, String)> {
+    let (series, title) = match into {
+        Into::Series(id) => {
+            let series = app.store.series(*id)?.context("a series is gone")?;
+            let title = series.title.clone();
+            (series, title)
+        }
+        Into::New { entry, title } => {
+            let known = app.store.all_series()?.into_iter().find(|series| {
+                let own = series.meta.as_ref().and_then(|meta| meta.anilist_id);
+                series.root_id == root.id && own == Some(*entry)
+            });
+            let series = match known {
+                Some(series) => series,
+                None => {
+                    let title = layout::clean_name(title).context("an entry has no usable name")?;
+                    let meta = app.store.entries()?.remove(entry);
+                    let meta = meta.map(|known| known.entry.meta);
+                    let id = app
+                        .store
+                        .add_series(root.id, &title, meta.as_ref(), now())?;
+                    app.store.series(id)?.context("a series is gone")?
+                }
+            };
+            let title = series.title.clone();
+            (series, title)
+        }
+    };
+    if let Some(folder) = series.folder_uid {
+        return Ok((series.id, folder));
+    }
+    let there = app.drive.children(&root.uid).await?;
+    let found = there
+        .into_iter()
+        .find(|entry| entry.folder && entry.name == title);
+    let folder = match found {
+        Some(found) => found.uid,
+        None => app.drive.create_folder(&root.uid, &title).await?,
+    };
+    app.store.set_series_folder(series.id, &folder)?;
+    Ok((series.id, folder))
+}
+
+#[cfg(test)]
+#[path = "collection_tests.rs"]
+mod tests;

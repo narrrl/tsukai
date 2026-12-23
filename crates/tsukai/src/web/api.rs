@@ -1,0 +1,1146 @@
+//! What the interface can ask for. Every route here needs a login.
+
+use std::sync::Arc;
+
+use anyhow::{Context, Result as Fallible, bail};
+use axum::extract::{Path, Query, State};
+use axum::http::header;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post, put};
+use axum::{Json, Router};
+use chrono::Datelike as _;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tsukai_core::edition::Edition;
+use tsukai_core::follow::Rule;
+use tsukai_core::layout;
+use tsukai_core::pack::{self, Pack, Part, Season};
+use tsukai_core::plan::{Pick, TorrentFile};
+use tsukai_core::release::{Item, Kind, Release, version};
+use tsukai_core::store::{Meta, Root, Series};
+use tsukai_drive::{DISCLOSURE, Entry, LoginStep, Volume};
+use tsukai_engine::TorrentInfo;
+use zeroize::Zeroizing;
+
+use super::{Failure, Web};
+use crate::anilist::Found;
+use crate::app::{free_space, now};
+use crate::collection::{self, Choice, Collection, Step};
+use crate::config::{Settings, Source};
+use crate::discover::{self, FoundSource, Latest, Offer, Review};
+use crate::propose::{self, Change, Group};
+use crate::watch::Verdict;
+use crate::{pipeline, upkeep, watch};
+
+type Answer<T> = Result<Json<T>, Failure>;
+type Shared = State<Arc<Web>>;
+
+pub fn routes() -> Router<Arc<Web>> {
+    Router::new()
+        .route("/home", get(home))
+        .route("/proton", get(proton))
+        .route("/proton/login", post(proton_login))
+        .route("/proton/answer", post(proton_answer))
+        .route("/proton/logout", post(proton_logout))
+        .route("/drive", get(browse))
+        .route("/roots", get(roots).post(add_root))
+        .route("/roots/{id}", delete(remove_root))
+        .route("/roots/{id}/scan", post(scan_root))
+        .route("/series", get(all_series).post(add_series))
+        .route("/series/{id}", get(one_series).delete(remove_series))
+        .route("/series/{id}/cover", get(cover))
+        .route("/series/{id}/match", post(match_series))
+        .route("/series/{id}/rename", post(rename_series))
+        .route("/series/{id}/merge", post(merge_series))
+        .route("/series/{id}/tidy", get(tidy))
+        .route("/series/{id}/changes", post(change))
+        .route("/series/{id}/proposal", get(proposal))
+        .route("/follows", post(add_follow))
+        .route("/follows/{id}", put(update_follow).delete(remove_follow))
+        .route("/collection", get(collected))
+        .route("/collection/refresh", post(refresh_collection))
+        .route("/collection/choice", post(choose_layout))
+        .route("/collection/films/{id}/steps", get(film_steps))
+        .route("/collection/films/{id}/arrange", post(arrange_films))
+        .route("/collection/{key}/steps", get(steps))
+        .route("/collection/{key}/arrange", post(arrange))
+        .route("/preview", post(preview))
+        .route("/groups", get(groups))
+        .route("/sources/find", post(find_source))
+        .route("/sources", post(add_source))
+        .route("/anilist", post(use_anilist))
+        .route("/review", get(review).post(start_review))
+        .route("/follow-all", post(follow_all))
+        .route("/pause-all", post(pause_all))
+        .route("/latest", get(latest))
+        .route("/current", get(current))
+        .route("/start", post(start))
+        .route("/series/{id}/offers", get(offers))
+        .route("/grab", post(grab))
+        .route("/look", post(look))
+        .route("/take", post(take))
+        .route("/titles", get(titles))
+        .route("/titles/{id}", get(title))
+        .route("/jobs", get(jobs))
+        .route("/jobs/{id}/retry", post(retry))
+        .route("/jobs/{id}/cancel", post(cancel))
+        .route("/decisions/{id}", post(decide))
+        .route("/poll", post(poll))
+        .route("/settings", get(settings).put(save_settings))
+        .route("/settings/mail", post(try_mail))
+}
+
+// Home
+
+async fn home(State(web): Shared) -> Answer<Value> {
+    let store = &web.app.store;
+    let engine = web.app.engine.status().await;
+    let series = store.all_series()?;
+    let mut upcoming: Vec<_> = series
+        .iter()
+        .filter_map(|series| {
+            let (number, at) = series.meta.as_ref()?.next?;
+            (at > now()).then(|| {
+                json!({ "series": series.id, "title": series.title, "number": number, "at": at })
+            })
+        })
+        .collect();
+    upcoming.sort_by_key(|entry| entry["at"].as_i64());
+    upcoming.truncate(12);
+    let feeds: Vec<_> = {
+        let mut urls: Vec<_> = store
+            .follows()?
+            .into_iter()
+            .filter(|follow| follow.enabled)
+            .flat_map(|follow| follow.rule.feeds)
+            .collect();
+        urls.sort();
+        urls.dedup();
+        urls.into_iter()
+            .map(|url| json!({ "url": url, "state": web.app.feeds.state(&url) }))
+            .collect()
+    };
+    let health = web.app.health.lock().clone();
+    Ok(Json(json!({
+        "events": store.events(40)?,
+        "decisions": store.open_decisions()?,
+        "open_jobs": store.open_jobs()?.len(),
+        "series": series.len(),
+        "upcoming": upcoming,
+        "feeds": feeds,
+        "reading": web.app.feeds.is_reading(),
+        "roots": store.roots()?.len(),
+        "sources": web.app.settings()?.sources.len(),
+        "followed": store.follows()?.iter().filter(|follow| follow.enabled).count(),
+        "engine": engine.as_ref().ok(),
+        "engine_error": engine.as_ref().err().map(|e| format!("{e:#}")),
+        "proton": web.account.username(),
+        "free_bytes": free_space(&web.app.downloads).ok(),
+        "mail_error": health.mail_error,
+        "scan_error": health.scan_error,
+    })))
+}
+
+/// Read every feed now. A long list takes a while, so nobody waits for it.
+async fn poll(State(web): Shared) -> Answer<()> {
+    web.app.feeds.wake();
+    web.app.feeds.due.notify_one();
+    Ok(Json(()))
+}
+
+#[derive(Deserialize)]
+struct Decided {
+    answer: String,
+}
+
+async fn decide(State(web): Shared, Path(id): Path<i64>, Json(body): Json<Decided>) -> Answer<()> {
+    watch::decide(&web.app, id, &body.answer).await?;
+    Ok(Json(()))
+}
+
+// Proton
+
+async fn proton(State(web): Shared) -> Answer<Value> {
+    let username = web.account.username();
+    let quota = match username {
+        Some(_) => web.app.drive.quota().await.ok(),
+        None => None,
+    };
+    Ok(Json(json!({
+        // Read again: asking for the quota may have found the session over.
+        "username": web.account.username(),
+        "quota": quota,
+        "disclosure": DISCLOSURE,
+    })))
+}
+
+#[derive(Deserialize)]
+struct ProtonLogin {
+    username: String,
+    password: Zeroizing<String>,
+}
+
+fn signed_in(web: &Web, step: LoginStep) -> Json<LoginStep> {
+    if step == LoginStep::Done {
+        web.app.health.lock().signed_out_told = false;
+        web.app.nudge.notify_one();
+    }
+    Json(step)
+}
+
+async fn proton_login(State(web): Shared, Json(body): Json<ProtonLogin>) -> Answer<LoginStep> {
+    let step = web.account.sign_in(&body.username, body.password).await?;
+    Ok(signed_in(&web, step))
+}
+
+#[derive(Deserialize)]
+struct ProtonAnswer {
+    answer: Zeroizing<String>,
+}
+
+async fn proton_answer(State(web): Shared, Json(body): Json<ProtonAnswer>) -> Answer<LoginStep> {
+    let step = web.account.answer(body.answer).await?;
+    Ok(signed_in(&web, step))
+}
+
+async fn proton_logout(State(web): Shared) -> Answer<()> {
+    web.account.sign_out().await?;
+    Ok(Json(()))
+}
+
+#[derive(Deserialize)]
+struct Browse {
+    folder: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Folders {
+    volumes: Vec<Volume>,
+    folders: Vec<Entry>,
+}
+
+/// Folders to choose a library from.
+async fn browse(State(web): Shared, Query(query): Query<Browse>) -> Answer<Folders> {
+    Ok(Json(match query.folder {
+        None => Folders {
+            volumes: web.app.drive.volumes().await?,
+            folders: Vec::new(),
+        },
+        Some(uid) => {
+            let mut folders = web.app.drive.children(&uid).await?;
+            folders.retain(|entry| entry.folder);
+            folders.sort_by_key(|entry| entry.name.to_lowercase());
+            Folders {
+                volumes: Vec::new(),
+                folders,
+            }
+        }
+    }))
+}
+
+// Libraries
+
+async fn roots(State(web): Shared) -> Answer<Vec<Root>> {
+    Ok(Json(web.app.store.roots()?))
+}
+
+#[derive(Deserialize)]
+struct NewRoot {
+    uid: String,
+    kind: Kind,
+}
+
+async fn add_root(State(web): Shared, Json(body): Json<NewRoot>) -> Answer<i64> {
+    let folder = web
+        .app
+        .drive
+        .entry(&body.uid)
+        .await?
+        .filter(|entry| entry.folder)
+        .context("there is no such folder in your Drive")?;
+    let id = web
+        .app
+        .store
+        .add_root(&folder.uid, &folder.name, body.kind)?;
+    let app = web.app.clone();
+    let root = app.store.root(id)?.ok_or_else(Failure::missing)?;
+    // A large library takes a while; the page shows it once it is there.
+    tokio::spawn(async move {
+        if let Err(e) = upkeep::scan(&app, &root, true).await {
+            tracing::warn!("could not scan {}: {e:#}", root.name);
+            app.health.lock().scan_error = Some(format!("{}: {e:#}", root.name));
+        }
+    });
+    Ok(Json(id))
+}
+
+/// Forget a library here. Nothing changes in Drive.
+async fn remove_root(State(web): Shared, Path(id): Path<i64>) -> Answer<()> {
+    web.app.store.remove_root(id)?;
+    Ok(Json(()))
+}
+
+async fn scan_root(State(web): Shared, Path(id): Path<i64>) -> Answer<()> {
+    let root = web.app.store.root(id)?.ok_or_else(Failure::missing)?;
+    upkeep::scan(&web.app, &root, true).await?;
+    Ok(Json(()))
+}
+
+// Series
+
+fn series(web: &Web, id: i64) -> Result<Series, Failure> {
+    web.app.store.series(id)?.ok_or_else(Failure::missing)
+}
+
+async fn all_series(State(web): Shared) -> Answer<Vec<Value>> {
+    let store = &web.app.store;
+    let follows = store.follows()?;
+    let missing = collection::missing(&web.app)?;
+    let mut out = Vec::new();
+    for series in store.all_series()? {
+        let files = store.files(series.id)?;
+        let items: Vec<Item> = files.iter().filter_map(|file| file.item.clone()).collect();
+        let follow = follows.iter().find(|follow| follow.series_id == series.id);
+        out.push(json!({
+            "id": series.id,
+            "root_id": series.root_id,
+            "kind": series.kind,
+            "title": series.title,
+            "count": items.len(),
+            "last": items.iter().max(),
+            "missing": match missing.get(&series.id) {
+                Some(missing) => missing.len(),
+                None => propose::missing(&series, &items).len(),
+            },
+            "bytes": files.iter().map(|file| file.size).sum::<u64>(),
+            "strays": files.iter().filter(|file| file.leftover).count(),
+            "status": series.meta.as_ref().and_then(|meta| meta.status.clone()),
+            "next": series.meta.as_ref().and_then(|meta| meta.next).filter(|next| next.1 > now()),
+            "followed": follow.is_some(),
+            "group": follow.and_then(|follow| follow.rule.group.clone()),
+            "following": follow.is_some_and(|follow| follow.enabled),
+            "cover": store.cover(series.id)?.is_some(),
+        }));
+    }
+    Ok(Json(out))
+}
+
+async fn one_series(State(web): Shared, Path(id): Path<i64>) -> Answer<Value> {
+    let store = &web.app.store;
+    let series = series(&web, id)?;
+    let files = store.files(id)?;
+    let items: Vec<Item> = files.iter().filter_map(|file| file.item.clone()).collect();
+    let follows: Vec<_> = store
+        .follows()?
+        .into_iter()
+        .filter(|follow| follow.series_id == id)
+        .collect();
+    let jobs: Vec<_> = store
+        .open_jobs()?
+        .into_iter()
+        .filter(|job| job.files.iter().any(|file| file.series_id == id))
+        .collect();
+    Ok(Json(json!({
+        "missing": match collection::missing(&web.app)?.remove(&id) {
+            Some(missing) => missing,
+            None => propose::missing(&series, &items),
+        },
+        "cover": store.cover(id)?.is_some(),
+        "series": series,
+        "files": files,
+        "follows": follows,
+        "jobs": jobs,
+    })))
+}
+
+#[derive(Deserialize)]
+struct NewSeries {
+    root_id: i64,
+    title: String,
+    meta: Option<Meta>,
+}
+
+/// Add a series that has no folder yet. The first file filed makes it.
+async fn add_series(State(web): Shared, Json(body): Json<NewSeries>) -> Answer<i64> {
+    let title = layout::clean_name(&body.title).context("this cannot be a folder name")?;
+    let store = &web.app.store;
+    if store
+        .all_series()?
+        .iter()
+        .any(|series| series.root_id == body.root_id && layout::same_series(&series.title, &title))
+    {
+        return Err(anyhow::anyhow!("{title} is in the library already").into());
+    }
+    let id = store.add_series(body.root_id, &title, body.meta.as_ref(), now())?;
+    if let Some(address) = body.meta.and_then(|meta| meta.cover)
+        && let Ok((kind, bytes)) = web.app.anilist.cover(&address).await
+    {
+        store.set_cover(id, &kind, &bytes)?;
+    }
+    Ok(Json(id))
+}
+
+/// Forget a series that never got a folder. One in Drive would only come back
+/// with the next scan; its files are put in the trash one by one or by hand.
+async fn remove_series(State(web): Shared, Path(id): Path<i64>) -> Answer<()> {
+    let series = series(&web, id)?;
+    if series.folder_uid.is_some() {
+        return Err(anyhow::anyhow!("this series has a folder in Drive").into());
+    }
+    let open = web.app.store.open_jobs()?;
+    if open
+        .iter()
+        .any(|job| job.files.iter().any(|file| file.series_id == id))
+    {
+        return Err(anyhow::anyhow!("cancel its downloads first").into());
+    }
+    web.app.store.remove_series(id)?;
+    Ok(Json(()))
+}
+
+async fn cover(State(web): Shared, Path(id): Path<i64>) -> Result<Response, Failure> {
+    let (kind, bytes) = web.app.store.cover(id)?.ok_or_else(Failure::missing)?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, kind),
+            (header::CACHE_CONTROL, "private, max-age=86400".to_owned()),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+#[derive(Deserialize)]
+struct Chosen {
+    /// `None` for a series AniList does not have.
+    anilist_id: Option<u64>,
+}
+
+async fn match_series(
+    State(web): Shared,
+    Path(id): Path<i64>,
+    Json(body): Json<Chosen>,
+) -> Answer<()> {
+    let series = series(&web, id)?;
+    let Some(anilist_id) = body.anilist_id else {
+        web.app.store.set_meta(id, Some(&Meta::default()))?;
+        return Ok(Json(()));
+    };
+    let found = web.app.anilist.by_id(anilist_id, series.kind).await?;
+    web.app.store.set_meta(id, Some(&found.meta))?;
+    if let Some(address) = &found.meta.cover {
+        let (kind, bytes) = web.app.anilist.cover(address).await?;
+        web.app.store.set_cover(id, &kind, &bytes)?;
+    }
+    Ok(Json(()))
+}
+
+#[derive(Deserialize)]
+struct NewName {
+    title: String,
+}
+
+async fn rename_series(
+    State(web): Shared,
+    Path(id): Path<i64>,
+    Json(body): Json<NewName>,
+) -> Answer<()> {
+    let series = series(&web, id)?;
+    let title = layout::clean_name(&body.title).context("this cannot be a folder name")?;
+    if let Some(folder) = &series.folder_uid {
+        let _shelf = web.app.shelf.lock().await;
+        web.app.drive.rename(folder, &title).await?;
+    }
+    web.app.store.set_series_title(id, &title)?;
+    Ok(Json(()))
+}
+
+#[derive(Deserialize)]
+struct Merge {
+    into: i64,
+}
+
+async fn merge_series(
+    State(web): Shared,
+    Path(id): Path<i64>,
+    Json(body): Json<Merge>,
+) -> Answer<()> {
+    propose::merge(&web.app, &series(&web, id)?, &series(&web, body.into)?).await?;
+    Ok(Json(()))
+}
+
+async fn tidy(State(web): Shared, Path(id): Path<i64>) -> Answer<Vec<Change>> {
+    let series = series(&web, id)?;
+    Ok(Json(propose::tidy(series.kind, &web.app.store.files(id)?)))
+}
+
+async fn change(
+    State(web): Shared,
+    Path(id): Path<i64>,
+    Json(changes): Json<Vec<Change>>,
+) -> Answer<()> {
+    propose::apply(&web.app, &series(&web, id)?, &changes).await?;
+    Ok(Json(()))
+}
+
+// The collection as a whole
+
+async fn collected(State(web): Shared) -> Answer<Collection> {
+    Ok(Json(collection::collection(&web.app)?))
+}
+
+/// Look everything up again. The page asks how far it is.
+async fn refresh_collection(State(web): Shared) -> Answer<()> {
+    needs_anilist(&web)?;
+    let app = web.app.clone();
+    tokio::spawn(async move {
+        if let Err(e) = collection::describe(&app).await {
+            tracing::warn!("{e:#}");
+        }
+    });
+    Ok(Json(()))
+}
+
+async fn choose_layout(State(web): Shared, Json(body): Json<Choice>) -> Answer<()> {
+    collection::choose(&web.app, &body)?;
+    Ok(Json(()))
+}
+
+async fn steps(State(web): Shared, Path(key): Path<u64>) -> Answer<Vec<Step>> {
+    Ok(Json(collection::preview(&web.app, key)?))
+}
+
+async fn film_steps(State(web): Shared, Path(id): Path<i64>) -> Answer<Vec<Step>> {
+    Ok(Json(collection::preview_films(&web.app, id)?))
+}
+
+async fn arrange_films(
+    State(web): Shared,
+    Path(id): Path<i64>,
+    Json(seen): Json<Vec<String>>,
+) -> Answer<Vec<String>> {
+    Ok(Json(collection::arrange_films(&web.app, id, &seen).await?))
+}
+
+/// The files of the list that was shown. Returns the ones that had to stay.
+async fn arrange(
+    State(web): Shared,
+    Path(key): Path<u64>,
+    Json(seen): Json<Vec<String>>,
+) -> Answer<Vec<String>> {
+    Ok(Json(collection::arrange(&web.app, key, &seen).await?))
+}
+
+// Follows
+
+async fn proposal(State(web): Shared, Path(id): Path<i64>) -> Answer<Rule> {
+    let series = series(&web, id)?;
+    let sources = web.app.settings()?.sources;
+    let mut rule = propose::follow(&series, &web.app.store.files(id)?, &sources);
+    if !rule.feeds.is_empty()
+        && let Err(e) = discover::settle_feeds(&web.app, &mut rule).await
+    {
+        // The guess stands; the preview will tell what is wrong.
+        tracing::warn!("could not try the search of a proposal: {e:#}");
+    }
+    Ok(Json(rule))
+}
+
+fn check(rule: &Rule) -> Fallible<()> {
+    if rule.titles.iter().all(|title| title.trim().is_empty()) && rule.packs.is_empty() {
+        bail!("a follow needs a title to look for");
+    }
+    for feed in &rule.feeds {
+        let address =
+            url::Url::parse(feed).with_context(|| format!("{feed:?} is not an address"))?;
+        if !matches!(address.scheme(), "http" | "https") {
+            bail!("feeds are read over http or https");
+        }
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct NewFollow {
+    series_id: i64,
+    rule: Rule,
+}
+
+async fn add_follow(State(web): Shared, Json(body): Json<NewFollow>) -> Answer<i64> {
+    check(&body.rule)?;
+    let series = series(&web, body.series_id)?;
+    let rule = Rule {
+        kind: series.kind,
+        ..body.rule
+    };
+    let id = web.app.store.add_follow(series.id, &rule, now())?;
+    web.app.feeds.wake();
+    web.app.feeds.due.notify_one();
+    Ok(Json(id))
+}
+
+#[derive(Deserialize)]
+struct ChangedFollow {
+    rule: Rule,
+    enabled: bool,
+}
+
+async fn update_follow(
+    State(web): Shared,
+    Path(id): Path<i64>,
+    Json(body): Json<ChangedFollow>,
+) -> Answer<()> {
+    check(&body.rule)?;
+    if !web.app.store.update_follow(id, &body.rule, body.enabled)? {
+        return Err(Failure::missing());
+    }
+    web.app.feeds.wake();
+    Ok(Json(()))
+}
+
+async fn remove_follow(State(web): Shared, Path(id): Path<i64>) -> Answer<()> {
+    web.app.store.remove_follow(id)?;
+    Ok(Json(()))
+}
+
+#[derive(Deserialize)]
+struct Tried {
+    series_id: Option<i64>,
+    rule: Rule,
+}
+
+async fn preview(State(web): Shared, Json(body): Json<Tried>) -> Answer<Vec<Verdict>> {
+    check(&body.rule)?;
+    Ok(Json(
+        watch::preview(&web.app, body.series_id, &body.rule).await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct Search {
+    query: String,
+    kind: Kind,
+}
+
+/// Search the sources and compare who releases a title.
+async fn groups(State(web): Shared, Query(search): Query<Search>) -> Answer<Vec<Group>> {
+    let entries = discover::search(&web.app, search.kind, &search.query).await?;
+    Ok(Json(propose::groups(&entries, search.kind)))
+}
+
+// One release, by hand
+
+#[derive(Deserialize)]
+struct Look {
+    series_id: i64,
+    source: String,
+    title: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Looked {
+    title: String,
+    info_hash: String,
+    files: Vec<LookedFile>,
+    /// What the files are of, for giving a part another season.
+    parts: Vec<Part>,
+    /// Everything the library has or has on its way.
+    owned: Vec<Item>,
+}
+
+#[derive(Serialize)]
+struct LookedFile {
+    path: String,
+    size: u64,
+    #[serde(flatten)]
+    entry: pack::Entry,
+}
+
+/// Tell the files of a release apart, with the help of AniList when they go by
+/// the names of different seasons.
+async fn read_pack(
+    web: &Web,
+    series: &Series,
+    title: &str,
+    files: &[TorrentFile],
+) -> Fallible<Pack> {
+    let mut own = vec![series.title.clone()];
+    own.extend(series.meta.iter().flat_map(|meta| meta.titles.clone()));
+    let read = |seasons: &[Season]| pack::read(series.kind, files, title, &own, seasons);
+    let pack = read(&[]);
+    if pack.entries.iter().all(|entry| entry.item.is_some()) {
+        return Ok(pack);
+    }
+    Ok(read(&watch::seasons(&web.app, series.meta.as_ref()).await?))
+}
+
+async fn look(State(web): Shared, Json(body): Json<Look>) -> Answer<Looked> {
+    let series = series(&web, body.series_id)?;
+    let info = web.app.engine.inspect(&body.source).await?;
+    let title = body.title.unwrap_or(info.name);
+    let pack = read_pack(&web, &series, &title, &info.files).await?;
+    let find = |index: usize| info.files.iter().find(|file| file.index == index);
+    Ok(Json(Looked {
+        title,
+        info_hash: info.info_hash,
+        files: pack
+            .entries
+            .into_iter()
+            .filter_map(|entry| {
+                let file = find(entry.index)?;
+                Some(LookedFile {
+                    path: file.path.clone(),
+                    size: file.size,
+                    entry,
+                })
+            })
+            .collect(),
+        parts: pack.parts,
+        owned: web.app.store.library(series.id)?.into_keys().collect(),
+    }))
+}
+
+#[derive(Deserialize)]
+struct Take {
+    series_id: i64,
+    source: String,
+    title: String,
+    files: Vec<Taken>,
+}
+
+#[derive(Deserialize)]
+struct Taken {
+    index: usize,
+    item: Item,
+}
+
+async fn take(State(web): Shared, Json(body): Json<Take>) -> Answer<i64> {
+    let series = series(&web, body.series_id)?;
+    let info = web.app.engine.inspect(&body.source).await?;
+    let mut picks = Vec::new();
+    for taken in &body.files {
+        let file = info
+            .files
+            .iter()
+            .find(|file| file.index == taken.index)
+            .context("the torrent has no such file")?;
+        if picks.iter().any(|pick: &Pick| pick.item == taken.item) {
+            let what = crate::pipeline::spoken(&taken.item);
+            return Err(anyhow::anyhow!("two files are chosen as {what}").into());
+        }
+        picks.push(Pick {
+            index: taken.index,
+            item: taken.item.clone(),
+            version: version(file.name(), series.kind).max(version(&body.title, series.kind)),
+            corrects: false,
+        });
+    }
+    if picks.is_empty() {
+        return Err(anyhow::anyhow!("choose at least one file").into());
+    }
+    Ok(Json(queue_picks(
+        &web,
+        &series,
+        &body.source,
+        &body.title,
+        &info,
+        &picks,
+    )?))
+}
+
+fn queue_picks(
+    web: &Web,
+    series: &Series,
+    source: &str,
+    title: &str,
+    info: &TorrentInfo,
+    picks: &[Pick],
+) -> Result<i64, Failure> {
+    let seasonal = picks
+        .iter()
+        .filter_map(|pick| match pick.item {
+            Item::Episode { season, .. } => Some(season),
+            _ => None,
+        })
+        .max();
+    let files = web.app.store.files(series.id)?;
+    let foldered = files
+        .iter()
+        .any(|file| layout::season_of(&file.folder).is_some());
+    let rule = Rule {
+        kind: series.kind,
+        titles: vec![series.title.clone()],
+        group: Release::parse(title, series.kind).group,
+        season: seasonal.filter(|season| *season > 1 || foldered),
+        flat: !foldered && propose::is_later_season_alone(&files),
+        ..Rule::default()
+    };
+    let (id, new) = watch::queue(
+        &web.app, series.id, None, &rule, source, title, info, picks, false,
+    )?;
+    if !new {
+        return Err(anyhow::anyhow!("these files are in the queue already").into());
+    }
+    Ok(id)
+}
+
+#[derive(Deserialize)]
+struct Grab {
+    series_id: i64,
+    source: String,
+    title: String,
+    /// What the offer was shown as, when it holds one thing.
+    item: Option<Item>,
+}
+
+/// Take whatever a release has that the library lacks.
+async fn grab(State(web): Shared, Json(body): Json<Grab>) -> Answer<usize> {
+    let series = series(&web, body.series_id)?;
+    let info = web.app.engine.inspect(&body.source).await?;
+    let library = web.app.store.library(series.id)?;
+    let mut pack = read_pack(&web, &series, &body.title, &info.files).await?;
+    // The offer may have put a wrong number right.
+    if let ([entry], Some(_)) = (&mut pack.entries[..], &body.item) {
+        entry.item.clone_from(&body.item);
+    }
+    if pack.entries.is_empty() {
+        return Err(anyhow::anyhow!("no file in it is an episode, chapter or volume").into());
+    }
+    let mut picks: Vec<Pick> = Vec::new();
+    for entry in pack.entries {
+        let Some(item) = entry.item else {
+            let name = &pack.parts[entry.part].name;
+            return Err(anyhow::anyhow!("which season {name} is has to be said first").into());
+        };
+        if library.contains_key(&item) || picks.iter().any(|pick| pick.item == item) {
+            continue;
+        }
+        let file = info.files.iter().find(|file| file.index == entry.index);
+        picks.push(Pick {
+            index: entry.index,
+            item,
+            version: file
+                .map_or(1, |file| version(file.name(), series.kind))
+                .max(version(&body.title, series.kind)),
+            corrects: false,
+        });
+    }
+    if picks.is_empty() {
+        return Err(anyhow::anyhow!("the library has all of it already").into());
+    }
+    queue_picks(&web, &series, &body.source, &body.title, &info, &picks)?;
+    Ok(Json(picks.len()))
+}
+
+/// A title on AniList, and its page here when the library has it.
+#[derive(Serialize)]
+struct Known {
+    #[serde(flatten)]
+    found: Found,
+    series: Option<i64>,
+}
+
+fn known(web: &Web, found: Vec<Found>) -> Fallible<Vec<Known>> {
+    let own = web.app.store.all_series()?;
+    Ok(found
+        .into_iter()
+        .map(|found| Known {
+            series: own
+                .iter()
+                .find(|series| {
+                    let id = series.meta.as_ref().and_then(|meta| meta.anilist_id);
+                    (id.is_some() && id == found.meta.anilist_id)
+                        || found
+                            .meta
+                            .titles
+                            .iter()
+                            .any(|title| layout::same_series(title, &series.title))
+                })
+                .map(|series| series.id),
+            found,
+        })
+        .collect())
+}
+
+fn needs_anilist(web: &Web) -> Fallible<()> {
+    if !web.app.settings()?.anilist {
+        bail!("AniList is turned off under Settings");
+    }
+    Ok(())
+}
+
+async fn titles(State(web): Shared, Query(search): Query<Search>) -> Answer<Vec<Known>> {
+    needs_anilist(&web)?;
+    let found = web.app.anilist.search(&search.query, search.kind).await?;
+    Ok(Json(known(&web, found)?))
+}
+
+/// One entry, to start it from the collection.
+async fn title(State(web): Shared, Path(id): Path<u64>) -> Answer<Found> {
+    needs_anilist(&web)?;
+    Ok(Json(web.app.anilist.by_id(id, Kind::Anime).await?))
+}
+
+#[derive(Deserialize)]
+struct Current {
+    kind: Kind,
+    /// 1 for the next season, -1 for the one before.
+    #[serde(default)]
+    ahead: i32,
+}
+
+/// What is coming out these months.
+async fn current(State(web): Shared, Query(query): Query<Current>) -> Answer<Vec<Known>> {
+    needs_anilist(&web)?;
+    let (season, year) = season_at(chrono::Utc::now().date_naive(), query.ahead.clamp(-8, 2));
+    let found = web.app.anilist.current(query.kind, season, year).await?;
+    Ok(Json(known(&web, found)?))
+}
+
+/// The broadcast season `ahead` of a day, and its year.
+fn season_at(day: chrono::NaiveDate, ahead: i32) -> (&'static str, i32) {
+    let count = day.year() * 4 + day.month0() as i32 / 3 + ahead;
+    let season = ["WINTER", "SPRING", "SUMMER", "FALL"][count.rem_euclid(4) as usize];
+    (season, count.div_euclid(4))
+}
+
+// Finding and following
+
+#[derive(Deserialize)]
+struct Pasted {
+    address: String,
+    kind: Kind,
+}
+
+async fn find_source(State(web): Shared, Json(body): Json<Pasted>) -> Answer<FoundSource> {
+    Ok(Json(
+        discover::find_source(&web.app, &body.address, body.kind).await?,
+    ))
+}
+
+/// Add one source, leaving the other settings as they are.
+async fn add_source(State(web): Shared, Json(source): Json<Source>) -> Answer<()> {
+    let mut settings = web.app.settings()?;
+    settings.sources.push(source);
+    settings.check()?;
+    web.app.store.set_setting(Settings::KEY, &settings)?;
+    Ok(Json(()))
+}
+
+async fn use_anilist(State(web): Shared) -> Answer<()> {
+    let settings = Settings {
+        anilist: true,
+        ..web.app.settings()?
+    };
+    web.app.store.set_setting(Settings::KEY, &settings)?;
+    Ok(Json(()))
+}
+
+async fn review(State(web): Shared) -> Json<Review> {
+    Json(web.app.browser.review())
+}
+
+async fn start_review(State(web): Shared) -> Json<Review> {
+    discover::start_review(&web.app);
+    Json(web.app.browser.review())
+}
+
+#[derive(Deserialize)]
+struct FollowAll {
+    series: Vec<i64>,
+    /// Take what is missing in between as well.
+    #[serde(default)]
+    gaps: bool,
+}
+
+async fn follow_all(State(web): Shared, Json(body): Json<FollowAll>) -> Answer<Value> {
+    let (followed, left) = discover::follow_all(&web.app, &body.series, body.gaps).await?;
+    Ok(Json(json!({ "followed": followed, "left": left })))
+}
+
+#[derive(Deserialize)]
+struct PauseAll {
+    series: Vec<i64>,
+    enabled: bool,
+}
+
+async fn pause_all(State(web): Shared, Json(body): Json<PauseAll>) -> Answer<()> {
+    let store = &web.app.store;
+    for follow in store.follows()? {
+        if body.series.contains(&follow.series_id) {
+            store.update_follow(follow.id, &follow.rule, body.enabled)?;
+        }
+    }
+    web.app.feeds.wake();
+    Ok(Json(()))
+}
+
+#[derive(Deserialize)]
+struct OfKind {
+    kind: Kind,
+}
+
+async fn latest(State(web): Shared, Query(query): Query<OfKind>) -> Answer<Vec<Latest>> {
+    Ok(Json(discover::latest(&web.app, query.kind).await?))
+}
+
+#[derive(Deserialize)]
+struct Words {
+    query: Option<String>,
+}
+
+async fn offers(
+    State(web): Shared,
+    Path(id): Path<i64>,
+    Query(words): Query<Words>,
+) -> Answer<Vec<Offer>> {
+    let words = words.query.as_deref().map(str::trim);
+    let words = words.filter(|words| !words.is_empty());
+    Ok(Json(
+        discover::offers(&web.app, &series(&web, id)?, words).await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct Start {
+    root_id: i64,
+    title: String,
+    meta: Option<Meta>,
+    group: String,
+    height: Option<u32>,
+    /// Which of the group's versions.
+    #[serde(default)]
+    edition: Edition,
+    season: Option<u32>,
+    /// The first episode or chapter to take, or everything there is.
+    from: Option<u32>,
+    /// The names the group uses.
+    names: Vec<String>,
+}
+
+/// Add a series and follow a group for it, in one go.
+async fn start(State(web): Shared, Json(body): Json<Start>) -> Answer<i64> {
+    let kind = web
+        .app
+        .store
+        .root(body.root_id)?
+        .ok_or_else(Failure::missing)?
+        .kind;
+    // A later season goes by a name of its own, and is not this follow's.
+    let seasons = match body.names.len() {
+        0 | 1 => Vec::new(),
+        _ => watch::seasons(&web.app, body.meta.as_ref()).await?,
+    };
+    let later =
+        |name: &str| pack::season_named(name, &seasons).is_some_and(|season| season.number > 1);
+    // The group's names come first: they are what its releases are found under.
+    let known = body.meta.iter().flat_map(|meta| meta.titles.clone());
+    let mut titles: Vec<String> = Vec::new();
+    for title in body
+        .names
+        .into_iter()
+        .filter(|name| !later(name))
+        .chain([body.title.clone()])
+        .chain(known)
+    {
+        let title = title.trim();
+        if !title.is_empty() && !titles.iter().any(|own| layout::same_series(own, title)) {
+            titles.push(title.to_owned());
+        }
+    }
+    titles.truncate(8);
+    let mut rule = Rule {
+        kind,
+        titles,
+        group: Some(body.group),
+        height: body.height.filter(|_| kind == Kind::Anime),
+        edition: match kind {
+            Kind::Anime => body.edition,
+            Kind::Manga => Edition::default(),
+        },
+        season: body
+            .season
+            .filter(|season| kind == Kind::Anime && *season > 1),
+        flat: collection::is_by_entry(&web.app)?,
+        from: body.from,
+        ..Rule::default()
+    };
+    // Before the series is added, so a site that is down leaves nothing behind.
+    discover::settle_feeds(&web.app, &mut rule).await?;
+    if rule.feeds.is_empty() {
+        return Err(anyhow::anyhow!("no release of this group was found by its names").into());
+    }
+    let new = NewSeries {
+        root_id: body.root_id,
+        title: body.title,
+        meta: body.meta,
+    };
+    let Json(id) = add_series(State(web.clone()), Json(new)).await?;
+    web.app.store.add_follow(id, &rule, now())?;
+    web.app.feeds.due.notify_one();
+    Ok(Json(id))
+}
+
+// Queue
+
+async fn jobs(State(web): Shared) -> Answer<Value> {
+    let torrents = web.app.engine.torrents().await.unwrap_or_default();
+    Ok(Json(json!({
+        "jobs": web.app.store.recent_jobs(100)?,
+        "torrents": torrents,
+    })))
+}
+
+async fn retry(State(web): Shared, Path(id): Path<i64>) -> Answer<()> {
+    web.app.store.retry_job(id, now())?;
+    web.app.nudge.notify_one();
+    Ok(Json(()))
+}
+
+async fn cancel(State(web): Shared, Path(id): Path<i64>) -> Answer<()> {
+    pipeline::cancel(&web.app, id).await?;
+    Ok(Json(()))
+}
+
+// Settings
+
+async fn settings(State(web): Shared) -> Answer<Value> {
+    Ok(Json(json!({
+        "settings": web.app.settings()?,
+        "mail": web.mailer.is_some(),
+        "version": env!("CARGO_PKG_VERSION"),
+    })))
+}
+
+async fn save_settings(State(web): Shared, Json(settings): Json<Settings>) -> Answer<()> {
+    settings.check()?;
+    web.app.store.set_setting(Settings::KEY, &settings)?;
+    Ok(Json(()))
+}
+
+async fn try_mail(State(web): Shared) -> Answer<()> {
+    let mailer = web
+        .mailer
+        .as_ref()
+        .context("there is no [mail] section in tsukai.toml")?;
+    mailer
+        .send(
+            "Tsukai can send mail",
+            "This is the test you asked for.".into(),
+        )
+        .await?;
+    Ok(Json(()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seasons_run_over_the_turn_of_the_year() {
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        assert_eq!(season_at(day, 0), ("FALL", 2026));
+        assert_eq!(season_at(day, 1), ("WINTER", 2027));
+        assert_eq!(season_at(day, -3), ("WINTER", 2026));
+    }
+}

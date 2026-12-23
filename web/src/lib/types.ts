@@ -1,0 +1,352 @@
+export type Kind = 'anime' | 'manga'
+
+export interface Seeding {
+  mode: 'ratio_or_time' | 'none' | 'disk_budget'
+  ratio?: number
+  days?: number
+  bytes?: number
+}
+
+/** Which of a group's versions a release is. Null is any, or not known. */
+export interface Edition {
+  medium: 'web' | 'dvd' | 'bluray' | null
+  audio: 'original' | 'dual' | 'dub' | null
+  codec: 'avc' | 'hevc' | 'av1' | null
+}
+
+export interface Batch {
+  title: string
+  source: string
+  size: number | null
+  seeders: number | null
+}
+
+/** One way a group puts a series out. */
+export interface Version {
+  edition: Edition
+  height: number | null
+  items: string[]
+  batches: Batch[]
+  seeders: number
+  latest: number | null
+}
+
+export interface Rule {
+  kind: Kind
+  titles: string[]
+  feeds: string[]
+  group: string | null
+  height: number | null
+  edition: Edition
+  required: string[]
+  excluded: string[]
+  season: number | null
+  flat: boolean
+  offset: number | null
+  from: number | null
+  unit: string
+  volumes: string
+  packs: string[]
+  corrections: boolean
+  seeding: Seeding | null
+  rename: string | null
+}
+
+export interface Follow {
+  id: number
+  series_id: number
+  enabled: boolean
+  rule: Rule
+  found_at: number | null
+}
+
+export interface Meta {
+  anilist_id: number | null
+  titles: string[]
+  description: string
+  count: number | null
+  status: string | null
+  year: number | null
+  cover: string | null
+  next: [number, number] | null
+}
+
+export interface Series {
+  id: number
+  root_id: number
+  kind: Kind
+  folder_uid: string | null
+  title: string
+  meta: Meta | null
+}
+
+export interface Tile {
+  status: string | null
+  next: [number, number] | null
+  followed: boolean
+  id: number
+  root_id: number
+  kind: Kind
+  title: string
+  count: number
+  last: string | null
+  missing: number
+  bytes: number
+  strays: number
+  group: string | null
+  following: boolean
+  cover: boolean
+}
+
+export interface LibraryFile {
+  uid: string
+  folder: string
+  name: string
+  size: number
+  item: string | null
+  group: string | null
+  height: number | null
+  leftover: boolean
+}
+
+export interface JobFile {
+  index: number
+  series_id: number
+  path: string
+  size: number
+  item: string
+  state: string
+  error: string | null
+}
+
+export interface Job {
+  id: number
+  info_hash: string
+  title: string
+  state: string
+  error: string | null
+  retry_at: number
+  updated_at: number
+  files: JobFile[]
+}
+
+export interface Torrent {
+  info_hash: string
+  total: number
+  done: number
+  uploaded: number
+  down_speed: number
+  up_speed: number
+  peers: number
+}
+
+export interface Verdict {
+  title: string
+  source: string
+  published: number | null
+  size: number | null
+  seeders: number | null
+  refused: string | null
+  item: string | null
+  owned: boolean
+  look: boolean
+}
+
+export interface Group {
+  name: string
+  items: string[]
+  batches: Batch[]
+  versions: Version[]
+  seeders: number
+  latest: number | null
+  example: string
+  names: string[]
+}
+
+/** Files of a release that belong together, such as one season. */
+export interface Part {
+  name: string
+  sort: 'season' | 'film' | 'extras' | 'books'
+  season: number | null
+}
+
+export interface Looked {
+  title: string
+  files: { index: number; path: string; size: number; part: number; number: number | null; item: string | null }[]
+  parts: Part[]
+  owned: string[]
+}
+
+export interface Offer {
+  title: string
+  source: string
+  published: number | null
+  size: number | null
+  seeders: number | null
+  group: string | null
+  height: number | null
+  edition: Edition
+  item: string | null
+  batch: boolean
+  seasons: number[]
+  owned: boolean
+}
+
+export interface Latest {
+  title: string
+  groups: string[]
+  items: string[]
+  published: number | null
+  series: number | null
+}
+
+export interface Suggestion {
+  series: number
+  title: string
+  cover: boolean
+  group: string
+  last: string | null
+  airing: boolean
+  new: string[]
+  gaps: string[]
+}
+
+export interface Review {
+  running: boolean
+  done: number
+  total: number
+  at: number | null
+  error: string | null
+  found: Suggestion[]
+}
+
+export type Change =
+  | { do: 'trash'; uid: string; name: string }
+  | { do: 'move'; uid: string; name: string; season: number }
+  | { do: 'rename'; uid: string; name: string; to: string }
+
+export interface Source {
+  name: string
+  kind: Kind
+  url: string
+}
+
+export interface Settings {
+  poll_minutes: number
+  scan_minutes: number
+  seeding: Seeding
+  digest: string
+  digest_hour: number
+  anilist: boolean
+  numbering: boolean
+  sources: Source[]
+  min_free_bytes: number
+  late_days: number
+  vpn_key_expires: string | null
+}
+
+export interface Root {
+  id: number
+  uid: string
+  name: string
+  kind: Kind
+  scanned_at: number | null
+}
+
+export interface Decision {
+  id: number
+  series_id: number
+  question: { volume: string; title: string }
+}
+
+export interface Home {
+  events: { id: number; at: number; kind: string; series_id: number | null; text: string }[]
+  decisions: Decision[]
+  open_jobs: number
+  reading: boolean
+  roots: number
+  sources: number
+  followed: number
+  series: number
+  upcoming: { series: number; title: string; number: number; at: number }[]
+  feeds: { url: string; state: { read_at: number | null; entries: number; failures: number; error: string | null } }[]
+  engine: { device: string | null; protected: boolean; ready: boolean; port: number | null; forwarded: boolean } | null
+  engine_error: string | null
+  proton: string | null
+  free_bytes: number | null
+  mail_error: string | null
+  scan_error: string | null
+}
+
+export interface Found {
+  /** Its page here, when the library has it. */
+  series: number | null
+  title: string
+  format: string | null
+  meta: Meta
+}
+
+export type Layout = 'as_is' | 'seasons' | 'entries'
+
+/** A season, film or special of a story, and what the library has of it. */
+export interface StoryPart {
+  id: number
+  title: string
+  role: 'season' | 'film' | 'side'
+  format: string | null
+  year: number | null
+  status: string | null
+  count: number | null
+  next: [number, number] | null
+  season: number | null
+  before: number
+  held: Record<string, string[]>
+  missing: number[]
+  wanted: string[]
+  numbers: Record<string, string>
+  series: number | null
+}
+
+export interface Listed {
+  series: number
+  folder: string
+  name: string
+  size: number
+  group: string | null
+  height: number | null
+}
+
+/** Everything around one show. */
+export interface Story {
+  key: number
+  title: string
+  parts: StoryPart[]
+  series: number[]
+  lost: string[]
+  twice: string[][]
+  layout: Layout
+  moves: number
+  by_seasons: number
+  by_entries: number
+  unclear: boolean
+  leftovers: string[]
+  group: string | null
+  files: Record<string, Listed>
+  into: Record<string, number>
+}
+
+export interface Collection {
+  anilist: boolean
+  numbering: boolean
+  progress: { running: boolean; error: string | null }
+  choices: { layout: Layout | null; own: Record<string, Layout>; enough: number[]; several: number[] }
+  stories: Story[]
+  boxes: { series: number; title: string; known: number; all: number; listed: boolean }[]
+  unmatched: [number, string][]
+}
+
+export interface Step {
+  uid: string
+  from: string
+  to: string
+}

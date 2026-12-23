@@ -1,0 +1,169 @@
+//! The service's loops.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use tokio::task::JoinSet;
+use tsukai_core::store::Store;
+use tsukai_drive::{Account, SessionStore};
+use tsukai_engine::EngineClient;
+
+use crate::anilist::AniList;
+use crate::app::App;
+use crate::config::Config;
+use crate::mail::{self, Mailer};
+use crate::numbering::AniZip;
+use crate::{collection, pipeline, upkeep, watch, web};
+
+pub fn account(config: &Config) -> Result<Account> {
+    let data = &config.paths.data;
+    let store = match &config.paths.session_key {
+        Some(key) => SessionStore::open(data.join("proton-session"), key, false)?,
+        None => {
+            tracing::warn!(
+                "paths.session_key is not set, so the key that opens the Proton session is kept \
+                 beside it. Whoever copies the data folder has both"
+            );
+            SessionStore::open(data.join("proton-session"), &data.join("session.key"), true)?
+        }
+    };
+    Account::open(store)
+}
+
+pub async fn run(config: Config, embedded_engine: bool) -> Result<()> {
+    std::fs::create_dir_all(&config.paths.data)
+        .with_context(|| format!("could not create {}", config.paths.data.display()))?;
+    let account = Arc::new(account(&config)?);
+    let store = Store::open(&config.paths.data.join("tsukai.db"))?;
+    let engine = Arc::new(EngineClient::new(&config.engine.socket)?);
+    let app = Arc::new(App::new(
+        store,
+        account.clone(),
+        engine,
+        AniList::new()?,
+        AniZip::new()?,
+        config.paths.downloads.clone(),
+    ));
+    let mailer = config
+        .mail
+        .as_ref()
+        .map(Mailer::new)
+        .transpose()?
+        .map(Arc::new);
+
+    let mut tasks = JoinSet::new();
+    if embedded_engine {
+        tasks.spawn(tsukai_engine::run(config.engine_config(), stopped()));
+    }
+    tasks.spawn(web::serve(
+        web::Web::new(app.clone(), account, mailer.clone(), &config.web)?,
+        config.web.listen.clone(),
+        stopped(),
+    ));
+    tasks.spawn(jobs(app.clone()));
+    tasks.spawn(feeds(app.clone()));
+    tasks.spawn(every(60, app.clone(), |app| async move {
+        upkeep::watch_engine(&app).await;
+        Ok(())
+    }));
+    tasks.spawn(every(6 * 3600, app.clone(), |app| async move {
+        upkeep::watch_key(&app)?;
+        upkeep::watch_late(&app).await
+    }));
+    tasks.spawn(scans(app.clone()));
+    tasks.spawn(every(60, app.clone(), move |app| {
+        let mailer = mailer.clone();
+        async move {
+            let result = mail::deliver(&app, mailer.as_deref()).await;
+            // Shown in the interface: a mail about it would not arrive.
+            app.health.lock().mail_error = result.as_ref().err().map(|e| format!("{e:#}"));
+            result
+        }
+    }));
+
+    // The first to end ends the service: on a signal all of them do, and a part
+    // that failed needs the process started again.
+    let result = match tasks.join_next().await {
+        Some(result) => result?,
+        None => Ok(()),
+    };
+    // Give the engine and the web server a moment to finish.
+    let _ = tokio::time::timeout(Duration::from_secs(8), async {
+        if result.is_ok() {
+            tasks.join_next().await;
+        }
+    })
+    .await;
+    result
+}
+
+/// SIGTERM, as Docker sends it, or Ctrl+C.
+pub async fn stopped() {
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(_) => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        () = terminate => {}
+        _ = tokio::signal::ctrl_c() => {}
+    }
+}
+
+/// Run `work` again and again. A failure is logged and the next round comes.
+async fn every<F>(seconds: u64, app: Arc<App>, work: impl Fn(Arc<App>) -> F) -> Result<()>
+where
+    F: Future<Output = Result<()>>,
+{
+    loop {
+        if let Err(e) = work(app.clone()).await {
+            tracing::warn!("{e:#}");
+        }
+        tokio::time::sleep(Duration::from_secs(seconds)).await;
+    }
+}
+
+async fn jobs(app: Arc<App>) -> Result<()> {
+    loop {
+        if let Err(e) = pipeline::advance(&app).await {
+            tracing::warn!("{e:#}");
+        }
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(20)) => {}
+            () = app.nudge.notified() => {}
+        }
+    }
+}
+
+async fn feeds(app: Arc<App>) -> Result<()> {
+    loop {
+        if let Err(e) = watch::poll(&app).await {
+            tracing::warn!("{e:#}");
+        }
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(60)) => {}
+            () = app.feeds.due.notified() => {}
+        }
+    }
+}
+
+async fn scans(app: Arc<App>) -> Result<()> {
+    loop {
+        // First, or the scan would see a library half put in order.
+        if let Err(e) = collection::resume(&app).await {
+            tracing::warn!("{e:#}");
+        }
+        if let Err(e) = upkeep::scan_all(&app).await {
+            tracing::warn!("{e:#}");
+        }
+        if let Err(e) = collection::describe(&app).await {
+            tracing::warn!("{e:#}");
+        }
+        let minutes = app.settings().map_or(30, |settings| settings.scan_minutes);
+        tokio::time::sleep(Duration::from_secs(u64::from(minutes) * 60)).await;
+    }
+}

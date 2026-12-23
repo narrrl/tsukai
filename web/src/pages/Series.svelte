@@ -1,0 +1,235 @@
+<script lang="ts">
+  import { get, post, put, remove } from '../lib/api'
+  import { bytes, edition, item, ranges, when } from '../lib/format'
+  import { go } from '../lib/route.svelte'
+  import { live, Task } from '../lib/task.svelte'
+  import type { Change, Collection, Follow, Found, Job, LibraryFile, Rule, Series, Tile } from '../lib/types'
+  import RuleForm from '../parts/RuleForm.svelte'
+  import Say from '../parts/Say.svelte'
+  import Films from '../parts/Films.svelte'
+  import Offers from '../parts/Offers.svelte'
+  import Story from '../parts/Story.svelte'
+
+  let { id }: { id: number } = $props()
+
+  interface Page { series: Series; files: LibraryFile[]; follows: Follow[]; jobs: Job[]; missing: string[]; cover: boolean }
+  let page = $state<Page>()
+  const load = async () => {
+    page = await get<Page>(`/series/${id}`)
+  }
+  live(load, 20)
+  let all = $state<Collection>()
+  const tell = async () => {
+    all = await get<Collection>('/collection')
+  }
+  live(tell, 60)
+  const story = $derived(all?.anilist ? all.stories.find((one) => one.series.includes(id)) : undefined)
+  const films = $derived(all?.boxes.find((one) => one.series === id))
+  const changed = async () => {
+    await Promise.all([load(), tell()])
+  }
+
+  const task = new Task()
+  let editing = $state<{ follow?: Follow; rule: Rule }>()
+  let changes = $state<Change[]>()
+  let renaming = $state<string>()
+  let found = $state<Found[]>()
+  let others = $state<Tile[]>()
+  let into = $state<number>()
+  let selected = $state<string[]>([])
+
+  const folders = $derived.by(() => {
+    const groups = new Map<string, LibraryFile[]>()
+    for (const file of page?.files ?? []) groups.set(file.folder, [...(groups.get(file.folder) ?? []), file])
+    return [...groups]
+  })
+
+  /** The group most of its files are from. */
+  const usual = $derived.by(() => {
+    const counts = new Map<string, number>()
+    for (const file of page?.files ?? []) if (file.group) counts.set(file.group, (counts.get(file.group) ?? 0) + 1)
+    return [...counts].sort((a, b) => b[1] - a[1])[0]?.[0] ?? null
+  })
+
+  const propose = () => task.run(async () => {
+    editing = { rule: await get<Rule>(`/series/${id}/proposal`) }
+  })
+  async function save(rule: Rule) {
+    if (editing?.follow) await put(`/follows/${editing.follow.id}`, { rule, enabled: editing.follow.enabled })
+    else await post('/follows', { series_id: id, rule })
+    editing = undefined
+    await load()
+  }
+  const pause = (follow: Follow) => task.run(async () => {
+    await put(`/follows/${follow.id}`, { rule: follow.rule, enabled: !follow.enabled })
+    await load()
+  })
+  const stop = (follow: Follow) => task.run(async () => {
+    await remove(`/follows/${follow.id}`)
+    await load()
+  })
+  const tidy = () => task.run(async () => {
+    const found = await get<Change[]>(`/series/${id}/tidy`)
+    if (!found.length) return 'Nothing to tidy.'
+    changes = found
+  })
+  const trashSelected = () => {
+    changes = (page?.files ?? []).filter((file) => selected.includes(file.uid)).map((file) => ({ do: 'trash', uid: file.uid, name: file.name }))
+  }
+  const apply = () => task.run(async () => {
+    await post(`/series/${id}/changes`, changes)
+    changes = undefined
+    selected = []
+    await load()
+    return 'Done.'
+  })
+  const rename = () => task.run(async () => {
+    await post(`/series/${id}/rename`, { title: renaming })
+    renaming = undefined
+    await load()
+  })
+  const search = () => task.run(async () => {
+    found = await get<Found[]>(`/titles?kind=${page!.series.kind}&query=${encodeURIComponent(page!.series.title)}`)
+  })
+  const choose = (anilist_id: number | null) => task.run(async () => {
+    await post(`/series/${id}/match`, { anilist_id })
+    found = undefined
+    await load()
+  })
+  const mergeList = () => task.run(async () => {
+    others = (await get<Tile[]>('/series')).filter((one) => one.id !== id && one.root_id === page!.series.root_id)
+  })
+  const merge = () => task.run(async () => {
+    await post(`/series/${id}/merge`, { into })
+    go(`/series/${into}`)
+  })
+  const describe = (change: Change) =>
+    change.do === 'trash' ? 'To Drive’s trash' : change.do === 'move' ? `To season ${change.season}` : `Rename to ${change.to}`
+</script>
+
+{#if page}
+  {const { series, follows, jobs, missing } = $derived(page)}
+  <div class="head">
+    {#if page.cover}<img src="/api/series/{id}/cover" alt="" />{/if}
+    <div>
+      {#if renaming === undefined}
+        <h1>{series.title}</h1>
+      {:else}
+        <form class="row" onsubmit={(event) => { event.preventDefault(); rename() }}>
+          <input bind:value={renaming} aria-label="Series name" required /><button class="main">Rename</button>
+          <button type="button" onclick={() => (renaming = undefined)}>Keep</button>
+        </form>
+      {/if}
+      <p class="soft">
+        {[series.meta?.year, series.meta?.count && `${series.meta.count} ${series.kind === 'anime' ? 'episode' : 'chapter'}${series.meta.count === 1 ? '' : 's'}`, bytes(page.files.reduce((sum, file) => sum + file.size, 0))].filter(Boolean).join(', ')}
+      </p>
+      {#if series.meta?.description}<p class="about">{series.meta.description}</p>{/if}
+      {#if series.meta?.next}<p>Episode {series.meta.next[0]} airs {when(series.meta.next[1])}.</p>{/if}
+      {#if missing.length && !story}<p class="warn">Missing: {ranges(missing)}</p>{/if}
+      <div class="row small">
+        <button class="link" onclick={() => (renaming = series.title)}>Rename</button>
+        <button class="link" onclick={search}>Match on AniList</button>
+        {#if series.folder_uid}
+          <button class="link" onclick={tidy}>Tidy up</button>
+          <button class="link" onclick={mergeList}>Merge into another</button>
+        {:else}
+          <button class="link" onclick={() => task.run(async () => { await remove(`/series/${id}`); go('/library') })}>Remove</button>
+        {/if}
+      </div>
+      <Say {task} />
+    </div>
+  </div>
+
+  {#if found}
+    <section class="card">
+      <h2>Which one is it?</h2>
+      <ul class="list">
+        {#each found as one (one.meta.anilist_id)}
+          <li class="row spread"><span>{one.title} <span class="soft small">{one.meta.year ?? ''} {one.format ?? ''}</span></span><button onclick={() => choose(one.meta.anilist_id)}>This one</button></li>
+        {/each}
+      </ul>
+      <div class="row"><button onclick={() => choose(null)}>None of these</button><button onclick={() => (found = undefined)}>Close</button></div>
+    </section>
+  {/if}
+  {#if others}
+    <section class="card">
+      <p>Moves all files of {series.title} into another series. The empty folder goes to Drive’s trash.</p>
+      <div class="row">
+        <select bind:value={into} aria-label="Merge into">{#each others as one (one.id)}<option value={one.id}>{one.title}</option>{/each}</select>
+        <button class="main" disabled={task.busy || !into} onclick={merge}>Merge</button><button onclick={() => (others = undefined)}>Keep separate</button>
+      </div>
+    </section>
+  {/if}
+  {#if changes}
+    <section class="card">
+      <h2>{changes.length} changes in Drive</h2>
+      <ul class="list">{#each changes as change (change.uid)}<li><span class="name">{change.name}</span> <span class="soft">{describe(change)}</span></li>{/each}</ul>
+      <div class="row"><button class="main" disabled={task.busy} onclick={apply}>Apply</button><button onclick={() => (changes = undefined)}>Leave as it is</button></div>
+    </section>
+  {/if}
+
+  {#if films}<section class="card"><Films {films} changed={async () => go('/collection')} /></section>{/if}
+  {#if story && story.parts.length > 1}
+    <h2>The whole show</h2>
+    <section class="card"><Story {story} choices={all!.choices} group={follows[0]?.rule.group ?? usual} {changed} head={false} /></section>
+  {/if}
+
+  <h2>Following</h2>
+  {#each follows as follow (follow.id)}
+    <div class="card row spread">
+      <span>
+        <strong>{follow.rule.group ?? 'Any group'}</strong>{edition(follow.rule.edition, follow.rule.height) && `, ${edition(follow.rule.edition, follow.rule.height)}`}{follow.rule.season ? `, season ${follow.rule.season}` : ''}
+        <span class="soft small">{follow.enabled ? (follow.found_at ? `last found something ${when(follow.found_at)}` : 'nothing found yet') : 'paused'}</span>
+      </span>
+      <span class="row">
+        <button onclick={() => (editing = { follow, rule: follow.rule })}>Edit</button>
+        <button onclick={() => pause(follow)}>{follow.enabled ? 'Pause' : 'Resume'}</button>
+        <button onclick={() => stop(follow)}>Stop following</button>
+      </span>
+    </div>
+  {/each}
+  {#if editing}
+    <section class="card">
+      {#key editing}<RuleForm start={editing.rule} series={id} action={editing.follow ? 'Save' : 'Follow'} {save} />{/key}
+      <button class="link small" onclick={() => (editing = undefined)}>Close</button>
+    </section>
+  {:else}
+    <button class={{ main: !follows.length }} disabled={task.busy} onclick={propose}>{task.busy ? 'Working…' : follows.length ? 'Add another follow' : 'Follow this series'}</button>
+  {/if}
+
+  <h2>Releases</h2>
+  <Offers series={id} {missing} taken={load} group={follows[0]?.rule.group ?? usual} />
+
+  {#if jobs.length}<p><a href="/queue">{jobs.length} in the queue</a></p>{/if}
+
+  {#each folders as [folder, files], at (folder)}
+    <details class="files" open={at === folders.length - 1}>
+    <summary><h2>{folder || 'Files'}</h2> {files.length} {files.length === 1 ? 'file' : 'files'}</summary>
+    <ul class="list">
+      {#each files as file (file.uid)}
+        <li>
+          <label class="tick">
+            <input type="checkbox" value={file.uid} bind:group={selected} />
+            <span class="name">{file.item?.startsWith('x') ? 'Extra' : file.item ? item(file.item) : file.leftover ? 'Leftover of a broken copy' : 'Extra'} <span class="soft small">{file.name}, {bytes(file.size)}</span></span>
+          </label>
+        </li>
+      {/each}
+    </ul>
+    </details>
+  {/each}
+  {#if selected.length}<div class="bar card row"><span>{selected.length} selected</span><button onclick={trashSelected}>Move to Drive’s trash…</button><button onclick={() => (selected = [])}>Clear</button></div>{/if}
+{:else}
+  <Say {task} />
+{/if}
+
+<style>
+  .head { display: flex; gap: 1.4rem; align-items: flex-start; }
+  .head img { width: 9rem; border-radius: var(--radius); }
+  .head h1 { margin-bottom: 0.3rem; overflow-wrap: anywhere; }
+  .about { max-width: 65ch; display: -webkit-box; -webkit-line-clamp: 4; line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
+  .files { margin-top: 1.4rem; }
+  .files h2 { display: inline; color: var(--ink); }
+  .files ul { margin-top: 0.5rem; }
+  select { width: auto; max-width: 100%; }
+  @media (max-width: 34rem) { .head img { width: 5rem; } }
+</style>

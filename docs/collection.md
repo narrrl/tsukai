@@ -1,0 +1,65 @@
+# How the collection is read
+
+AniList files every season, film and special as an entry of its own and links
+them. Libraries do not look like that, and no two look alike. So nothing is
+concluded from a folder: each file finds its entry and its number in it by
+itself (`story.rs`). Only then does Tsukai say what is missing or double.
+
+## A show and what is around it
+
+Entries joined by prequel, sequel, parent and side story make one story. Within
+it, entries that follow one another are a run, whose seasons are numbered in the
+order they came out. `Part 2` and the like go on with the season before. Only
+runs the library has begun count as missing; the rest is offered below.
+
+## How the files of a season may be numbered
+
+The files of one season in one folder are read together. Each way below is
+tried, and the one most of them fit wins. A file left over is then tried by the
+other ways, so one that slipped finds its place too.
+
+| Way | Example |
+|---|---|
+| As its entry counts | `Harbor Last Light - 05` in the folder of that season |
+| By season, as on television | `S17E14`, where AniList has a second entry that starts at 1 |
+| By season, going by AniList's entries | `S02E13` is the first of the second half |
+| The same, from an episode 0 | `S02E00` to `S02E12`, which AniList counts as 13 |
+| Straight through | `Season 02/Harbor - 26` |
+
+AniList does not know how television numbers a show. ani.zip does, and is asked
+only when that is turned on.
+
+## What needs more than a number
+
+- **Several films in one folder.** Each is matched by its name with the films
+  around the show, even when the folder itself is matched with nothing.
+- **Films that only share a folder**, such as those of one director. Each is
+  looked up by its own name, and can be given a folder of its own.
+- **A film that carries a number**, as `The End of the Quay-003`. The folder of a
+  film holds that film.
+- **Two cuts of one film** are one entry on AniList. They are shown as double,
+  and can both be kept.
+- **An ending in long specials**, numbered on as `88-91` and `92-96`. When as many
+  files are left over as specials follow the last season, they are those.
+- **A special between two seasons**, numbered on from the first of them as
+  `S02E11` after ten episodes.
+- **Two episodes in one file**, as `133-134`. It counts as both.
+- **Files that fit nowhere.** With more than two of them, nothing is said about
+  what is missing.
+
+## Moving files
+
+A plan is made for the layout that was chosen, shown file by file, and carried
+out only as it was shown (`arrange.rs`, `collection.rs`).
+
+- A file is moved, never copied or uploaded again, so it stays the same file.
+- It gets a new name only where the apps would read the old one as another
+  episode in its new place.
+- With numbers from ani.zip, that includes a season television does not have:
+  `S03E01` becomes `S02E11` when that is what it aired as.
+- What lies in a season's folder without being one of its episodes, such as an
+  episode 0, goes along. A second cut of a film keeps a folder of its own.
+- Where a file of the same name is there already, it stays where it is.
+- A follow goes along with its season.
+- Folders left empty go to Drive's trash.
+- The plan is stored before the first move. After a restart it is finished.

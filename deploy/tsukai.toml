@@ -1,0 +1,37 @@
+# Tsukai's deployment settings. Everything about behaviour, such as how often
+# feeds are read and how long to seed, is set in the web interface.
+# Every value here is optional; the ones that are commented out show defaults.
+
+[paths]
+# data = "/data"
+# downloads = "/downloads"
+# 32 random bytes in base64: openssl rand -base64 32
+session_key = "/run/secrets/session_key"
+
+[web]
+listen = "0.0.0.0:8486"
+# Turn on when the interface is served over HTTPS.
+# secure_cookie = false
+
+[engine]
+# Peers and feeds are only ever reached through this device. The engine does
+# not start without it.
+device = "tun0"
+port_file = "/run/vpn/forwarded_port"
+# KiB per second.
+# upload_limit = 2048
+# download_limit = 20480
+# Run without a VPN. Every peer then sees this machine's own address.
+# allow_no_vpn = false
+# Let feeds live on private addresses, such as an indexer at home.
+# allow_private_sources = false
+
+# Leave this section out to send no mail.
+# [mail]
+# host = "smtp.example.org"
+# port = 587
+# security = "starttls"   # or "tls", or "none"
+# username = "tsukai@example.org"
+# password_file = "/run/secrets/smtp_password"
+# from = "Tsukai <tsukai@example.org>"
+# to = ["you@example.org"]

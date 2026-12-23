@@ -1,0 +1,70 @@
+[workspace]
+resolver = "3"
+members = ["crates/tsukai-core", "crates/tsukai-engine", "crates/tsukai-drive", "crates/tsukai"]
+
+[workspace.package]
+version = "0.4.1"
+edition = "2024"
+rust-version = "1.96"
+license = "MIT"
+authors = ["Nils Pukropp <contact@narl.io>"]
+repository = "https://github.com/narrrl/tsukai"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+# Proton's OpenPGP work is roughly two orders of magnitude slower without
+# optimization, so dependencies are always built with it.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+strip = true
+
+[workspace.dependencies]
+tsukai-core = { path = "crates/tsukai-core" }
+tsukai-engine = { path = "crates/tsukai-engine" }
+tsukai-drive = { path = "crates/tsukai-drive" }
+
+proton-sdk = "0.17.0"
+proton-drive-rs = "0.17.0"
+proton-drive-tree-rs = "0.5.0"
+proton-base-rs = "0.2.0"
+# Follows proton-base-rs: cargo allows one bundled SQLite per graph.
+rusqlite = { version = "0.43", features = ["bundled"] }
+
+librqbit = { version = "9.1.0", default-features = false, features = ["rust-tls"] }
+
+aes-gcm = { version = "0.11", features = ["zeroize"] }
+anyhow = "1"
+argon2 = "0.6"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["macros"] }
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+futures = "0.3"
+getrandom = "0.4"
+lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "builder", "hostname", "tokio1-rustls-tls"] }
+mime_guess = "2"
+parking_lot = "0.12"
+quick-xml = "0.43"
+regex = "1"
+reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls", "webpki-roots", "gzip"] }
+rpassword = "7"
+rust-embed = "8"
+rustix = { version = "1", features = ["fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net", "fs", "io-util"] }
+toml = "0.9"
+tower = { version = "0.5", features = ["util"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+url = "2"
+zeroize = { version = "1", features = ["serde"] }
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }

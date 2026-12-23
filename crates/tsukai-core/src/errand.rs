@@ -121,6 +121,15 @@ impl Errand {
         !self.words.trim().is_empty() || given(&self.pattern) || given(&self.uploader)
     }
 
+    /// Whether another rule finds the same.
+    pub fn looks_alike(&self, other: &Self) -> bool {
+        let seeding = other.seeding;
+        Self {
+            seeding,
+            ..self.clone()
+        } == *other
+    }
+
     pub fn fits_size(&self, size: u64) -> bool {
         self.min_size.is_none_or(|least| size >= least)
             && self.max_size.is_none_or(|most| size <= most)
@@ -242,22 +251,15 @@ pub struct Progress {
 }
 
 impl Progress {
-    /// Where an errand begins, or begins again once its rule has changed.
-    pub fn begin(errand: &Errand, before: Option<&Progress>) -> Self {
-        let places = errand.places.iter();
+    /// Where an errand begins, or begins again once it looks for something else.
+    pub fn begin(errand: &Errand) -> Self {
         let trails = errand.past.iter().flat_map(|span| {
-            let places = places.clone();
+            let places = errand.places.iter();
             places.map(|place| Trail::new(&place.feed, *span, false))
         });
-        let kept = |feed: &String| errand.places.iter().any(|place| place.feed == *feed);
         Self {
-            marks: before.map_or(BTreeMap::new(), |before| {
-                let marks = before.marks.iter().filter(|(feed, _)| kept(feed));
-                marks.map(|(feed, at)| (feed.clone(), *at)).collect()
-            }),
-            known: BTreeSet::new(),
             trails: trails.collect(),
-            told: false,
+            ..Self::default()
         }
     }
 

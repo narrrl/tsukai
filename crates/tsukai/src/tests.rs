@@ -2000,6 +2000,25 @@ mod watches {
         assert!(mails.iter().all(|event| event.kind != EventKind::Filed));
     }
 
+    #[tokio::test]
+    async fn a_changed_watch_does_not_take_what_came_out_before() {
+        let case = Case::new(Kind::Other);
+        let id = case.errand(&rule());
+        case.tool(101);
+        case.engine.release(102, "Oak Tools", &[("oak.bin", b"x")]);
+        case.watch().await;
+        let oak = Errand {
+            words: "oak".into(),
+            ..rule()
+        };
+        let store = &case.app.store;
+        assert!(store.update_errand(id, &oak, true, 103).unwrap());
+        case.engine
+            .release(104, "Oak Tools 2", &[("oak 2.bin", b"x")]);
+        case.watch().await;
+        assert_eq!(case.tools(), ["Harbor/elm 101.bin", "Harbor/oak 2.bin"]);
+    }
+
     /// The process dies at each point of a look back and of a download.
     #[tokio::test]
     async fn a_crash_loses_nothing_and_doubles_nothing() {

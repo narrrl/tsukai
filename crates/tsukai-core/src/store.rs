@@ -1195,34 +1195,31 @@ impl Store {
             params![
                 series_id,
                 serde_json::to_string(rule)?,
-                serde_json::to_string(&Progress::begin(rule, None))?,
+                serde_json::to_string(&Progress::begin(rule))?,
                 now
             ],
         )?;
         Ok(conn.last_insert_rowid())
     }
 
-    /// Change an errand. With another rule it looks back anew, and what waited
-    /// for an answer is found again if it still fits.
-    pub fn update_errand(&self, id: i64, rule: &Errand, enabled: bool) -> Result<bool> {
+    /// Change an errand. One that looks for something else begins anew: what is
+    /// out by now is no news to it, it looks back again, and what waited for an
+    /// answer is found once more if it still fits.
+    pub fn update_errand(&self, id: i64, rule: &Errand, enabled: bool, now: i64) -> Result<bool> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         let Some(known) = stored_errand(&tx, id)? else {
             return Ok(false);
         };
         tx.execute(
-            "UPDATE errands SET enabled = ?2 WHERE id = ?1",
-            params![id, enabled],
+            "UPDATE errands SET enabled = ?2, rule = ?3 WHERE id = ?1",
+            params![id, enabled, serde_json::to_string(rule)?],
         )?;
-        if known.rule != *rule {
-            let progress = Progress::begin(rule, Some(&known.progress));
+        if !known.rule.looks_alike(rule) {
+            let progress = Progress::begin(rule);
             tx.execute(
-                "UPDATE errands SET rule = ?2, progress = ?3 WHERE id = ?1",
-                params![
-                    id,
-                    serde_json::to_string(rule)?,
-                    serde_json::to_string(&progress)?
-                ],
+                "UPDATE errands SET created_at = ?2, progress = ?3 WHERE id = ?1",
+                params![id, now, serde_json::to_string(&progress)?],
             )?;
             tx.execute(
                 "DELETE FROM finds WHERE errand_id = ?1 AND state = 'found'",
@@ -1569,6 +1566,7 @@ fn event(row: &Row<'_>) -> rusqlite::Result<Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::seeding::SeedPolicy;
 
     fn library_file(uid: &str, item: &str) -> LibraryFile {
         LibraryFile {
@@ -1823,12 +1821,21 @@ mod tests {
             excluded: vec!["harbor b".into()],
             ..Errand::default()
         };
-        assert!(store.update_errand(id, &rule, true).unwrap());
+        assert!(store.update_errand(id, &rule, true, 9).unwrap());
+        assert_eq!(store.errand(id).unwrap().unwrap().created_at, 9);
         let late = [found(id, "d", false, FindState::Wanted)];
         assert!(!store.note_finds(&before, &late, 1).unwrap());
         let left = store.finds(id, FindState::Wanted).unwrap();
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].release, "a");
+        // How it is shared afterwards changes nothing about what is found.
+        let shared = Errand {
+            seeding: Some(SeedPolicy::None),
+            ..rule
+        };
+        assert!(store.update_errand(id, &shared, true, 20).unwrap());
+        let errand = store.errand(id).unwrap().unwrap();
+        assert_eq!((errand.created_at, errand.rule), (9, shared));
     }
 
     #[test]

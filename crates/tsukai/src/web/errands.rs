@@ -240,7 +240,11 @@ struct Update {
 
 async fn update(State(web): Shared, Path(id): Path<i64>, Json(body): Json<Update>) -> Answer<()> {
     let rule = check(body.rule)?;
-    if !web.app.store.update_errand(id, &rule, body.enabled)? {
+    if !web
+        .app
+        .store
+        .update_errand(id, &rule, body.enabled, now())?
+    {
         return Err(Failure::missing());
     }
     web.app.errands.wake();

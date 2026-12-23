@@ -69,5 +69,6 @@ hundred pages. When that is before the day you asked for, the watch says how
 far it came. More words or an uploader make a shorter list, which goes further
 back.
 
-A change of what a watch looks for makes it look back again. What you left out
-stays left out, and can be fetched from its list at any time.
+A watch that is changed to look for something else begins anew: it looks back
+again, and new is what comes out from then on. What you left out stays left out,
+and can be fetched from its list at any time.

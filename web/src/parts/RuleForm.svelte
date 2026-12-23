@@ -8,10 +8,12 @@
   import Say from './Say.svelte'
   import SeedingForm from './SeedingForm.svelte'
 
-  let { start, series, action, save }: {
+  let { start, series, action, bound = false, save }: {
     start: Rule
     series: number
     action: string
+    /** The series has volumes and no chapter beside them. */
+    bound?: boolean
     save: (rule: Rule) => Promise<void>
   } = $props()
 
@@ -44,6 +46,9 @@
     else if (next) verdicts = undefined
   }
 
+  /** Nobody can tell which chapters the volumes hold, so somebody has to say where to go on. */
+  // svelte-ignore state_referenced_locally
+  const asks = $derived(rule.kind === 'manga' && rule.unit === 'chapters' && (bound || start.unit === 'volumes'))
   const number = (text: string) => (text.trim() === '' ? null : Number(text))
   const taken = $derived((verdicts ?? []).filter((one) => !one.refused && !one.owned))
   const shown = $derived(all ? (verdicts ?? []) : taken)
@@ -109,7 +114,7 @@
     {:else}
       <label>
         <span>Follow by</span>
-        <select bind:value={rule.unit}><option value="chapters">Chapter</option><option value="volumes">Volume</option></select>
+        <select bind:value={rule.unit} onchange={() => (rule.from = null)}><option value="chapters">Chapter</option><option value="volumes">Volume</option></select>
       </label>
       {#if rule.unit === 'chapters'}
         <label>
@@ -123,7 +128,8 @@
         </label>
       {/if}
     {/if}
-    <label><span>First {rule.kind === 'anime' ? 'episode' : rule.unit === 'volumes' ? 'volume' : 'chapter'} to take</span><input type="number" min="0" value={rule.from ?? ''} oninput={(event) => (rule.from = number(event.currentTarget.value))} placeholder="Everything missing" /></label>
+    <label><span>First {rule.kind === 'anime' ? 'episode' : rule.unit === 'volumes' ? 'volume' : 'chapter'} to take</span><input type="number" min="0" required={asks} value={rule.from ?? ''} oninput={(event) => (rule.from = number(event.currentTarget.value))} placeholder={asks ? 'After your last volume' : 'Everything missing'} /></label>
+    {#if asks}<p class="soft small wide">You have volumes. Enter the first chapter that is in none of them, as this group numbers its chapters, or it comes twice.</p>{/if}
   </div>
   <details>
     <summary>Names, feeds and details</summary>

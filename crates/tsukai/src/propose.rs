@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use tsukai_core::edition::Edition;
-use tsukai_core::follow::Rule;
+use tsukai_core::follow::{Rule, Unit};
 use tsukai_core::release::{Item, Kind, Release, stated_seasons};
 use tsukai_core::store::{LibraryFile, Series};
 use tsukai_core::{layout, plan};
@@ -84,7 +84,7 @@ pub fn follow(series: &Series, files: &[LibraryFile], sources: &[Source]) -> Rul
         Some(group) => format!("{} {group}", titles[0]),
         None => titles[0].clone(),
     };
-    Rule {
+    let mut rule = Rule {
         kind: series.kind,
         height: usual(current.iter().filter_map(|file| file.height)),
         season: last.filter(|season| *season > 1 || foldered),
@@ -108,6 +108,20 @@ pub fn follow(series: &Series, files: &[LibraryFile], sources: &[Source]) -> Rul
         group,
         titles,
         ..Rule::default()
+    };
+    let items: Vec<Item> = files.iter().filter_map(|file| file.item.clone()).collect();
+    go_by_volume(&mut rule, &items);
+    rule
+}
+
+/// Go on by volume where a manga has nothing but volumes. Which chapters they
+/// hold nobody can tell, so following by chapter would bring those again.
+pub fn go_by_volume(rule: &mut Rule, items: &[Item]) {
+    let last = items.iter().filter_map(Item::volume).max();
+    let loose = items.iter().any(|item| matches!(item, Item::Chapter(_)));
+    if let (Kind::Manga, Some(last), false) = (rule.kind, last, loose) {
+        rule.unit = Unit::Volumes;
+        rule.from = Some(last + 1);
     }
 }
 

@@ -551,6 +551,7 @@ async fn a_volume_waits_for_an_answer_and_then_replaces_its_chapters() {
             ("Harbor 003 (Digital) (Oak).cbz", &page),
         ],
     );
+    case.run().await;
     let volume = comic(&["Harbor - c001 - p001.jpg", "Harbor - c002 - p020.jpg"]);
     case.engine.release(
         2,
@@ -577,6 +578,148 @@ async fn a_volume_waits_for_an_answer_and_then_replaces_its_chapters() {
         ]
     );
     assert_eq!(case.drive.trashed().len(), 2);
+}
+
+#[tokio::test]
+async fn chapters_of_another_length_are_not_the_ones_in_a_volume() {
+    let mut case = Case::new(Kind::Manga);
+    case.follow(Rule {
+        volumes: VolumePolicy::Replace,
+        ..manga()
+    });
+    let pages = |chapter: u32, count: u32| -> Vec<String> {
+        (0..count)
+            .map(|page| format!("Harbor - c{chapter:03} - p{page:03}.jpg"))
+            .collect()
+    };
+    let book = |names: Vec<String>| comic(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    let (one, two) = (book(pages(1, 20)), book(pages(2, 40)));
+    case.engine.release(
+        1,
+        "Harbor 001-002 (Digital) (Oak)",
+        &[
+            ("Harbor 001 (Digital) (Oak).cbz", &one),
+            ("Harbor 002 (Digital) (Oak).cbz", &two),
+        ],
+    );
+    case.run().await;
+    // The second chapter in the volume is half as long as the one here.
+    let volume = book([pages(1, 21), pages(2, 20)].concat());
+    case.engine.release(
+        2,
+        "Harbor v01 (Digital) (Oak)",
+        &[("Harbor v01 (Digital) (Oak).cbz", &volume)],
+    );
+    case.run().await;
+    case.restart();
+    case.run().await;
+    assert!(case.drive.trashed().is_empty());
+    assert_eq!(case.drive.uploads(), 3);
+    let open = case.app.store.open_decisions().unwrap();
+    assert_eq!(open.len(), 1);
+    watch::decide(&case.app, open[0].id, "replace")
+        .await
+        .unwrap();
+    assert_eq!(case.drive.trashed().len(), 2);
+    assert!(case.app.store.open_decisions().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn chapters_that_are_in_a_volume_are_not_fetched_again() {
+    let case = Case::new(Kind::Manga);
+    let page = comic(&["001.jpg"]);
+    let release = |number: u32, title: &str, names: &[&str]| {
+        let files: Vec<(&str, &[u8])> = names.iter().map(|name| (*name, &page[..])).collect();
+        case.engine.release(number as _, title, &files);
+    };
+    case.follow(manga());
+    release(
+        1,
+        "Harbor v01-02 (Digital) (Oak)",
+        &[
+            "Harbor v01 (Digital) (Oak).cbz",
+            "Harbor v02 (Digital) (Oak).cbz",
+        ],
+    );
+    // Nothing is there that a volume could replace, so nobody is asked.
+    case.run().await;
+    assert_eq!(case.drive.uploads(), 2);
+    assert!(case.app.store.open_decisions().unwrap().is_empty());
+    release(
+        2,
+        "Harbor v01 + 008-012 (Digital) (Oak)",
+        &[
+            "Harbor v01 (Digital) (Oak).cbz",
+            "Harbor 008 (Digital) (Oak).cbz",
+            "Harbor 012 (Digital) (Oak).cbz",
+        ],
+    );
+    case.run().await;
+    assert_eq!(case.drive.uploads(), 2);
+    // Only a person can tell where the volumes end.
+    let open = case.app.store.open_decisions().unwrap();
+    assert_eq!(open.len(), 1);
+    assert!(
+        watch::decide(&case.app, open[0].id, "replace")
+            .await
+            .is_err()
+    );
+    watch::decide(&case.app, open[0].id, "12").await.unwrap();
+    case.run().await;
+    assert_eq!(case.drive.uploads(), 3);
+    assert!(case.app.store.open_decisions().unwrap().is_empty());
+    release(
+        3,
+        "Harbor v01-02 + 013-014 (Digital) (Oak)",
+        &[
+            "Harbor v02 (Digital) (Oak).cbz",
+            "Harbor 013 (Digital) (Oak).cbz",
+            "Harbor 014 (Digital) (Oak).cbz",
+        ],
+    );
+    case.run().await;
+    assert_eq!(case.drive.uploads(), 5);
+}
+
+#[tokio::test]
+async fn one_release_is_one_question_which_goes_with_its_follow() {
+    let case = Case::new(Kind::Manga);
+    let follow = case.follow(Rule {
+        volumes: VolumePolicy::Ask,
+        ..manga()
+    });
+    let page = comic(&["001.jpg"]);
+    case.engine.release(
+        1,
+        "Harbor 030 (Digital) (Oak)",
+        &[("Harbor 030 (Digital) (Oak).cbz", &page)],
+    );
+    case.run().await;
+    case.engine.release(
+        2,
+        "Harbor (Digital) (Oak)",
+        &[
+            ("Harbor v01 (Digital) (Oak).cbz", &page),
+            ("Harbor v02 (Digital) (Oak).cbz", &page),
+            ("Harbor v03 (Digital) (Oak).cbz", &page),
+        ],
+    );
+    case.run().await;
+    case.run().await;
+    assert_eq!(case.app.store.open_decisions().unwrap().len(), 1);
+    assert_eq!(case.events(EventKind::Question).len(), 1);
+
+    let by_volume = Rule {
+        unit: tsukai_core::follow::Unit::Volumes,
+        ..case.app.store.follow(follow).unwrap().unwrap().rule
+    };
+    case.app
+        .store
+        .update_follow(follow, &by_volume, true)
+        .unwrap();
+    case.run().await;
+    assert!(case.app.store.open_decisions().unwrap().is_empty());
+    assert_eq!(case.drive.uploads(), 4);
 }
 
 #[tokio::test]

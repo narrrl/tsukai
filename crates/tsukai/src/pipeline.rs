@@ -428,7 +428,34 @@ fn place(job: &Job, file: &JobFile, series: &Series) -> Option<Place> {
     })
 }
 
-/// Move the chapters a volume covers to Drive's trash.
+/// Move files to Drive's trash and out of the library.
+pub async fn discard(app: &App, uids: &[String]) -> Result<()> {
+    if uids.is_empty() {
+        return Ok(());
+    }
+    app.drive.trash(uids).await?;
+    for uid in uids {
+        app.store.forget_file(uid)?;
+    }
+    Ok(())
+}
+
+/// How many pages a chapter in Drive has, or nothing when it cannot be read.
+async fn pages_of(app: &App, file: &LibraryFile) -> Option<usize> {
+    // The directory of an archive is at its end, and far shorter than this.
+    const END: u64 = 1 << 20;
+    let start = file.size.saturating_sub(END);
+    let read = app.drive.read(&file.uid, start, END).await;
+    let bytes = read
+        .inspect_err(|e| tracing::warn!("could not look into {}: {e:#}", file.name))
+        .ok()?;
+    let book = chapters::inspect_end(file.size, bytes).ok()?;
+    Some(book.pages)
+}
+
+/// Move the chapters a volume covers to Drive's trash. Its page names say which
+/// ones, but some groups number volumes and chapters differently. So the page
+/// counts have to agree as well, or the owner decides.
 async fn retire(
     app: &App,
     series: &Series,
@@ -436,6 +463,12 @@ async fn retire(
     book: &chapters::Book,
     shelved: &[LibraryFile],
 ) -> Result<()> {
+    let any_loose = shelved
+        .iter()
+        .any(|old| matches!(old.item, Some(Item::Chapter(_))));
+    if !any_loose {
+        return Ok(());
+    }
     if book.chapters.is_empty() {
         app.tell(
             EventKind::Info,
@@ -448,20 +481,50 @@ async fn retire(
         );
         return Ok(());
     }
-    let covered: Vec<String> = shelved
+    let covered: Vec<(&LibraryFile, usize)> = shelved
         .iter()
-        .filter(|old| {
-            matches!(&old.item, Some(Item::Chapter(number)) if book.chapters.contains(number))
+        .filter_map(|old| match &old.item {
+            Some(Item::Chapter(number)) => Some((old, *book.chapters.get(number)?)),
+            _ => None,
         })
-        .map(|old| old.uid.clone())
         .collect();
     if covered.is_empty() {
         return Ok(());
     }
-    app.drive.trash(&covered).await?;
-    for uid in &covered {
-        app.store.forget_file(uid)?;
+    let mut agree = true;
+    for (old, pages) in &covered {
+        let alone = pages_of(app, old).await;
+        agree &= alone.is_some_and(|alone| chapters::same_length(*pages, alone));
     }
+    if !agree {
+        let listed: Vec<_> = covered
+            .iter()
+            .map(|(old, _)| serde_json::json!({ "uid": old.uid, "item": old.item }))
+            .collect();
+        let question = serde_json::json!({
+            "volume": volume,
+            "title": format!("{} {}", series.title, spoken(volume)),
+            "chapters": listed,
+        });
+        let subject = format!("{volume} chapters");
+        if app.store.ask(series.id, &subject, &question, now())? {
+            app.tell(
+                EventKind::Question,
+                Some(series.id),
+                &format!(
+                    "{} {} says it covers {} of your chapters, but they are not as long. \
+                     They may be others with the same numbers, so they were left alone. \
+                     Should they go to the trash?",
+                    series.title,
+                    spoken(volume),
+                    covered.len()
+                ),
+            );
+        }
+        return Ok(());
+    }
+    let uids: Vec<String> = covered.iter().map(|(old, _)| old.uid.clone()).collect();
+    discard(app, &uids).await?;
     app.tell(
         EventKind::Info,
         Some(series.id),

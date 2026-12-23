@@ -51,6 +51,8 @@
     return [...counts].sort((a, b) => b[1] - a[1])[0]?.[0] ?? null
   })
 
+  /** Whether it has volumes and no chapter beside them. */
+  const bound = $derived(!!page?.files.some((file) => file.item?.startsWith('v')) && !page.files.some((file) => file.item?.startsWith('c')))
   const propose = () => task.run(async () => {
     editing = { rule: await get<Rule>(`/series/${id}/proposal`) }
   })
@@ -190,7 +192,7 @@
   {/each}
   {#if editing}
     <section class="card">
-      {#key editing}<RuleForm start={editing.rule} series={id} action={editing.follow ? 'Save' : 'Follow'} {save} />{/key}
+      {#key editing}<RuleForm start={editing.rule} series={id} {bound} action={editing.follow ? 'Save' : 'Follow'} {save} />{/key}
       <button class="link small" onclick={() => (editing = undefined)}>Close</button>
     </section>
   {:else}

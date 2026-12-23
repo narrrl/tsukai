@@ -226,6 +226,11 @@ impl Drive for Account {
         Ok(uid.to_string())
     }
 
+    async fn read(&self, uid: &str, offset: u64, length: u64) -> Result<Vec<u8>> {
+        let client = self.drive(false).await?;
+        self.judge(client.download_range(&parse(uid)?, offset, length).await)
+    }
+
     async fn upload(&self, parent: &str, name: &str, from: &Path) -> Result<String> {
         let client = self.drive(false).await?;
         let parent = parse(parent)?;

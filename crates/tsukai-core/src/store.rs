@@ -1082,6 +1082,24 @@ impl Store {
         )
     }
 
+    /// Everything a series was asked about, answered or not.
+    pub fn asked(&self, series_id: i64) -> Result<Vec<Decision>> {
+        self.all(
+            "SELECT * FROM decisions WHERE series_id = ?1 ORDER BY id",
+            [series_id],
+            decision,
+        )
+    }
+
+    /// Take a question back, so that it may be asked again.
+    pub fn forget_question(&self, id: i64) -> Result<()> {
+        self.run(
+            "DELETE FROM decisions WHERE id = ?1 AND answer IS NULL",
+            [id],
+        )?;
+        Ok(())
+    }
+
     pub fn decision(&self, id: i64) -> Result<Option<Decision>> {
         self.one(
             "SELECT * FROM decisions WHERE id = ?1 AND answer IS NULL",

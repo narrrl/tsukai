@@ -5,16 +5,16 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{Context, Result, bail};
 use parking_lot::Mutex;
 use serde::Serialize;
-use tsukai_core::follow::{Match, Rule};
+use tsukai_core::follow::{Match, Rule, Unit, VolumePolicy};
 use tsukai_core::numbers::Numbers;
 use tsukai_core::pack::Season;
 use tsukai_core::plan::{self, Library, Pick, Plan, TorrentFile};
 use tsukai_core::release::{Item, Kind, Release, version};
-use tsukai_core::store::{EventKind, FileState, Follow, JobFile, Meta};
+use tsukai_core::store::{Decision, EventKind, FileState, Follow, JobFile, Meta};
 use tsukai_engine::{FeedEntry, TorrentInfo};
 
 use crate::app::{App, now};
-use crate::propose;
+use crate::{pipeline, propose};
 
 /// Give up on a torrent whose file list cannot be had after this many polls.
 const LOOKS: u32 = 5;
@@ -78,6 +78,7 @@ fn key(entry: &FeedEntry) -> &str {
 /// Read the feeds that are due and queue what is wanted.
 pub async fn poll(app: &App) -> Result<()> {
     let _reading = app.feeds.reading.lock().await;
+    settle_questions(app)?;
     let every = i64::from(app.settings()?.poll_minutes) * 60;
     let follows: Vec<Follow> = app
         .store
@@ -317,29 +318,152 @@ fn take(
             &entry.title,
             info,
             &plan.picks,
-            follow.rule.volumes == tsukai_core::follow::VolumePolicy::Replace,
+            follow.rule.volumes == VolumePolicy::Replace,
         )?;
     }
-    for volume in plan.volumes {
-        let question = serde_json::json!({
-            "volume": volume.item,
-            "title": entry.title,
-            "source": entry.source,
-            "index": volume.index,
-            "follow": follow.id,
-        });
-        let new = app
-            .store
-            .ask(follow.series_id, &volume.item.to_string(), &question, now())?;
-        if new {
-            app.tell(
-                EventKind::Question,
-                Some(follow.series_id),
-                &format!(
-                    "{} is out. Should it replace the chapters it covers?",
-                    entry.title
-                ),
-            );
+    let asked: HashSet<String> = app
+        .store
+        .asked(follow.series_id)?
+        .iter()
+        .flat_map(|known| {
+            let volumes = volumes_of(&known.question).into_iter();
+            volumes
+                .map(|(volume, _)| volume.to_string())
+                .chain([known.subject.clone()])
+        })
+        .collect();
+    let new: Vec<&Pick> = plan
+        .volumes
+        .iter()
+        .filter(|volume| !asked.contains(&volume.item.to_string()))
+        .collect();
+    if let (Some(low), Some(high)) = (plan.unsure.first(), plan.unsure.last()) {
+        ask_where_to_go_on(app, follow, entry, low, high)?;
+    }
+    let Some(first) = new.first() else {
+        return Ok(());
+    };
+    let volumes: Vec<_> = new
+        .iter()
+        .map(|volume| serde_json::json!({ "volume": volume.item, "index": volume.index }))
+        .collect();
+    let question = serde_json::json!({
+        "volumes": volumes,
+        "title": entry.title,
+        "source": entry.source,
+        "follow": follow.id,
+    });
+    let subject = first.item.to_string();
+    if app
+        .store
+        .ask(follow.series_id, &subject, &question, now())?
+    {
+        let text = match new.len() {
+            1 => "Should it replace the chapters it covers?".to_owned(),
+            many => format!("Should its {many} volumes replace the chapters they cover?"),
+        };
+        app.tell(
+            EventKind::Question,
+            Some(follow.series_id),
+            &format!("{} is out. {text}", entry.title),
+        );
+    }
+    Ok(())
+}
+
+/// Volumes are here and chapters are out, and nobody can tell which of them
+/// the volumes hold.
+fn ask_where_to_go_on(
+    app: &App,
+    follow: &Follow,
+    entry: &FeedEntry,
+    low: &Item,
+    high: &Item,
+) -> Result<()> {
+    let title = app
+        .store
+        .series(follow.series_id)?
+        .map_or_else(|| entry.title.clone(), |series| series.title);
+    let question = serde_json::json!({
+        "title": title,
+        "release": entry.title,
+        "low": low,
+        "high": high,
+        "follow": follow.id,
+        "first": true,
+    });
+    if app
+        .store
+        .ask(follow.series_id, "first chapter", &question, now())?
+    {
+        app.tell(
+            EventKind::Question,
+            Some(follow.series_id),
+            &format!(
+                "{title}: which chapter comes after your volumes? Single chapters are out as well, \
+                 and none are taken until you say so, because your volumes may hold them."
+            ),
+        );
+    }
+    Ok(())
+}
+
+/// The volumes a question is about, and their places in the torrent.
+fn volumes_of(question: &serde_json::Value) -> Vec<(Item, usize)> {
+    let one = |of: &serde_json::Value| {
+        let volume = of["volume"].as_str()?.parse().ok()?;
+        Some((volume, of["index"].as_u64()? as usize))
+    };
+    match question["volumes"].as_array() {
+        Some(volumes) => volumes.iter().filter_map(one).collect(),
+        // How it was kept when each volume was a question of its own.
+        None => one(question).into_iter().collect(),
+    }
+}
+
+/// The chapters a question is about, by the ids of their files.
+fn chapters_of(question: &serde_json::Value) -> Option<Vec<String>> {
+    let chapters = question["chapters"].as_array()?.iter();
+    Some(
+        chapters
+            .filter_map(|own| Some(own["uid"].as_str()?.to_owned()))
+            .collect(),
+    )
+}
+
+/// Take back what need not be answered any more: the follow is gone or decides
+/// it by itself now, or the files came or went another way.
+pub fn settle_questions(app: &App) -> Result<()> {
+    let follows = app.store.follows()?;
+    for open in app.store.open_decisions()? {
+        let stands = match chapters_of(&open.question) {
+            Some(uids) => {
+                let files = app.store.files(open.series_id)?;
+                files.iter().any(|file| uids.contains(&file.uid))
+            }
+            None if open.question["first"] == true => {
+                let library = app.store.library(open.series_id)?;
+                let loose = library.keys().any(|own| matches!(own, Item::Chapter(_)));
+                !loose
+                    && follows.iter().any(|follow| {
+                        Some(follow.id) == open.question["follow"].as_i64()
+                            && follow.rule.unit == Unit::Chapters
+                            && follow.rule.from.is_none()
+                    })
+            }
+            None => {
+                let asks = follows.iter().any(|follow| {
+                    Some(follow.id) == open.question["follow"].as_i64()
+                        && follow.rule.unit == Unit::Chapters
+                        && follow.rule.volumes == VolumePolicy::Ask
+                });
+                let library = app.store.library(open.series_id)?;
+                let volumes = volumes_of(&open.question);
+                asks && volumes.iter().any(|(own, _)| !library.contains_key(own))
+            }
+        };
+        if !stands {
+            app.store.forget_question(open.id)?;
         }
     }
     Ok(())
@@ -394,16 +518,50 @@ pub fn queue(
     Ok(queued)
 }
 
+/// Take chapters from the one that was named, or volumes only.
+fn go_on_from(app: &App, decision: &Decision, answer: &str) -> Result<()> {
+    let id = decision.question["follow"].as_i64();
+    let follow = id.map(|id| app.store.follow(id)).transpose()?.flatten();
+    let mut follow = follow.context("the follow this came from is gone")?;
+    match answer {
+        "volumes" => follow.rule.unit = Unit::Volumes,
+        number => {
+            let from = number.parse().ok().context("the answer is a chapter")?;
+            follow.rule.from = Some(from);
+        }
+    }
+    app.store.answer(decision.id, answer)?;
+    // What was left out until now is looked at again.
+    app.store
+        .update_follow(follow.id, &follow.rule, follow.enabled)?;
+    app.feeds.wake();
+    app.feeds.due.notify_one();
+    Ok(())
+}
+
 /// The answers a question about a volume takes.
 pub async fn decide(app: &App, id: i64, answer: &str) -> Result<()> {
-    if !["replace", "keep", "ignore"].contains(&answer) {
-        bail!("the answer is replace, keep or ignore");
-    }
     let decision = app
         .store
         .decision(id)?
         .context("this has been answered already")?;
-    if answer != "ignore" {
+    if decision.question["first"] == true {
+        return go_on_from(app, &decision, answer);
+    }
+    if !["replace", "keep", "ignore"].contains(&answer) {
+        bail!("the answer is replace, keep or ignore");
+    }
+    if let Some(uids) = chapters_of(&decision.question) {
+        if answer == "replace" {
+            let files = app.store.files(decision.series_id)?;
+            let still: Vec<String> = files
+                .into_iter()
+                .map(|file| file.uid)
+                .filter(|uid| uids.contains(uid))
+                .collect();
+            pipeline::discard(app, &still).await?;
+        }
+    } else if answer != "ignore" {
         let text = |key: &str| {
             decision.question[key]
                 .as_str()
@@ -417,14 +575,17 @@ pub async fn decide(app: &App, id: i64, answer: &str) -> Result<()> {
             None => bail!("the follow this came from is gone"),
         };
         let info = app.engine.inspect(&source).await?;
-        let index = decision.question["index"].as_u64().unwrap_or_default() as usize;
-        let item: Item = text("volume").parse()?;
-        let pick = Pick {
-            index,
-            item,
-            version: version(&title, rule.kind),
-            corrects: false,
-        };
+        let library = app.store.library(decision.series_id)?;
+        let picks: Vec<Pick> = volumes_of(&decision.question)
+            .into_iter()
+            .filter(|(item, _)| !library.contains_key(item))
+            .map(|(item, index)| Pick {
+                index,
+                item,
+                version: version(&title, rule.kind),
+                corrects: false,
+            })
+            .collect();
         let replace = answer == "replace";
         queue(
             app,
@@ -434,7 +595,7 @@ pub async fn decide(app: &App, id: i64, answer: &str) -> Result<()> {
             &source,
             &title,
             &info,
-            &[pick],
+            &picks,
             replace,
         )?;
     }

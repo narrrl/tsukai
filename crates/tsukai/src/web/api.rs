@@ -559,6 +559,9 @@ async fn proposal(State(web): Shared, Path(id): Path<i64>) -> Answer<Rule> {
     let series = series(&web, id)?;
     let sources = web.app.settings()?.sources;
     let mut rule = propose::follow(&series, &web.app.store.files(id)?, &sources);
+    // What is still on its way counts as well.
+    let items: Vec<Item> = web.app.store.library(id)?.into_keys().collect();
+    propose::go_by_volume(&mut rule, &items);
     if !rule.feeds.is_empty()
         && let Err(e) = discover::settle_feeds(&web.app, &mut rule).await
     {
@@ -616,12 +619,14 @@ async fn update_follow(
     if !web.app.store.update_follow(id, &body.rule, body.enabled)? {
         return Err(Failure::missing());
     }
+    watch::settle_questions(&web.app)?;
     web.app.feeds.wake();
     Ok(Json(()))
 }
 
 async fn remove_follow(State(web): Shared, Path(id): Path<i64>) -> Answer<()> {
     web.app.store.remove_follow(id)?;
+    watch::settle_questions(&web.app)?;
     Ok(Json(()))
 }
 

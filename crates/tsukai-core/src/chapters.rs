@@ -4,8 +4,8 @@
 //! Tsukai is the same chapter in the reader. Keep the two in step.
 
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
-use std::io::{Read, Seek};
+use std::collections::BTreeMap;
+use std::io::{Read, Seek, SeekFrom};
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -123,18 +123,81 @@ pub struct Book {
     pub pages: usize,
     /// Images in a format it does not, such as JPEG XL and AVIF.
     pub unreadable: usize,
-    /// Chapters its page names mention. This is how a volume says which
-    /// chapters it covers; many do not say.
-    pub chapters: BTreeSet<String>,
+    /// Chapters its page names mention, and how many pages each has. This is
+    /// how a volume says which chapters it covers; many do not say.
+    pub chapters: BTreeMap<String, usize>,
+}
+
+/// Whether a chapter of a volume can be the one that came by itself, going by
+/// how many pages they have. Some groups number the two differently, so the
+/// same number alone may mean another chapter. A volume adds a cover, an extra
+/// page or an advertisement here and there.
+pub fn same_length(in_volume: usize, alone: usize) -> bool {
+    in_volume.abs_diff(alone) <= (alone * 3 / 20).max(3)
+}
+
+/// The end of a file, for an archive whose directory is all that matters.
+struct Tail {
+    size: u64,
+    bytes: Vec<u8>,
+    at: u64,
+}
+
+impl Read for Tail {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let start = self.size.saturating_sub(self.bytes.len() as u64);
+        // What is not at hand reads as nothing, which no part of a directory
+        // is: a directory that begins there is refused.
+        if self.at < start {
+            let count = usize::try_from(start - self.at)
+                .unwrap_or(usize::MAX)
+                .min(buffer.len());
+            buffer[..count].fill(0);
+            self.at += count as u64;
+            return Ok(count);
+        }
+        let from = self.at - start;
+        let rest = self.bytes.get(from as usize..).unwrap_or_default();
+        let count = rest.len().min(buffer.len());
+        buffer[..count].copy_from_slice(&rest[..count]);
+        self.at += count as u64;
+        Ok(count)
+    }
+}
+
+impl Seek for Tail {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        let at = match to {
+            SeekFrom::Start(at) => Some(at),
+            SeekFrom::End(by) => self.size.checked_add_signed(by),
+            SeekFrom::Current(by) => self.at.checked_add_signed(by),
+        };
+        self.at = at.ok_or(std::io::ErrorKind::InvalidInput)?;
+        Ok(self.at)
+    }
 }
 
 /// Read an archive's directory, without unpacking anything.
 pub fn inspect(reader: impl Read + Seek) -> Result<Book, zip::result::ZipError> {
-    let archive = zip::ZipArchive::new(reader)?;
+    book(zip::ZipArchive::new(reader)?)
+}
+
+/// The same from the last `bytes` of an archive that is `size` long.
+pub fn inspect_end(size: u64, bytes: Vec<u8>) -> Result<Book, zip::result::ZipError> {
+    // Not left to find out for itself where the archive starts: the reader
+    // would look for its first file, which is not in the part at hand.
+    let config = zip::read::Config {
+        archive_offset: zip::read::ArchiveOffset::Known(0),
+    };
+    let end = Tail { size, bytes, at: 0 };
+    book(zip::ZipArchive::with_config(config, end)?)
+}
+
+fn book(archive: zip::ZipArchive<impl Read + Seek>) -> Result<Book, zip::result::ZipError> {
     let mut book = Book {
         pages: 0,
         unreadable: 0,
-        chapters: BTreeSet::new(),
+        chapters: BTreeMap::new(),
     };
     for name in archive.file_names() {
         let name = name?;
@@ -147,7 +210,9 @@ pub fn inspect(reader: impl Read + Seek) -> Result<Book, zip::result::ZipError> 
         match ext.to_ascii_lowercase().as_str() {
             "png" | "jpg" | "jpeg" | "webp" => {
                 book.pages += 1;
-                book.chapters.extend(token(&CHAPTER, stem));
+                if let Some(chapter) = token(&CHAPTER, stem) {
+                    *book.chapters.entry(chapter).or_default() += 1;
+                }
             }
             "jxl" | "avif" | "heic" | "heif" => book.unreadable += 1,
             _ => {}
@@ -231,10 +296,32 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!((book.pages, book.unreadable), (2, 0));
-        assert_eq!(book.chapters.into_iter().collect::<Vec<_>>(), ["1", "2"]);
+        assert_eq!(book.chapters.into_keys().collect::<Vec<_>>(), ["1", "2"]);
 
         let modern = inspect(archive(&["p1.jxl", "p2.avif"])).unwrap();
         assert_eq!((modern.pages, modern.unreadable), (0, 2));
         assert!(inspect(Cursor::new(b"not a zip".to_vec())).is_err());
+    }
+
+    #[test]
+    fn the_end_of_an_archive_tells_its_pages() {
+        let whole = archive(&["a/001.jpg", "a/002.jpg", "a/003.png"]).into_inner();
+        let size = whole.len() as u64;
+        // Its directory and a little more, without the first page.
+        let end = whole[60..].to_vec();
+        assert_eq!(inspect_end(size, end).unwrap().pages, 3);
+        let too_short = whole[whole.len() - 30..].to_vec();
+        assert!(inspect_end(size, too_short).is_err());
+        assert!(inspect_end(size, Vec::new()).is_err());
+    }
+
+    #[test]
+    fn a_chapter_in_a_volume_is_about_as_long_as_alone() {
+        for (in_volume, alone) in [(47, 41), (42, 42), (22, 21), (44, 41), (21, 19)] {
+            assert!(same_length(in_volume, alone), "{in_volume} {alone}");
+        }
+        for (in_volume, alone) in [(24, 44), (27, 52), (22, 72), (19, 24)] {
+            assert!(!same_length(in_volume, alone), "{in_volume} {alone}");
+        }
     }
 }

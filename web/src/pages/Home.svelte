@@ -3,6 +3,7 @@
   import { bytes, item, when } from '../lib/format'
   import { live, Task } from '../lib/task.svelte'
   import type { Home, Job, Torrent } from '../lib/types'
+  import Question from '../parts/Question.svelte'
   import Say from '../parts/Say.svelte'
 
   let home = $state<Home>()
@@ -35,7 +36,6 @@
   )
 
   const poll = new Task()
-  const decide = new Task()
 
   const troubles = $derived.by(() => {
     if (!home) return []
@@ -76,19 +76,7 @@
   {/if}
 
   {#each home.decisions as decision (decision.id)}
-    <section class="card">
-      <p class="name"><strong>{decision.question.title}</strong> is out.</p>
-      <p>Replacing moves the chapters {item(decision.question.volume).toLowerCase()} covers to Drive’s trash, once the volume is in Drive.</p>
-      <div class="row">
-        {#each [['replace', 'Replace chapters'], ['keep', 'Keep both'], ['ignore', 'Ignore volume']] as [answer, name] (answer)}
-          <button
-            disabled={decide.busy}
-            onclick={() => decide.run(async () => { await post(`/decisions/${decision.id}`, { answer }); await load() })}
-          >{name}</button>
-        {/each}
-        <Say task={decide} />
-      </div>
-    </section>
+    <Question {decision} answered={load} />
   {/each}
 
   {#if active.length}

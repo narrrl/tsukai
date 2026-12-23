@@ -283,7 +283,17 @@ export interface Root {
 export interface Decision {
   id: number
   series_id: number
-  question: { volume: string; title: string }
+  question: {
+    title: string
+    volume?: string
+    volumes?: { volume: string }[]
+    /** Which chapter comes after the volumes, with the ones a release has. */
+    first?: boolean
+    low?: string
+    high?: string
+    /** Chapters that may be others than the ones in the volume. */
+    chapters?: { uid: string; item: string }[]
+  }
 }
 
 export interface Home {

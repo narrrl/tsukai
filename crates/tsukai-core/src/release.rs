@@ -47,6 +47,16 @@ pub enum Item {
     Extra(String),
 }
 
+impl Item {
+    /// The number of a volume, when it is one.
+    pub fn volume(&self) -> Option<u32> {
+        match self {
+            Self::Volume(number) => Some(*number),
+            _ => None,
+        }
+    }
+}
+
 impl fmt::Display for Item {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

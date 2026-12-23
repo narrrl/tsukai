@@ -69,6 +69,8 @@ pub trait Drive: Send + Sync {
     /// What a folder holds, without the trash and without unfinished uploads.
     async fn children(&self, folder: &str) -> Result<Vec<Entry>>;
     async fn create_folder(&self, parent: &str, name: &str) -> Result<String>;
+    /// Part of a file. Nothing is read past its end.
+    async fn read(&self, uid: &str, offset: u64, length: u64) -> Result<Vec<u8>>;
     /// Upload a new file. Returns once Drive has all of it.
     async fn upload(&self, parent: &str, name: &str, from: &Path) -> Result<String>;
     /// Upload a new revision, which keeps the file's id.

@@ -59,6 +59,9 @@ pub struct Plan {
     pub picks: Vec<Pick>,
     /// Volumes of a series followed by chapter, waiting for a decision.
     pub volumes: Vec<Pick>,
+    /// Chapters left out because the volumes that are here may hold them, and
+    /// nothing tells where those end.
+    pub unsure: Vec<Item>,
 }
 
 impl Plan {
@@ -80,6 +83,8 @@ pub fn select(rule: &Rule, title: &str, files: &[TorrentFile], owned: &Library) 
         Kind::Anime => positions::read(files),
         Kind::Manga => HashMap::new(),
     };
+    // The last volume of this release, whether it is wanted or not.
+    let mut ends_with = None;
     for file in files {
         let placed = placed.get(&file.index);
         // Its other seasons number from one as well.
@@ -93,6 +98,9 @@ pub fn select(rule: &Rule, title: &str, files: &[TorrentFile], owned: &Library) 
         let Some(item) = rule.identify_placed(&file.path, title, number) else {
             continue;
         };
+        if let Item::Volume(number) = item {
+            ends_with = ends_with.max(Some(number));
+        }
         let version = version(file.name(), rule.kind).max(title_version);
         let corrects = match owned.get(&item) {
             None => false,
@@ -123,19 +131,60 @@ pub fn select(rule: &Rule, title: &str, files: &[TorrentFile], owned: &Library) 
         best.remove(&Item::Film);
     }
 
+    let shelf = Shelf::of(owned);
     let mut plan = Plan::default();
     for (item, pick) in best {
         match (rule.kind, rule.unit, &item) {
             (Kind::Manga, Unit::Chapters, Item::Volume(_)) => match rule.volumes {
                 VolumePolicy::Ignore => {}
-                VolumePolicy::Ask => plan.volumes.push(pick),
-                VolumePolicy::Replace | VolumePolicy::KeepBoth => plan.picks.push(pick),
+                VolumePolicy::Ask if shelf.first_chapter.is_some() => plan.volumes.push(pick),
+                // Without chapters there is nothing it could replace.
+                VolumePolicy::Ask | VolumePolicy::Replace | VolumePolicy::KeepBoth => {
+                    plan.picks.push(pick);
+                }
             },
+            (Kind::Manga, Unit::Chapters, Item::Chapter(number))
+                if rule.from.is_none() && shelf.may_cover(number, ends_with) =>
+            {
+                if shelf.first_chapter.is_none() {
+                    plan.unsure.push(item);
+                }
+            }
             (Kind::Manga, Unit::Volumes, Item::Chapter(_)) => {}
             _ => plan.picks.push(pick),
         }
     }
     plan
+}
+
+/// What a library has of a manga, as far as it tells which chapters are in
+/// the volumes.
+struct Shelf {
+    last_volume: Option<u32>,
+    first_chapter: Option<f64>,
+}
+
+impl Shelf {
+    fn of(owned: &Library) -> Self {
+        let chapters = owned.keys().filter_map(|item| match item {
+            Item::Chapter(number) => number.parse().ok(),
+            _ => None,
+        });
+        Self {
+            last_volume: owned.keys().filter_map(Item::volume).max(),
+            first_chapter: chapters.min_by(f64::total_cmp),
+        }
+    }
+
+    /// Whether a chapter may be in a volume that is here already. A release
+    /// with both starts its chapters where its own volumes end, so one that
+    /// ends with an earlier volume repeats what a later one has.
+    fn may_cover(&self, chapter: &str, release_ends_with: Option<u32>) -> bool {
+        release_ends_with < self.last_volume
+            && self
+                .first_chapter
+                .is_none_or(|first| chapter.parse::<f64>().is_ok_and(|number| number < first))
+    }
 }
 
 /// Whether numbered videos that state no season go by more than one name.
@@ -275,8 +324,11 @@ mod tests {
         let title = "Glass Harbor v02 (2026) (Digital) (Oak)";
         let listing = files(&["Glass Harbor v02 (2026) (Digital) (Oak).cbz"]);
         let mut rule = manga();
-        let plan = select(&rule, title, &listing, &Library::new());
+        let plan = select(&rule, title, &listing, &have(&[("c1", 1)]));
         assert_eq!((plan.picks.len(), plan.volumes.len()), (0, 1));
+        // There is nothing to decide when it replaces nothing.
+        let plan = select(&rule, title, &listing, &Library::new());
+        assert_eq!((plan.picks.len(), plan.volumes.len()), (1, 0));
         rule.volumes = VolumePolicy::Replace;
         assert_eq!(
             select(&rule, title, &listing, &Library::new()).picks.len(),

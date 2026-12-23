@@ -175,6 +175,14 @@ impl Drive for FakeDrive {
             .add(parent, name, true, Vec::new())
     }
 
+    async fn read(&self, uid: &str, offset: u64, length: u64) -> Result<Vec<u8>> {
+        let mut state = self.enter("read")?;
+        let body = &state.get(uid)?.1;
+        let start = body.len().min(offset as usize);
+        let end = body.len().min(start.saturating_add(length as usize));
+        Ok(body[start..end].to_vec())
+    }
+
     async fn upload(&self, parent: &str, name: &str, from: &Path) -> Result<String> {
         let mut state = self.enter("upload")?;
         let uid = state.add(parent, name, false, std::fs::read(from)?)?;

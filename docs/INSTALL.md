@@ -47,6 +47,8 @@ Then open Library and choose *Follow your library*.
 
 The interface listens on this machine only. To reach it from elsewhere, put it behind a VPN or a reverse proxy with HTTPS, and set `secure_cookie = true` for the latter. The proxy has to pass the `Host` header on unchanged.
 
+With HTTPS, or on the machine itself, a browser can also install it as an app. Look for *Install* or *Add to home screen* in its menu.
+
 ## Checking the VPN
 
 ```sh

@@ -54,6 +54,23 @@ export function ranges(items: string[]): string {
   return out.join(', ')
 }
 
+export const formats: Record<string, string> = {
+  TV: 'Series', TV_SHORT: 'Short series', MOVIE: 'Film', OVA: 'OVA', ONA: 'Web series', SPECIAL: 'Special', MUSIC: 'Music', MANGA: 'Manga', ONE_SHOT: 'One shot',
+}
+
+/** `Today 17:30`, `Tomorrow 14:00`, `Friday 09:15`, or the date. */
+export function onDay(at: number): string {
+  const day = new Date(at * 1000)
+  const midnight = new Date()
+  midnight.setHours(0, 0, 0, 0)
+  const days = Math.round((new Date(day).setHours(0, 0, 0, 0) - midnight.getTime()) / 86_400_000)
+  const time = day.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })
+  if (days === 0) return `Today ${time}`
+  if (days === 1) return `Tomorrow ${time}`
+  if (days > 1 && days < 7) return `${day.toLocaleDateString('en', { weekday: 'long' })} ${time}`
+  return day.toLocaleDateString('en', { day: 'numeric', month: 'long' })
+}
+
 export const mediums = { web: 'Web or TV', dvd: 'DVD', bluray: 'Blu-ray' }
 export const sounds = { original: 'Original sound', dual: 'Dual audio', dub: 'Dubbed' }
 export const codecs = { avc: 'H.264', hevc: 'HEVC', av1: 'AV1' }

@@ -4,11 +4,12 @@
   import { go } from '../lib/route.svelte'
   import { Task } from '../lib/task.svelte'
   import type { Batch, Group, Kind, Meta, Place, Root, Version } from '../lib/types'
+  import Ghosts from './Ghosts.svelte'
   import Say from './Say.svelte'
   import TakeForm from './TakeForm.svelte'
 
   /** From a title to a followed group, on one screen. */
-  let { title, meta, names, kind, roots, place, close }: {
+  let { title, meta, names, kind, roots, place, close, head = true }: {
     title: string
     meta: Meta | null
     names: string[]
@@ -17,6 +18,8 @@
     /** Where it stands in its show, when it comes from the collection. */
     place?: Place
     close: () => void
+    /** Whether to say what it is. A page around it may have. */
+    head?: boolean
   } = $props()
 
   // svelte-ignore state_referenced_locally
@@ -105,7 +108,8 @@
   })
 </script>
 
-<button class="link" onclick={() => (looks ? (looks = false) : close())}>Back</button>
+<button class="link" onclick={() => (looks ? (looks = false) : close())}>{looks || head ? 'Back' : 'Close'}</button>
+{#if head}
 <div class="head">
   {#if meta?.cover}<img src={meta.cover} alt="" />{/if}
   <div class="grow">
@@ -113,6 +117,7 @@
     {#if meta?.description}<p class="about">{meta.description}</p>{/if}
   </div>
 </div>
+{/if}
 
 {#if looks && release}
   <h2>What should be downloaded?</h2>
@@ -124,7 +129,7 @@
   <TakeForm series={{ root_id: root, title: folder, meta }} wanted={place?.wanted} taken={async (id) => go(`/series/${id}`)} />
 </details>
 <h2>Who should it come from?</h2>
-{#if looking.busy}<p class="soft">Asking your sources…</p>{/if}
+{#if looking.busy}<p class="soft">Asking your sources…</p><Ghosts shape="rows" count={3} />{/if}
 <Say task={looking} />
 {#if groups && !groups.length}
   <p>Nobody has released this under a name your sources know.</p>

@@ -18,6 +18,14 @@ use url::{Host, Url};
 /// No feed or torrent file is anywhere near this large.
 const MAX_BODY: usize = 32 * 1024 * 1024;
 
+/// The site answered, but not with what was asked for.
+#[derive(Debug, thiserror::Error)]
+#[error("{host} answered {status}")]
+pub struct Refused {
+    host: String,
+    pub status: reqwest::StatusCode,
+}
+
 pub struct Fetcher {
     http: reqwest::Client,
     allow_private: bool,
@@ -125,7 +133,8 @@ impl Fetcher {
             .map_err(reqwest::Error::without_url)
             .with_context(|| format!("could not reach {host}"))?;
         if !response.status().is_success() {
-            bail!("{host} answered {}", response.status());
+            let status = response.status();
+            return Err(Refused { host, status }.into());
         }
         let mut body = Vec::new();
         while let Some(chunk) = response

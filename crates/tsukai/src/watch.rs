@@ -19,7 +19,7 @@ use crate::{pipeline, propose, upcoming};
 /// Give up on a torrent whose file list cannot be had after this many polls.
 const LOOKS: u32 = 5;
 /// The longest a failing feed is left alone.
-const MAX_BACKOFF: i64 = 6 * 3600;
+pub const MAX_BACKOFF: i64 = 6 * 3600;
 /// How often the feeds of finished, complete series are read at most.
 pub const QUIET: i64 = 6 * 3600;
 /// How long after its last file a complete series may still be corrected.
@@ -47,7 +47,7 @@ pub struct FeedState {
     pub failures: u32,
     pub error: Option<String>,
     #[serde(skip)]
-    next_at: i64,
+    pub next_at: i64,
 }
 
 impl Feeds {
@@ -93,7 +93,7 @@ impl Feeds {
 }
 
 /// Up to a tenth earlier or later, so installations do not call in step.
-fn jitter(seconds: i64) -> i64 {
+pub fn jitter(seconds: i64) -> i64 {
     let mut byte = [0u8; 1];
     if getrandom::fill(&mut byte).is_err() {
         return seconds;
@@ -102,7 +102,7 @@ fn jitter(seconds: i64) -> i64 {
 }
 
 /// What identifies a release in the list of those already looked into.
-fn key(entry: &FeedEntry) -> &str {
+pub fn key(entry: &FeedEntry) -> &str {
     entry.info_hash.as_deref().unwrap_or(&entry.id)
 }
 
@@ -588,6 +588,10 @@ pub fn queue(
             error: None,
         };
         files.push(row(file, false));
+        // Anything else is taken as it is, subtitles and all.
+        if rule.kind == Kind::Other {
+            continue;
+        }
         for index in plan::companions(&info.files, file) {
             files.push(row(find(index)?, true));
         }

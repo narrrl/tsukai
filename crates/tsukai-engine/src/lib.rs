@@ -7,6 +7,7 @@
 mod client;
 mod feed;
 mod fetch;
+mod listing;
 mod server;
 mod torrents;
 
@@ -57,6 +58,9 @@ pub struct FeedEntry {
     pub seeders: Option<u32>,
     pub info_hash: Option<String>,
     pub trusted: bool,
+    /// Who put it there, where the site says so.
+    #[serde(default)]
+    pub uploader: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -109,6 +113,10 @@ pub struct AddTorrent {
 pub trait Engine: Send + Sync {
     async fn status(&self) -> anyhow::Result<EngineStatus>;
     async fn feed(&self, url: &str) -> anyhow::Result<Vec<FeedEntry>>;
+    /// Read one page of a site's list of torrents, which may be a feed as well.
+    /// `later` for a page after the first, where a site that has no more often
+    /// answers that there is no such page: that is an empty one.
+    async fn listing(&self, url: &str, later: bool) -> anyhow::Result<Vec<FeedEntry>>;
     /// List a torrent's files without downloading any.
     async fn inspect(&self, source: &str) -> anyhow::Result<TorrentInfo>;
     /// Start a torrent, or widen the choice of files of a running one.

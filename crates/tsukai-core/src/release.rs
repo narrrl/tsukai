@@ -17,6 +17,8 @@ use crate::{chapters, naming};
 pub enum Kind {
     Anime,
     Manga,
+    /// Anything else. Its names say nothing Tsukai would go by.
+    Other,
 }
 
 impl Kind {
@@ -24,14 +26,15 @@ impl Kind {
         match self {
             Self::Anime => "anime",
             Self::Manga => "manga",
+            Self::Other => "other",
         }
     }
 }
 
 /// One thing a series can have or be missing.
 ///
-/// Written as `s03e12`, `c12.5`, `v3`, `film` or `xHarbor - OVA`, in the
-/// database and in JSON.
+/// Written as `s03e12`, `c12.5`, `v3`, `film`, `xHarbor - OVA` or
+/// `/Harbor/disc 1.iso`, in the database and in JSON.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Item {
     /// A name without a season counts as season 1.
@@ -45,6 +48,8 @@ pub enum Item {
     Film,
     /// Something beside the run, such as an OVA: its file name without ending.
     Extra(String),
+    /// A file of a library for anything else: its place below the folder.
+    File(String),
 }
 
 impl Item {
@@ -65,6 +70,7 @@ impl fmt::Display for Item {
             Self::Volume(number) => write!(f, "v{number}"),
             Self::Film => f.write_str("film"),
             Self::Extra(name) => write!(f, "x{name}"),
+            Self::File(path) => write!(f, "/{path}"),
         }
     }
 }
@@ -94,6 +100,7 @@ impl FromStr for Item {
                 Ok(Self::Chapter(rest.to_owned()))
             }
             Some('x') if !rest.is_empty() => Ok(Self::Extra(rest.to_owned())),
+            Some('/') if !rest.is_empty() => Ok(Self::File(rest.to_owned())),
             Some('v') => Ok(Self::Volume(rest.parse().map_err(|_| bad())?)),
             _ => Err(bad()),
         }
@@ -123,6 +130,7 @@ impl Ord for Item {
             Self::Volume(_) => 2,
             Self::Chapter(_) => 3,
             Self::Film => 4,
+            Self::File(_) => 5,
         };
         match (self, other) {
             (
@@ -134,7 +142,7 @@ impl Ord for Item {
             ) => (season, number).cmp(&(other_season, other_number)),
             (Self::Chapter(a), Self::Chapter(b)) => chapters::natural(a, b),
             (Self::Volume(a), Self::Volume(b)) => a.cmp(b),
-            (Self::Extra(a), Self::Extra(b)) => a.cmp(b),
+            (Self::Extra(a), Self::Extra(b)) | (Self::File(a), Self::File(b)) => a.cmp(b),
             _ => rank(self).cmp(&rank(other)),
         }
     }
@@ -252,6 +260,21 @@ impl Release {
         match kind {
             Kind::Anime => Self::anime(title),
             Kind::Manga => Self::manga(title),
+            Kind::Other => Self::other(title),
+        }
+    }
+
+    /// Nothing is concluded from the name of anything else.
+    fn other(title: &str) -> Self {
+        Self {
+            group: None,
+            aliases: Vec::new(),
+            height: None,
+            version: 1,
+            edition: Edition::default(),
+            batch: false,
+            unreadable: false,
+            words: title.to_lowercase(),
         }
     }
 
@@ -501,6 +524,7 @@ pub fn version(name: &str, kind: Kind) -> u32 {
         Kind::Manga => FIXED.captures(name).map_or(1, |found| {
             found[1].parse::<u32>().unwrap_or(1).saturating_add(1)
         }),
+        Kind::Other => 1,
     }
 }
 

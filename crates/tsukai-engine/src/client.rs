@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::server::Address;
+use crate::server::{Address, Page};
 use crate::{AddTorrent, Engine, EngineStatus, FeedEntry, TorrentInfo, TorrentStatus};
 
 pub struct EngineClient {
@@ -54,6 +54,11 @@ impl Engine for EngineClient {
     async fn feed(&self, url: &str) -> Result<Vec<FeedEntry>> {
         let address = url.to_owned();
         self.post("/feed", &Address { address }).await
+    }
+
+    async fn listing(&self, url: &str, later: bool) -> Result<Vec<FeedEntry>> {
+        let address = url.to_owned();
+        self.post("/listing", &Page { address, later }).await
     }
 
     async fn inspect(&self, source: &str) -> Result<TorrentInfo> {

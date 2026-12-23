@@ -6,11 +6,14 @@
   import type { Tile } from '../lib/types'
   import Choices from '../parts/Choices.svelte'
   import Ghosts from '../parts/Ghosts.svelte'
+  import Other from '../parts/Other.svelte'
   import Say from '../parts/Say.svelte'
   import Shows from '../parts/Shows.svelte'
 
-  /** The series as they are, or what each show has and lacks. */
-  const view = $derived(route.path === '/collection' ? 'shows' : 'series')
+  /** The series as they are, what each show has and lacks, or anything else. */
+  const paths = { series: '/library', shows: '/collection', other: '/other' }
+  const view = $derived(route.path === '/collection' ? 'shows' : route.path === '/other' ? 'other' : 'series')
+  let folders = $state<Tile[]>()
   let todo = $state<number>()
   let series = $state<Tile[]>()
   let words = $state('')
@@ -21,7 +24,9 @@
   let selected = $state<number[]>([])
   const task = new Task()
   const load = async () => {
-    series = await get<Tile[]>('/series')
+    const all = await get<Tile[]>('/series')
+    series = all.filter((one) => one.kind !== 'other')
+    folders = all.filter((one) => one.kind === 'other')
   }
   live(load, 30)
 
@@ -71,9 +76,11 @@
   <h1>Library</h1>
   {#if view === 'series'}<div class="row"><a href="/review">Follow your library</a><button onclick={() => (selecting ? stop() : (selecting = true))}>{selecting ? 'Done' : 'Select'}</button></div>{/if}
 </div>
-<div class="filters"><Choices label="View" bind:value={() => view, (next) => { stop(); settle(next === 'shows' ? '/collection' : '/library') }} options={[['series', `Series${series ? ` ${series.length}` : ''}`], ['shows', `Seasons and gaps${todo ? ` ${todo}` : ''}`]]} /></div>
+<div class="filters"><Choices label="View" bind:value={() => view, (next) => { stop(); settle(paths[next]) }} options={[['series', `Series${series ? ` ${series.length}` : ''}`], ['shows', `Seasons and gaps${todo ? ` ${todo}` : ''}`], ['other', `Other${folders?.length ? ` ${folders.length}` : ''}`]]} /></div>
 {#if view === 'shows'}
   <Shows bind:todo />
+{:else if view === 'other'}
+  <Other {folders} />
 {:else}
 <div class="row filters">
   <input type="search" placeholder="Find a series" aria-label="Find a series" bind:value={words} />

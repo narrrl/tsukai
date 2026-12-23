@@ -18,9 +18,10 @@ use tsukai_engine::{AddTorrent, Engine, EngineStatus, FeedEntry, TorrentInfo, To
 
 use crate::app::{App, now};
 use crate::config::Settings;
-use crate::{pipeline, watch};
+use crate::{errands, pipeline, watch};
 
 pub const FEED: &str = "https://example.org/feed";
+const SITE: &str = "https://example.org/?";
 
 /// Files of a torrent and what is in them.
 type Contents = Vec<(String, Vec<u8>)>;
@@ -34,6 +35,10 @@ struct State {
     down: bool,
     /// Nobody shares anything.
     unshared: bool,
+    /// The site shows its last page again after the end.
+    repeats: bool,
+    /// Addresses of pages that were read.
+    read: Vec<String>,
 }
 
 pub struct FakeEngine {
@@ -88,6 +93,9 @@ impl Engine for FakeEngine {
     }
 
     async fn feed(&self, url: &str) -> Result<Vec<FeedEntry>> {
+        if url.starts_with(SITE) {
+            return self.listing(url, false).await;
+        }
         assert!(url.starts_with(FEED), "{url}");
         let words = url.split_once("?q=").map_or("", |(_, words)| words);
         let words = words.to_lowercase();
@@ -97,6 +105,27 @@ impl Engine for FakeEngine {
             words.split('+').all(|word| title.contains(word))
         });
         Ok(feed)
+    }
+
+    /// A site with two entries to a page. Its feed is the first page.
+    async fn listing(&self, url: &str, later: bool) -> Result<Vec<FeedEntry>> {
+        let mut state = self.enter()?;
+        state.read.push(url.to_owned());
+        if !url.starts_with(SITE) {
+            bail!("no such site");
+        }
+        let page = url.split_once("&p=").map_or("1", |(_, page)| page);
+        let page: usize = page.parse()?;
+        let mut all = state.feed.clone();
+        all.sort_by_key(|entry| std::cmp::Reverse(entry.published));
+        let mut pages = all.chunks(2);
+        let last = pages.len();
+        match pages.nth(page - 1) {
+            Some(page) => Ok(page.to_vec()),
+            None if state.repeats && last > 0 => Ok(all.chunks(2).last().unwrap().to_vec()),
+            None if later => Ok(Vec::new()),
+            None => bail!("no such page"),
+        }
     }
 
     async fn inspect(&self, source: &str) -> Result<TorrentInfo> {
@@ -1072,7 +1101,11 @@ mod site {
 
     impl Site {
         fn new() -> Self {
-            let case = Case::new(Kind::Anime);
+            Self::of(Kind::Anime)
+        }
+
+        fn of(kind: Kind) -> Self {
+            let case = Case::new(kind);
             let folder = case.dir.path();
             let sessions =
                 SessionStore::open(folder.join("session"), &folder.join("key"), true).unwrap();
@@ -1737,5 +1770,440 @@ mod site {
             assert_eq!(offer["owned"], true, "{offers}");
         }
         assert_eq!(site.case.app.store.library(id).unwrap().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn a_torrent_is_added_by_hand_as_it_is() {
+        let mut site = Site::of(Kind::Other);
+        site.set_up().await;
+        let files: &[(&str, &[u8])] = &[
+            ("read me.txt", b"hello"),
+            ("disc 1/a.bin", b"first"),
+            ("disc 1/more/b.bin", b"second"),
+            ("empty.txt", b""),
+        ];
+        site.case.engine.release(1, "Elm Tools v1.2", files);
+        site.case
+            .engine
+            .release(2, "Elm Tools v1.2", &[("x", b"1"), ("y", b"2")]);
+        let source = |id: u8| {
+            let hash = format!("{id:02x}").repeat(20);
+            format!("https://example.org/{hash}.torrent")
+        };
+        // The name of a folder there is means that folder.
+        let new = json!({ "root_id": site.case.root, "title": "harbor" });
+        let look = json!({ "new": new, "source": source(1) });
+        let (_, seen) = site.ask("POST", "/api/look", look).await;
+        assert_eq!(seen["files"].as_array().unwrap().len(), 3, "{seen}");
+        assert_eq!(seen["parts"][0]["sort"], "files");
+
+        let add = json!({ "new": new, "source": source(1), "files": [1, 2] });
+        let (status, added) = site.ask("POST", "/api/add", add).await;
+        assert_eq!(status, StatusCode::OK, "{added}");
+        assert_eq!(added["series"], site.case.series);
+        // Another torrent of the same name goes beside it.
+        let add = json!({ "new": new, "source": source(2) });
+        site.ask("POST", "/api/add", add.clone()).await;
+        let (status, _) = site.ask("POST", "/api/add", add).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "it is in the queue");
+        site.case.work().await;
+        assert_eq!(
+            site.case.drive.paths(),
+            [
+                "Harbor/",
+                "Harbor/Elm Tools v1.2 [02020202]/",
+                "Harbor/Elm Tools v1.2 [02020202]/x",
+                "Harbor/Elm Tools v1.2 [02020202]/y",
+                "Harbor/Elm Tools v1.2/",
+                "Harbor/Elm Tools v1.2/disc 1/",
+                "Harbor/Elm Tools v1.2/disc 1/a.bin",
+                "Harbor/Elm Tools v1.2/disc 1/more/",
+                "Harbor/Elm Tools v1.2/disc 1/more/b.bin",
+            ]
+        );
+        assert_eq!(
+            site.case.events(EventKind::Filed),
+            ["Harbor: Elm Tools v1.2", "Harbor: Elm Tools v1.2"]
+        );
+        // The rest of it joins what is there.
+        let add = json!({ "new": new, "source": source(1), "files": [0] });
+        site.ask("POST", "/api/add", add).await;
+        site.case.work().await;
+        let paths = site.case.drive.paths();
+        assert!(paths.contains(&"Harbor/Elm Tools v1.2/read me.txt".to_owned()));
+
+        // A scan reads the same places from Drive.
+        let before = site.case.app.store.library(site.case.series).unwrap();
+        let root = site.case.app.store.root(site.case.root).unwrap().unwrap();
+        crate::upkeep::scan(&site.case.app, &root, true)
+            .await
+            .unwrap();
+        let after = site.case.app.store.library(site.case.series).unwrap();
+        assert!(before.keys().eq(after.keys()), "{after:?}");
+    }
+
+    #[tokio::test]
+    async fn a_site_is_watched_from_its_bare_address() {
+        let mut site = Site::of(Kind::Other);
+        site.set_up().await;
+        for id in 1..=3 {
+            let title = format!("Elm Tools v1.{id}");
+            site.case.engine.release(id, &title, &[("a", b"1")]);
+        }
+        let address = json!({ "address": "example.org" });
+        let (_, found) = site.ask("POST", "/api/sites/find", address).await;
+        assert_eq!(found["titles"][0], "Elm Tools v1.3", "{found}");
+        assert!(found["place"]["pages"].is_string(), "{found}");
+
+        let rule = json!({ "places": [found["place"]], "words": "", "past": {} });
+        let make = |rule: &Value| json!({ "series_id": site.case.series, "rule": rule });
+        let whole_site = make(&rule);
+        let mut chosen = rule.clone();
+        chosen["words"] = json!("elm");
+        let chosen = make(&chosen);
+        let (status, _) = site.ask("POST", "/api/errands", whole_site).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = site.ask("POST", "/api/errands", chosen).await;
+        assert_eq!(status, StatusCode::OK);
+        errands::round(&site.case.app).await.unwrap();
+        let (_, home) = site.ask("GET", "/api/home", Value::Null).await;
+        assert_eq!(home["looked_back"][0]["count"], 3, "{home}");
+
+        let (_, all) = site.ask("GET", "/api/errands", Value::Null).await;
+        let id = all[0]["id"].as_i64().unwrap();
+        let path = format!("/api/errands/{id}/finds?state=found");
+        let (_, finds) = site.ask("GET", &path, Value::Null).await;
+        let left = json!({ "except": [finds[0]["release"]] });
+        let path = format!("/api/errands/{id}/take");
+        let (_, taken) = site.ask("POST", &path, left).await;
+        assert_eq!(taken, 2);
+    }
+}
+
+/// Watching sites for a folder of anything else.
+mod watches {
+    use tsukai_core::errand::{Errand, Place, Span};
+    use tsukai_core::store::FindState;
+
+    use super::*;
+
+    /// When the watches of these tests begin.
+    const BEGAN: i64 = 100;
+
+    fn rule() -> Errand {
+        let feed = format!("{SITE}q={{query}}");
+        Errand {
+            places: vec![Place {
+                pages: Some(format!("{feed}&p={{page}}")),
+                feed,
+            }],
+            words: "elm".into(),
+            ..Errand::default()
+        }
+    }
+
+    fn everything() -> Errand {
+        Errand {
+            past: Some(Span::default()),
+            ..rule()
+        }
+    }
+
+    impl Case {
+        fn errand(&self, rule: &Errand) -> i64 {
+            let store = &self.app.store;
+            store.add_errand(self.series, rule, BEGAN).unwrap()
+        }
+
+        /// Put out a release with one file, named after its number.
+        fn tool(&self, id: u8) {
+            let name = format!("elm {id}.bin");
+            let title = format!("Elm Tools v{id}");
+            self.engine.release(id, &title, &[(&name, b"tool")]);
+        }
+
+        async fn round(&self) {
+            self.app.errands.wake();
+            errands::round(&self.app).await.unwrap();
+        }
+
+        /// Look around and work until all is done.
+        async fn watch(&self) {
+            for _ in 0..4 {
+                self.round().await;
+                self.work().await;
+            }
+        }
+
+        fn tools(&self) -> Vec<String> {
+            let mut paths = self.drive.paths();
+            paths.retain(|path| !path.ends_with('/'));
+            paths
+        }
+
+        fn count(&self, errand: i64, state: FindState) -> u64 {
+            self.app.store.count_finds(errand, state).unwrap().0
+        }
+    }
+
+    #[tokio::test]
+    async fn new_releases_are_taken_once_and_old_ones_left_alone() {
+        let case = Case::new(Kind::Other);
+        case.errand(&rule());
+        case.tool(1);
+        case.tool(101);
+        case.engine.release(102, "Oak Tools", &[("oak.bin", b"x")]);
+        case.watch().await;
+        assert_eq!(case.tools(), ["Harbor/elm 101.bin"]);
+        case.tool(103);
+        case.watch().await;
+        assert_eq!(case.tools(), ["Harbor/elm 101.bin", "Harbor/elm 103.bin"]);
+        assert_eq!(case.drive.uploads(), 2);
+        assert_eq!(
+            case.events(EventKind::Filed),
+            ["Harbor: Elm Tools v103", "Harbor: Elm Tools v101"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_look_back_waits_for_a_choice() {
+        let case = Case::new(Kind::Other);
+        for id in 1..=7 {
+            case.tool(id);
+        }
+        let id = case.errand(&Errand {
+            past: Some(Span {
+                from: Some(3),
+                until: Some(7),
+            }),
+            ..rule()
+        });
+        case.watch().await;
+        assert!(case.tools().is_empty());
+        assert_eq!(case.count(id, FindState::Found), 4);
+        let told = case.events(EventKind::Question);
+        assert_eq!(told.len(), 1);
+        assert!(told[0].contains("found 4 releases"), "{told:?}");
+
+        let finds = case.app.store.finds(id, FindState::Found).unwrap();
+        assert_eq!(finds[0].title, "Elm Tools v6");
+        let left = [finds[0].release.clone()];
+        case.app.store.take_finds_except(id, &left).unwrap();
+        case.watch().await;
+        assert_eq!(
+            case.tools(),
+            ["Harbor/elm 3.bin", "Harbor/elm 4.bin", "Harbor/elm 5.bin"]
+        );
+        // Many at once are no news, but the list of events has them.
+        assert_eq!(case.events(EventKind::Filed).len(), 3);
+        let mails = case.app.store.unmailed().unwrap();
+        assert!(mails.iter().all(|event| event.kind != EventKind::Filed));
+    }
+
+    #[tokio::test]
+    async fn a_changed_watch_does_not_take_what_came_out_before() {
+        let case = Case::new(Kind::Other);
+        let id = case.errand(&rule());
+        case.tool(101);
+        case.engine.release(102, "Oak Tools", &[("oak.bin", b"x")]);
+        case.watch().await;
+        let oak = Errand {
+            words: "oak".into(),
+            ..rule()
+        };
+        let store = &case.app.store;
+        assert!(store.update_errand(id, &oak, true, 103).unwrap());
+        case.engine
+            .release(104, "Oak Tools 2", &[("oak 2.bin", b"x")]);
+        case.watch().await;
+        assert_eq!(case.tools(), ["Harbor/elm 101.bin", "Harbor/oak 2.bin"]);
+    }
+
+    /// The process dies at each point of a look back and of a download.
+    #[tokio::test]
+    async fn a_crash_loses_nothing_and_doubles_nothing() {
+        for rounds in 0..4 {
+            for step in ["children", "create_folder", "upload", "none"] {
+                let mut case = Case::new(Kind::Other);
+                for id in 1..=13 {
+                    case.tool(id);
+                }
+                let id = case.errand(&everything());
+                for _ in 0..rounds {
+                    case.round().await;
+                    case.app.store.take_finds_except(id, &[]).unwrap();
+                }
+                case.drive.fail_next(step);
+                pipeline::advance(&case.app).await.unwrap();
+                case.restart();
+                for _ in 0..20 {
+                    // The wait after a failure is over.
+                    for job in case.app.store.open_jobs().unwrap() {
+                        if job.error.is_some() {
+                            case.app.store.set_job(job.id, job.state, now()).unwrap();
+                        }
+                    }
+                    case.round().await;
+                    case.app.store.take_finds_except(id, &[]).unwrap();
+                    case.work().await;
+                }
+                assert_eq!(case.tools().len(), 13, "{step} after {rounds}");
+                assert_eq!(case.drive.uploads(), 13, "{step} after {rounds}");
+            }
+        }
+    }
+
+    /// The process dies after a download is queued and before that is noted.
+    #[tokio::test]
+    async fn a_find_that_is_queued_already_is_left_at_that() {
+        let case = Case::new(Kind::Other);
+        let id = case.errand(&rule());
+        case.tool(101);
+        case.watch().await;
+        let store = &case.app.store;
+        let find = store.finds(id, FindState::Queued).unwrap().remove(0);
+        store.set_find(&find, FindState::Wanted).unwrap();
+        case.watch().await;
+        assert_eq!(case.count(id, FindState::Queued), 1);
+        assert_eq!(case.states().len(), 1);
+        assert_eq!(case.drive.uploads(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_site_that_repeats_its_last_page_comes_to_an_end() {
+        let case = Case::new(Kind::Other);
+        case.engine.state.lock().repeats = true;
+        for id in 1..=5 {
+            case.tool(id);
+        }
+        let id = case.errand(&everything());
+        case.watch().await;
+        assert_eq!(case.count(id, FindState::Found), 5);
+        let errand = case.app.store.errand(id).unwrap().unwrap();
+        assert!(!errand.progress.is_looking_back());
+        let before = case.engine.state.lock().read.len();
+        case.round().await;
+        // The feed alone.
+        assert_eq!(case.engine.state.lock().read.len(), before + 1);
+    }
+
+    #[tokio::test]
+    async fn what_came_out_while_nobody_looked_is_made_up_for() {
+        let mut case = Case::new(Kind::Other);
+        case.errand(&rule());
+        case.tool(101);
+        case.watch().await;
+        case.restart();
+        // The feed holds two, so three of these are past its end.
+        for id in 102..=106 {
+            case.tool(id);
+        }
+        case.watch().await;
+        assert_eq!(case.tools().len(), 6, "{:?}", case.tools());
+        assert_eq!(case.drive.uploads(), 6);
+    }
+
+    #[tokio::test]
+    async fn a_torrent_nobody_can_read_does_not_hold_up_the_others() {
+        let case = Case::new(Kind::Other);
+        let id = case.errand(&rule());
+        case.tool(101);
+        case.tool(102);
+        let lost = format!("{:02x}", 102).repeat(20);
+        case.engine.state.lock().torrents.remove(&lost);
+        case.watch().await;
+        assert_eq!(case.tools(), ["Harbor/elm 101.bin"]);
+        let waiting = case.app.store.finds(id, FindState::Wanted).unwrap();
+        assert_eq!(waiting[0].attempts, 1);
+        assert!(waiting[0].error.is_some());
+    }
+
+    #[tokio::test]
+    async fn only_a_few_downloads_run_at_a_time() {
+        let case = Case::new(Kind::Other);
+        case.engine.state.lock().unshared = true;
+        let id = case.errand(&rule());
+        for id in 101..=102 {
+            case.tool(id);
+        }
+        case.round().await;
+        for id in 103..=106 {
+            case.tool(id);
+            case.round().await;
+            case.work().await;
+        }
+        assert_eq!(case.count(id, FindState::Queued), 3);
+        assert_eq!(case.count(id, FindState::Wanted), 3);
+    }
+
+    #[tokio::test]
+    async fn a_torrent_larger_than_the_disk_is_held() {
+        let case = Case::new(Kind::Other);
+        case.errand(&rule());
+        case.tool(101);
+        let settings = Settings {
+            // All but three bytes, and the file has four.
+            min_free_bytes: crate::app::disk_size(&case.app.downloads).unwrap() - 3,
+            ..case.app.settings().unwrap()
+        };
+        case.app
+            .store
+            .set_setting(Settings::KEY, &settings)
+            .unwrap();
+        case.watch().await;
+        assert_eq!(case.states(), [JobState::Held]);
+        assert!(case.tools().is_empty());
+    }
+
+    #[tokio::test]
+    async fn what_other_downloads_still_need_is_kept_free() {
+        let case = Case::new(Kind::Other);
+        case.engine.state.lock().unshared = true;
+        case.errand(&rule());
+        case.tool(101);
+        case.tool(102);
+        case.round().await;
+        case.work().await;
+        let jobs = case.app.store.open_jobs().unwrap();
+        let states = case.engine.torrents().await.unwrap().into_iter();
+        let mut states: HashMap<_, _> = states.map(|one| (one.info_hash.clone(), one)).collect();
+        let needed = |jobs: &[tsukai_core::store::Job], states: &HashMap<_, _>| {
+            pipeline::still_coming(jobs, states, jobs[0].id)
+        };
+        assert_eq!(needed(&jobs, &states), 4);
+        states.get_mut(&jobs[1].info_hash).unwrap().done = 3;
+        assert_eq!(needed(&jobs, &states), 1);
+        // One nobody shares does not hold the disk for itself.
+        states.get_mut(&jobs[1].info_hash).unwrap().done = 0;
+        case.app.store.job_unshared_told(jobs[1].id).unwrap();
+        let jobs = case.app.store.open_jobs().unwrap();
+        assert_eq!(needed(&jobs, &states), 0);
+    }
+
+    #[tokio::test]
+    async fn a_folder_that_is_watched_outlives_a_scan() {
+        let case = Case::new(Kind::Other);
+        case.errand(&rule());
+        let root = case.app.store.root(case.root).unwrap().unwrap();
+        crate::upkeep::scan(&case.app, &root, true).await.unwrap();
+        assert!(case.app.store.series(case.series).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn anilist_hears_nothing_of_it() {
+        let case = Case::new(Kind::Other);
+        let refused = case.app.anilist.search("Harbor", Kind::Other).await;
+        assert!(format!("{:#}", refused.unwrap_err()).contains("anime and manga only"));
+        let settings = Settings {
+            anilist: true,
+            ..case.app.settings().unwrap()
+        };
+        case.app
+            .store
+            .set_setting(Settings::KEY, &settings)
+            .unwrap();
+        crate::upkeep::describe(&case.app).await.unwrap();
+        let series = case.app.store.series(case.series).unwrap().unwrap();
+        assert_eq!(series.meta, None);
     }
 }

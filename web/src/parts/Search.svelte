@@ -13,7 +13,7 @@
   get<Tile[]>('/series').then((all) => (tiles = all)).catch(() => {})
   $effect(() => dialog.showModal())
 
-  const pages: [string, string][] = [['Home', '/'], ['Library', '/library'], ['Seasons and gaps', '/collection'], ['Follow your library', '/review'], ['Discover', '/discover'], ['Calendar', '/discover?view=calendar'], ['Saved', '/discover?view=saved'], ['Queue', '/queue'], ['Settings', '/settings']]
+  const pages: [string, string][] = [['Home', '/'], ['Library', '/library'], ['Seasons and gaps', '/collection'], ['Other', '/other'], ['Follow your library', '/review'], ['Discover', '/discover'], ['Calendar', '/discover?view=calendar'], ['Saved', '/discover?view=saved'], ['Queue', '/queue'], ['Settings', '/settings']]
   const fold = (text: string) => text.toLowerCase().normalize('NFD').replace(/\p{M}/gu, '')
   const hits = $derived.by(() => {
     const own = fold(words.trim())
@@ -22,7 +22,7 @@
     const series = own ? tiles.filter((one) => fits(one.title)).sort((a, b) => first(a.title) - first(b.title) || a.title.localeCompare(b.title)).slice(0, 7) : []
     const kinds = new Set(tiles.map((one) => one.kind))
     return [
-      ...series.map((one) => ({ name: one.title, about: one.kind === 'anime' ? 'Anime' : 'Manga', href: `/series/${one.id}`, cover: one.cover ? `/api/series/${one.id}/cover` : '' })),
+      ...series.map((one) => ({ name: one.title, about: { anime: 'Anime', manga: 'Manga', other: 'Other' }[one.kind], href: `/series/${one.id}`, cover: one.cover ? `/api/series/${one.id}/cover` : '' })),
       ...pages.filter(([name]) => fits(name)).slice(0, own ? 3 : 9).map(([name, href]) => ({ name, about: 'Page', href, cover: '' })),
       ...(own ? (['anime', 'manga'] as const).filter((kind) => !kinds.size || kinds.has(kind)).map((kind) => ({ name: `Look for “${words.trim()}”`, about: `New ${kind}`, href: `/discover?kind=${kind}&query=${encodeURIComponent(words.trim())}`, cover: '' })) : []),
     ]

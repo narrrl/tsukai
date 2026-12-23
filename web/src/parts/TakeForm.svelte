@@ -96,7 +96,7 @@
     chosen = chosen.filter((index) => !own.includes(index))
     if (on) chosen = [...chosen, ...fresh(files)]
   }
-  const names = { season: 'Episodes', film: 'Film', extras: 'OVAs and specials', books: 'Chapters and volumes' }
+  const names = { season: 'Episodes', film: 'Film', extras: 'OVAs and specials', books: 'Chapters and volumes', files: 'Files' }
   // svelte-ignore state_referenced_locally
   if (release) look()
 </script>

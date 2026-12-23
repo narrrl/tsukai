@@ -14,7 +14,7 @@ use crate::app::App;
 use crate::config::Config;
 use crate::mail::{self, Mailer};
 use crate::numbering::AniZip;
-use crate::{collection, pipeline, upkeep, watch, web};
+use crate::{collection, errands, pipeline, upkeep, watch, web};
 
 pub fn account(config: &Config) -> Result<Account> {
     let data = &config.paths.data;
@@ -63,6 +63,7 @@ pub async fn run(config: Config, embedded_engine: bool) -> Result<()> {
     ));
     tasks.spawn(jobs(app.clone()));
     tasks.spawn(feeds(app.clone()));
+    tasks.spawn(run_errands(app.clone()));
     tasks.spawn(every(60, app.clone(), |app| async move {
         upkeep::watch_engine(&app).await;
         Ok(())
@@ -147,6 +148,20 @@ async fn feeds(app: Arc<App>) -> Result<()> {
         tokio::select! {
             () = tokio::time::sleep(Duration::from_secs(60)) => {}
             () = app.feeds.due.notified() => {}
+        }
+    }
+}
+
+/// Apart from the feeds of the follows, so that a long look back never keeps
+/// an episode waiting.
+async fn run_errands(app: Arc<App>) -> Result<()> {
+    loop {
+        if let Err(e) = errands::round(&app).await {
+            tracing::warn!("{e:#}");
+        }
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(30)) => {}
+            () = app.errands.due.notified() => {}
         }
     }
 }

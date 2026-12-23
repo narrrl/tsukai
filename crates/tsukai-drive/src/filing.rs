@@ -47,10 +47,11 @@ pub async fn file(drive: &dyn Drive, filing: &Filing<'_>) -> Result<Filed> {
         .with_context(|| format!("{} is missing", filing.from.display()))?
         .len();
     let series_folder = series_folder(drive, filing).await?;
-    let (parent, folder) = match filing.place.shelf {
+    let (parent, folder) = match &filing.place.shelf {
         Shelf::Series => (series_folder.clone(), String::new()),
-        Shelf::Season(season) => season_folder(drive, &series_folder, season).await?,
+        Shelf::Season(season) => season_folder(drive, &series_folder, *season).await?,
         Shelf::Extras => extras_folder(drive, &series_folder).await?,
+        Shelf::Within(folders) => folders_within(drive, &series_folder, folders).await?,
     };
 
     let there = drive.children(&parent).await?;
@@ -152,6 +153,20 @@ async fn extras_folder(drive: &dyn Drive, series: &str) -> Result<(String, Strin
     }
     let uid = drive.create_folder(series, layout::EXTRAS).await?;
     Ok((uid, layout::EXTRAS.to_owned()))
+}
+
+/// The folders of a path, one inside the other, made where they are missing.
+async fn folders_within(drive: &dyn Drive, top: &str, path: &str) -> Result<(String, String)> {
+    let mut at = top.to_owned();
+    for name in path.split('/') {
+        let there = drive.children(&at).await?;
+        at = match there.iter().find(|entry| entry.name == name) {
+            Some(found) if found.folder => found.uid.clone(),
+            Some(_) => return Err(Conflict(name.to_owned()).into()),
+            None => drive.create_folder(&at, name).await?,
+        };
+    }
+    Ok((at, path.to_owned()))
 }
 
 #[cfg(test)]

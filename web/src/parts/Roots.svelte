@@ -33,10 +33,10 @@
 <ul class="list">
   {#each roots ?? [] as root (root.id)}
     <li class="row spread">
-      <span><strong>{root.name}</strong> <span class="soft small">{root.kind}, read {when(root.scanned_at)}</span></span>
+      <span><strong>{root.name}</strong> <span class="soft small">{root.kind === 'other' ? 'anything else' : root.kind}, read {when(root.scanned_at)}</span></span>
       <span class="row">
         {#if leaving === root.id}
-          <span class="small">Its follows are forgotten too. Drive stays as it is.</span>
+          <span class="small">Its follows and watches are forgotten too. Drive stays as it is.</span>
           <button onclick={() => task.run(async () => { await remove(`/roots/${root.id}`); leaving = undefined; await load() })}>Remove</button>
           <button onclick={() => (leaving = undefined)}>Keep</button>
         {:else}
@@ -58,6 +58,7 @@
       {#if trail.length}
         <button class="main" disabled={task.busy} onclick={() => add('anime')}>Use for anime</button>
         <button class="main" disabled={task.busy} onclick={() => add('manga')}>Use for manga</button>
+        <button class="main" disabled={task.busy} onclick={() => add('other')}>Use for anything else</button>
       {/if}
       <button onclick={() => (trail = undefined)}>Close</button>
     </div>

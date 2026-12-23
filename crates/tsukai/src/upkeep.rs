@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use tsukai_core::follow::Match;
-use tsukai_core::release::Release;
+use tsukai_core::release::{Kind, Release};
 use tsukai_core::store::{EventKind, Follow, Root};
 use tsukai_drive::is_signed_out;
 
@@ -178,6 +178,10 @@ pub async fn describe(app: &App) -> Result<()> {
         return Ok(());
     }
     for series in app.store.all_series()? {
+        // What else there is, is nobody's business.
+        if series.kind == Kind::Other {
+            continue;
+        }
         let known = series.meta.as_ref();
         let id = known.and_then(|meta| meta.anilist_id);
         // Looked up before without a certain match: a person chooses.

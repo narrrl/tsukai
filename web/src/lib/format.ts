@@ -31,6 +31,7 @@ export function item(text: string | null | undefined): string {
   if (text === 'film') return 'Film'
   if (text.startsWith('s')) return text.toUpperCase()
   if (text.startsWith('x')) return text.slice(1)
+  if (text.startsWith('/')) return text.slice(1)
   return text.startsWith('c') ? `Chapter ${text.slice(1)}` : `Volume ${text.slice(1)}`
 }
 

@@ -14,9 +14,11 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
-use crate::fetch::{Fetcher, torrent_on};
+use crate::fetch::{Fetcher, Refused, torrent_on};
 use crate::torrents::{Source, Torrents};
-use crate::{AddTorrent, EngineConfig, EngineStatus, FeedEntry, TorrentInfo, TorrentStatus, feed};
+use crate::{
+    AddTorrent, EngineConfig, EngineStatus, FeedEntry, TorrentInfo, TorrentStatus, feed, listing,
+};
 
 /// How long the VPN's device may be missing before the process gives up. In a
 /// container that is what gets it started again, in the VPN's new namespace.
@@ -33,6 +35,12 @@ struct Running {
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Address {
     pub address: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Page {
+    pub address: String,
+    pub later: bool,
 }
 
 pub(crate) struct Failure(anyhow::Error);
@@ -203,6 +211,7 @@ fn router(running: Arc<Running>) -> Router {
     Router::new()
         .route("/status", get(status))
         .route("/feed", post(read_feed))
+        .route("/listing", post(read_listing))
         .route("/inspect", post(inspect))
         .route("/torrents", get(list).post(add))
         .route("/torrents/{info_hash}", delete(remove))
@@ -232,6 +241,44 @@ async fn read_feed(
 ) -> Answer<Vec<FeedEntry>> {
     let body = running.fetcher.get(&url.address).await?;
     Ok(Json(feed::parse(&String::from_utf8_lossy(&body))?))
+}
+
+async fn read_listing(
+    State(running): State<Arc<Running>>,
+    Json(page): Json<Page>,
+) -> Answer<Vec<FeedEntry>> {
+    let body = match running.fetcher.get(&page.address).await {
+        Ok(body) => body,
+        Err(e) if page.later && is_past_the_end(&e) => return Ok(Json(Vec::new())),
+        Err(e) => return Err(e.into()),
+    };
+    Ok(Json(entries(
+        &String::from_utf8_lossy(&body),
+        &page.address,
+    )?))
+}
+
+/// Whether a site says that it has no such page.
+fn is_past_the_end(error: &anyhow::Error) -> bool {
+    use axum::http::StatusCode as Status;
+    let refused = error
+        .downcast_ref::<Refused>()
+        .map(|refused| refused.status);
+    matches!(refused, Some(Status::NOT_FOUND | Status::FORBIDDEN))
+}
+
+/// The entries of a feed, or of a page with a list.
+fn entries(body: &str, address: &str) -> Result<Vec<FeedEntry>> {
+    let start = body.trim_start_matches('\u{feff}').trim_start();
+    let start: String = start.chars().take(200).collect::<String>().to_lowercase();
+    if ["<?xml", "<rss", "<rdf"]
+        .iter()
+        .any(|own| start.starts_with(own))
+        && !start.contains("<html")
+    {
+        return feed::parse(body);
+    }
+    listing::parse(body, address)
 }
 
 impl Running {
@@ -336,6 +383,17 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("allow_no_vpn"), "{error}");
         assert!(!dir.path().join("state").exists());
+    }
+
+    #[test]
+    fn a_page_is_read_whether_it_is_a_feed_or_a_list() {
+        let read = |body: &str| entries(body, "https://example.org/").unwrap().len();
+        let feed = "<?xml version='1.0'?><rss><channel><item><title>Harbor</title>\
+                    <link>https://example.org/1.torrent</link></item></channel></rss>";
+        assert_eq!(read(feed), 1);
+        let list = "<!DOCTYPE html><table><tr><td><a href='/view/1'>Harbor</a>\
+                    <a href='/1.torrent'>get</a></td></tr></table>";
+        assert_eq!(read(list), 1);
     }
 
     #[test]

@@ -18,13 +18,13 @@ use tsukai_core::layout;
 use tsukai_core::pack::{self, Pack, Part, Season};
 use tsukai_core::plan::{Pick, TorrentFile};
 use tsukai_core::release::{Item, Kind, Release, version};
-use tsukai_core::store::{Follow, Meta, Root, Series};
+use tsukai_core::store::{FindState, Follow, Meta, Root, Series};
 use tsukai_drive::{DISCLOSURE, Entry, LoginStep, Volume};
 use tsukai_engine::TorrentInfo;
 use zeroize::Zeroizing;
 
 use super::explore::Saved;
-use super::{Failure, Web};
+use super::{Failure, Web, errands};
 use crate::anilist::Found;
 use crate::app::{free_space, now};
 use crate::collection::{self, Choice, Collection, Step};
@@ -133,6 +133,19 @@ async fn home(State(web): Shared) -> Answer<Value> {
             .map(|url| json!({ "url": url, "state": web.app.feeds.state(&url) }))
             .collect()
     };
+    // Look backs that wait for a choice.
+    let mut looked_back = Vec::new();
+    for errand in store.errands()? {
+        let (count, bytes) = store.count_finds(errand.id, FindState::Found)?;
+        if count > 0
+            && !errand.progress.is_looking_back()
+            && let Some(own) = store.series(errand.series_id)?
+        {
+            looked_back.push(
+                json!({ "series": own.id, "title": own.title, "count": count, "bytes": bytes }),
+            );
+        }
+    }
     let health = web.app.health.lock().clone();
     Ok(Json(json!({
         "events": store.events(40)?,
@@ -144,6 +157,7 @@ async fn home(State(web): Shared) -> Answer<Value> {
         "reading": web.app.feeds.is_reading(),
         "roots": store.roots()?.len(),
         "sources": web.app.settings()?.sources.len(),
+        "looked_back": looked_back,
         "followed": store.follows()?.iter().filter(|follow| follow.enabled).count(),
         "engine": engine.as_ref().ok(),
         "engine_error": engine.as_ref().err().map(|e| format!("{e:#}")),
@@ -399,6 +413,16 @@ pub(super) fn settle_series(web: &Web, new: &NewSeries) -> Result<i64, Failure> 
     let wanted = entry(new.meta.as_ref());
     let all = store.all_series()?;
     let here = || all.iter().filter(|series| series.root_id == new.root_id);
+    // A folder for anything else takes whatever is put into it.
+    let root = store.root(new.root_id)?.ok_or_else(Failure::missing)?;
+    if root.kind == Kind::Other {
+        let lower = title.to_lowercase();
+        let known = here().find(|series| series.title.to_lowercase() == lower);
+        return Ok(match known {
+            Some(known) => known.id,
+            None => store.add_series(new.root_id, &title, None, now())?,
+        });
+    }
     let named = here().find(|series| layout::same_series(&series.title, &title));
     if let Some(named) = named
         && !store.is_bare(named.id)?
@@ -520,6 +544,9 @@ async fn merge_series(
 
 async fn tidy(State(web): Shared, Path(id): Path<i64>) -> Answer<Vec<Change>> {
     let series = series(&web, id)?;
+    if series.kind == Kind::Other {
+        return Ok(Json(Vec::new()));
+    }
     Ok(Json(propose::tidy(series.kind, &web.app.store.files(id)?)))
 }
 
@@ -624,6 +651,9 @@ struct NewFollow {
 async fn add_follow(State(web): Shared, Json(body): Json<NewFollow>) -> Answer<i64> {
     check(&body.rule)?;
     let series = series(&web, body.series_id)?;
+    if series.kind == Kind::Other {
+        return Err(anyhow::anyhow!("this folder takes watches instead").into());
+    }
     let rule = Rule {
         kind: series.kind,
         ..body.rule
@@ -700,20 +730,33 @@ async fn entry_groups(
 /// Where files of a release go: to a series there is, or to a new one, which is
 /// only added once something is taken for it.
 #[derive(Deserialize)]
-struct Goal {
-    series_id: Option<i64>,
-    new: Option<NewSeries>,
+pub(super) struct Goal {
+    pub series_id: Option<i64>,
+    pub new: Option<NewSeries>,
 }
 
 impl Goal {
     /// The series as it is, or as it would be.
-    fn series(&self, web: &Web) -> Result<Series, Failure> {
+    pub fn series(&self, web: &Web) -> Result<Series, Failure> {
         if let Some(id) = self.series_id {
             return series(web, id);
         }
         let new = self.new.as_ref().context("say which series it is for")?;
         let root = web.app.store.root(new.root_id)?;
         let kind = root.ok_or_else(Failure::missing)?.kind;
+        // Its name may be that of a folder there is.
+        if kind == Kind::Other
+            && let Some(title) = layout::clean_name(&new.title)
+        {
+            let lower = title.to_lowercase();
+            let mut all = web.app.store.all_series()?.into_iter();
+            let known = all.find(|series| {
+                series.root_id == new.root_id && series.title.to_lowercase() == lower
+            });
+            if let Some(known) = known {
+                return Ok(known);
+            }
+        }
         Ok(Series {
             id: 0,
             root_id: new.root_id,
@@ -770,11 +813,34 @@ async fn read_pack(
     Ok(read(&watch::seasons(&web.app, series.meta.as_ref()).await?))
 }
 
+/// A torrent of anything else, taken as it is.
+fn whole(files: Vec<(usize, Item)>) -> Pack {
+    Pack {
+        parts: vec![Part {
+            name: String::new(),
+            sort: pack::Sort::Files,
+            season: None,
+        }],
+        entries: files
+            .into_iter()
+            .map(|(index, item)| pack::Entry {
+                index,
+                part: 0,
+                number: None,
+                item: Some(item),
+            })
+            .collect(),
+    }
+}
+
 async fn look(State(web): Shared, Json(body): Json<Look>) -> Answer<Looked> {
     let series = body.goal.series(&web)?;
     let info = web.app.engine.inspect(&body.source).await?;
-    let title = body.title.unwrap_or(info.name);
-    let pack = read_pack(&web, &series, &title, &info.files).await?;
+    let title = body.title.unwrap_or_else(|| info.name.clone());
+    let pack = match series.kind {
+        Kind::Other => whole(errands::listed(&web, &series, &info)?),
+        _ => read_pack(&web, &series, &title, &info.files).await?,
+    };
     let find = |index: usize| info.files.iter().find(|file| file.index == index);
     Ok(Json(Looked {
         title,
@@ -814,6 +880,9 @@ struct Taken {
 /// Queue the chosen files and tell which series they are for.
 async fn take(State(web): Shared, Json(body): Json<Take>) -> Answer<i64> {
     let mut series = body.goal.series(&web)?;
+    if series.kind == Kind::Other {
+        return Err(anyhow::anyhow!("files are added to this folder as they are").into());
+    }
     let info = web.app.engine.inspect(&body.source).await?;
     let mut picks = Vec::new();
     for taken in &body.files {
@@ -1136,6 +1205,9 @@ async fn start(State(web): Shared, Json(body): Json<Start>) -> Answer<i64> {
         .root(body.root_id)?
         .ok_or_else(Failure::missing)?
         .kind;
+    if kind == Kind::Other {
+        return Err(anyhow::anyhow!("this library takes watches instead").into());
+    }
     // A later season goes by a name of its own, and is not this follow's.
     let seasons = match body.names.len() {
         0 | 1 => Vec::new(),
@@ -1166,7 +1238,7 @@ async fn start(State(web): Shared, Json(body): Json<Start>) -> Answer<i64> {
         height: body.height.filter(|_| kind == Kind::Anime),
         edition: match kind {
             Kind::Anime => body.edition,
-            Kind::Manga => Edition::default(),
+            Kind::Manga | Kind::Other => Edition::default(),
         },
         season: body
             .season

@@ -54,6 +54,19 @@ impl Browser {
 
 /// Read a feed, or give the answer of a moment ago again.
 pub async fn read(app: &App, url: &str) -> Result<Arc<Vec<FeedEntry>>> {
+    recall(app, url, app.engine.feed(url)).await
+}
+
+/// The same for a page that may be a list instead of a feed.
+pub async fn read_page(app: &App, url: &str, later: bool) -> Result<Arc<Vec<FeedEntry>>> {
+    recall(app, &format!("page {url}"), app.engine.listing(url, later)).await
+}
+
+async fn recall(
+    app: &App,
+    url: &str,
+    ask: impl Future<Output = Result<Vec<FeedEntry>>>,
+) -> Result<Arc<Vec<FeedEntry>>> {
     let kept = |answers: &Answers| {
         answers
             .get(url)
@@ -64,7 +77,7 @@ pub async fn read(app: &App, url: &str) -> Result<Arc<Vec<FeedEntry>>> {
         return Ok(entries);
     }
     app.browser.turn().await;
-    let entries = Arc::new(app.engine.feed(url).await?);
+    let entries = Arc::new(ask.await?);
     let mut answers = app.browser.answers.lock();
     answers.retain(|_, (at, _)| at.elapsed() < FRESH);
     answers.insert(url.to_owned(), (Instant::now(), entries.clone()));
@@ -165,6 +178,7 @@ fn feed_addresses(address: &str, kind: Kind) -> Result<Vec<String>> {
         let category = match kind {
             Kind::Anime => "5070",
             Kind::Manga => "7000",
+            Kind::Other => bail!("a watch has addresses of its own"),
         };
         let category = value("cat").unwrap_or_else(|| category.into());
         let key = value("apikey").map_or(String::new(), |key| format!("&apikey={key}"));
@@ -194,6 +208,7 @@ fn feed_addresses(address: &str, kind: Kind) -> Result<Vec<String>> {
         match kind {
             Kind::Anime => "1_2",
             Kind::Manga => "3_1",
+            Kind::Other => "0_0",
         }
         .into()
     });
@@ -537,7 +552,7 @@ async fn review(app: &App) -> Result<()> {
     let followed: BTreeSet<i64> = app.store.follows()?.iter().map(|f| f.series_id).collect();
     let mut waiting = Vec::new();
     for series in app.store.all_series()? {
-        if followed.contains(&series.id) {
+        if series.kind == Kind::Other || followed.contains(&series.id) {
             continue;
         }
         let files = app.store.files(series.id)?;

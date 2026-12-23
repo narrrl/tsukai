@@ -201,6 +201,7 @@ pub fn missing(series: &Series, items: &[Item]) -> Vec<Item> {
                 .map(|number| Item::Chapter(number.to_string()))
                 .collect()
         }
+        Kind::Other => Vec::new(),
     }
 }
 
@@ -217,6 +218,7 @@ pub fn stated_item(title: &str, release: &Release, kind: Kind) -> Option<Item> {
             })
         }),
         Kind::Manga => layout::reads_as(kind, None, &format!("{title}.cbz")),
+        Kind::Other => None,
     }
 }
 
@@ -517,6 +519,9 @@ pub async fn apply(app: &App, series: &Series, changes: &[Change]) -> Result<()>
 pub async fn merge(app: &App, from: &Series, into: &Series) -> Result<()> {
     if from.id == into.id || from.root_id != into.root_id {
         bail!("only two series of the same library can be merged");
+    }
+    if from.kind == Kind::Other {
+        bail!("these folders are put together in Drive");
     }
     let (Some(source), Some(target)) = (&from.folder_uid, &into.folder_uid) else {
         bail!("both series need a folder in Drive");

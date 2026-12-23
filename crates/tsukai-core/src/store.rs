@@ -15,6 +15,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::edition::Edition;
+use crate::errand::{Errand, Place, Progress, Told};
 use crate::follow::Rule;
 use crate::plan::{Library, Owned};
 use crate::release::{Item, Kind};
@@ -25,6 +26,7 @@ const STEPS: &[Step] = &[
     Step::Sql(include_str!("schema.sql")),
     Step::Sql(include_str!("schema-2.sql")),
     Step::Sql(include_str!("schema-3.sql")),
+    Step::Sql(include_str!("schema-4.sql")),
 ];
 /// "TSUK"
 const SCHEMA: Schema = Schema::new(STEPS).application_id(0x5453_554b);
@@ -83,6 +85,20 @@ text_enum! {
         Wanted => "wanted",
         Filed => "filed",
         Held => "held",
+    }
+}
+
+text_enum! {
+    FindState {
+        /// Found in the past, and shown to the owner.
+        Found => "found",
+        /// To be downloaded when its turn comes.
+        Wanted => "wanted",
+        Queued => "queued",
+        /// Not wanted.
+        Passed => "passed",
+        /// Could not be read, however often it was tried.
+        Failed => "failed",
     }
 }
 
@@ -196,6 +212,8 @@ pub struct Job {
     pub filed_at: Option<i64>,
     /// Its owner knows that nobody shares it.
     pub unshared_told: bool,
+    /// One of many from the past, whose arrival is no news.
+    pub quiet: bool,
     pub files: Vec<JobFile>,
 }
 
@@ -236,6 +254,37 @@ pub struct Event {
     pub text: String,
 }
 
+/// An errand and the folder it is for.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct StoredErrand {
+    pub id: i64,
+    pub series_id: i64,
+    pub enabled: bool,
+    pub rule: Errand,
+    pub progress: Progress,
+    pub created_at: i64,
+    pub found_at: Option<i64>,
+}
+
+/// An entry of a site that fits an errand.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Find {
+    #[serde(skip)]
+    pub errand_id: i64,
+    /// What identifies it: its hash where that is known.
+    pub release: String,
+    pub title: String,
+    #[serde(skip)]
+    pub source: String,
+    pub size: Option<u64>,
+    pub published: Option<i64>,
+    /// It was out before the errand began.
+    pub past: bool,
+    pub state: FindState,
+    pub attempts: u32,
+    pub error: Option<String>,
+}
+
 pub struct Store {
     conn: Mutex<Connection>,
 }
@@ -259,10 +308,10 @@ where
 
 fn kind(row: &Row<'_>) -> rusqlite::Result<Kind> {
     let text: String = row.get("kind")?;
-    Ok(if text == "manga" {
-        Kind::Manga
-    } else {
-        Kind::Anime
+    Ok(match text.as_str() {
+        "manga" => Kind::Manga,
+        "other" => Kind::Other,
+        _ => Kind::Anime,
     })
 }
 
@@ -340,6 +389,7 @@ fn job(row: &Row<'_>) -> rusqlite::Result<Job> {
         updated_at: row.get("updated_at")?,
         filed_at: row.get("filed_at")?,
         unshared_told: row.get("unshared_told")?,
+        quiet: row.get("quiet")?,
         files: Vec::new(),
     })
 }
@@ -358,6 +408,66 @@ fn job_file(row: &Row<'_>) -> rusqlite::Result<JobFile> {
         rule: json(row, "rule")?,
         state: parsed(row, "state")?,
         node_uid: row.get("node_uid")?,
+        error: row.get("error")?,
+    })
+}
+
+fn errand(row: &Row<'_>) -> rusqlite::Result<StoredErrand> {
+    Ok(StoredErrand {
+        id: row.get("id")?,
+        series_id: row.get("series_id")?,
+        enabled: row.get("enabled")?,
+        rule: json(row, "rule")?,
+        progress: json(row, "progress")?,
+        created_at: row.get("created_at")?,
+        found_at: row.get("found_at")?,
+    })
+}
+
+fn stored_errand(conn: &Connection, id: i64) -> rusqlite::Result<Option<StoredErrand>> {
+    conn.query_row("SELECT * FROM errands WHERE id = ?1", [id], errand)
+        .optional()
+}
+
+/// What waits for its download and is not wanted by a changed rule. Who
+/// uploaded it is not known any more.
+fn unfit(conn: &Connection, errand_id: i64, rule: &Errand) -> rusqlite::Result<Vec<String>> {
+    let rule = Errand {
+        uploader: None,
+        ..rule.clone()
+    };
+    let Ok(judge) = rule.judge() else {
+        return Ok(Vec::new());
+    };
+    let mut statement =
+        conn.prepare("SELECT * FROM finds WHERE errand_id = ?1 AND state = 'wanted'")?;
+    let waiting = statement.query_map([errand_id], find)?;
+    let mut out = Vec::new();
+    for waiting in waiting {
+        let waiting = waiting?;
+        let told = Told {
+            title: &waiting.title,
+            size: waiting.size,
+            uploader: None,
+        };
+        if judge.refuses(&Place::default(), &told).is_some() {
+            out.push(waiting.release);
+        }
+    }
+    Ok(out)
+}
+
+fn find(row: &Row<'_>) -> rusqlite::Result<Find> {
+    Ok(Find {
+        errand_id: row.get("errand_id")?,
+        release: row.get("release")?,
+        title: row.get("title")?,
+        source: row.get("source")?,
+        size: row.get::<_, Option<i64>>("size")?.map(|size| size as u64),
+        published: row.get("published")?,
+        past: row.get("past")?,
+        state: parsed(row, "state")?,
+        attempts: row.get("attempts")?,
         error: row.get("error")?,
     })
 }
@@ -548,6 +658,7 @@ impl Store {
             let dropped = tx.execute(
                 "DELETE FROM series WHERE id = ?1
                  AND NOT EXISTS (SELECT 1 FROM follows WHERE series_id = ?1)
+                 AND NOT EXISTS (SELECT 1 FROM errands WHERE series_id = ?1)
                  AND NOT EXISTS (SELECT 1 FROM job_files WHERE series_id = ?1 AND state != 'filed')",
                 [id],
             )?;
@@ -643,7 +754,8 @@ impl Store {
         self.run(
             &format!(
                 "DELETE FROM series AS s WHERE {BARE}
-                 AND NOT EXISTS (SELECT 1 FROM follows WHERE series_id = s.id)"
+                 AND NOT EXISTS (SELECT 1 FROM follows WHERE series_id = s.id)
+                 AND NOT EXISTS (SELECT 1 FROM errands WHERE series_id = s.id)"
             ),
             [],
         )?;
@@ -918,6 +1030,17 @@ impl Store {
         Ok(self.fill(found.into_iter().collect())?.pop())
     }
 
+    pub fn job_of(&self, info_hash: &str) -> Result<Option<Job>> {
+        let found = self.one("SELECT * FROM jobs WHERE info_hash = ?1", [info_hash], job)?;
+        Ok(self.fill(found.into_iter().collect())?.pop())
+    }
+
+    /// Let a job arrive without a mail.
+    pub fn hush_job(&self, id: i64) -> Result<()> {
+        self.run("UPDATE jobs SET quiet = 1 WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
     /// Queue files of a torrent.
     ///
     /// A torrent that is already known gets the new files added: a weekly pack
@@ -1055,6 +1178,219 @@ impl Store {
         Ok(())
     }
 
+    // Errands
+
+    pub fn errands(&self) -> Result<Vec<StoredErrand>> {
+        self.all("SELECT * FROM errands ORDER BY id", [], errand)
+    }
+
+    pub fn errand(&self, id: i64) -> Result<Option<StoredErrand>> {
+        self.one("SELECT * FROM errands WHERE id = ?1", [id], errand)
+    }
+
+    pub fn add_errand(&self, series_id: i64, rule: &Errand, now: i64) -> Result<i64> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO errands (series_id, rule, progress, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                series_id,
+                serde_json::to_string(rule)?,
+                serde_json::to_string(&Progress::begin(rule))?,
+                now
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Change an errand. One that looks for something else begins anew: what is
+    /// out by now is no news to it, it looks back again, and what waited for an
+    /// answer is found once more if it still fits.
+    pub fn update_errand(&self, id: i64, rule: &Errand, enabled: bool, now: i64) -> Result<bool> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let Some(known) = stored_errand(&tx, id)? else {
+            return Ok(false);
+        };
+        tx.execute(
+            "UPDATE errands SET enabled = ?2, rule = ?3 WHERE id = ?1",
+            params![id, enabled, serde_json::to_string(rule)?],
+        )?;
+        if !known.rule.looks_alike(rule) {
+            let progress = Progress::begin(rule);
+            tx.execute(
+                "UPDATE errands SET created_at = ?2, progress = ?3 WHERE id = ?1",
+                params![id, now, serde_json::to_string(&progress)?],
+            )?;
+            tx.execute(
+                "DELETE FROM finds WHERE errand_id = ?1 AND state = 'found'",
+                [id],
+            )?;
+            for release in unfit(&tx, id, rule)? {
+                tx.execute(
+                    "DELETE FROM finds WHERE errand_id = ?1 AND release = ?2",
+                    params![id, release],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn remove_errand(&self, id: i64) -> Result<()> {
+        self.run("DELETE FROM errands WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// Note what a reading brought, together with how far it got. An entry
+    /// that is known stays as it is. Nothing is noted when the rule has been
+    /// changed since `errand` was looked up; returns whether it was not.
+    pub fn note_finds(&self, errand: &StoredErrand, finds: &[Find], now: i64) -> Result<bool> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let known = stored_errand(&tx, errand.id)?;
+        if known.is_none_or(|known| known.rule != errand.rule) {
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE errands SET progress = ?2 WHERE id = ?1",
+            params![errand.id, serde_json::to_string(&errand.progress)?],
+        )?;
+        let mut news = false;
+        for find in finds {
+            let added = tx.execute(
+                "INSERT INTO finds
+                 (errand_id, release, title, source, size, published, past, state, at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT (errand_id, release) DO NOTHING",
+                params![
+                    errand.id,
+                    find.release,
+                    find.title,
+                    find.source,
+                    find.size.map(|size| size as i64),
+                    find.published,
+                    find.past,
+                    find.state.as_str(),
+                    now
+                ],
+            )?;
+            news |= added > 0 && find.state == FindState::Wanted;
+        }
+        if news {
+            tx.execute(
+                "UPDATE errands SET found_at = ?2 WHERE id = ?1",
+                params![errand.id, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// What an errand found, the latest first.
+    pub fn finds(&self, errand_id: i64, state: FindState) -> Result<Vec<Find>> {
+        self.all(
+            "SELECT * FROM finds WHERE errand_id = ?1 AND state = ?2
+             ORDER BY published DESC, title",
+            params![errand_id, state.as_str()],
+            find,
+        )
+    }
+
+    /// How many finds of an errand are in a state, and how large they are.
+    pub fn count_finds(&self, errand_id: i64, state: FindState) -> Result<(u64, u64)> {
+        let found = self.one(
+            "SELECT count(*), coalesce(sum(size), 0) FROM finds
+             WHERE errand_id = ?1 AND state = ?2",
+            params![errand_id, state.as_str()],
+            |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64)),
+        )?;
+        Ok(found.unwrap_or_default())
+    }
+
+    /// What to download next: new before past, the latest first.
+    pub fn next_find(&self, now: i64) -> Result<Option<Find>> {
+        self.one(
+            "SELECT f.* FROM finds f JOIN errands e ON e.id = f.errand_id
+             WHERE f.state = 'wanted' AND f.retry_at <= ?1 AND e.enabled
+             ORDER BY f.past, f.published DESC, f.title LIMIT 1",
+            [now],
+            find,
+        )
+    }
+
+    pub fn set_find(&self, find: &Find, state: FindState) -> Result<()> {
+        self.run(
+            "UPDATE finds SET state = ?3, error = NULL WHERE errand_id = ?1 AND release = ?2",
+            params![find.errand_id, find.release, state.as_str()],
+        )?;
+        Ok(())
+    }
+
+    pub fn find_failed(
+        &self,
+        find: &Find,
+        state: FindState,
+        error: &str,
+        retry_at: i64,
+    ) -> Result<()> {
+        self.run(
+            "UPDATE finds SET state = ?3, error = ?4, retry_at = ?5, attempts = attempts + 1
+             WHERE errand_id = ?1 AND release = ?2",
+            params![
+                find.errand_id,
+                find.release,
+                state.as_str(),
+                error,
+                retry_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Take these finds, whatever became of them so far.
+    pub fn take_finds(&self, errand_id: i64, chosen: &[String]) -> Result<usize> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let mut taken = 0;
+        for release in chosen {
+            taken += tx.execute(
+                "UPDATE finds SET state = 'wanted', attempts = 0, retry_at = 0, error = NULL
+                 WHERE errand_id = ?1 AND release = ?2
+                 AND state IN ('found', 'passed', 'failed')",
+                params![errand_id, release],
+            )?;
+        }
+        tx.commit()?;
+        Ok(taken)
+    }
+
+    /// Take everything that waits for an answer, and pass on these.
+    pub fn take_finds_except(&self, errand_id: i64, passed: &[String]) -> Result<usize> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        for release in passed {
+            tx.execute(
+                "UPDATE finds SET state = 'passed'
+                 WHERE errand_id = ?1 AND release = ?2 AND state = 'found'",
+                params![errand_id, release],
+            )?;
+        }
+        let taken = tx.execute(
+            "UPDATE finds SET state = 'wanted' WHERE errand_id = ?1 AND state = 'found'",
+            [errand_id],
+        )?;
+        tx.commit()?;
+        Ok(taken)
+    }
+
+    /// Pass on whatever is in a state.
+    pub fn pass_finds(&self, errand_id: i64, state: FindState) -> Result<usize> {
+        self.run(
+            "UPDATE finds SET state = 'passed' WHERE errand_id = ?1 AND state = ?2",
+            params![errand_id, state.as_str()],
+        )
+    }
+
     // Decisions
 
     /// Ask something once. Asking about the same subject again changes nothing,
@@ -1127,6 +1463,21 @@ impl Store {
     ) -> Result<()> {
         self.run(
             "INSERT INTO events (at, kind, series_id, text) VALUES (?1, ?2, ?3, ?4)",
+            params![now, kind.as_str(), series_id, text],
+        )?;
+        Ok(())
+    }
+
+    /// The same for something not worth a mail.
+    pub fn quiet_event(
+        &self,
+        kind: EventKind,
+        series_id: Option<i64>,
+        text: &str,
+        now: i64,
+    ) -> Result<()> {
+        self.run(
+            "INSERT INTO events (at, kind, series_id, text, mailed) VALUES (?1, ?2, ?3, ?4, 1)",
             params![now, kind.as_str(), series_id, text],
         )?;
         Ok(())
@@ -1215,6 +1566,7 @@ fn event(row: &Row<'_>) -> rusqlite::Result<Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::seeding::SeedPolicy;
 
     fn library_file(uid: &str, item: &str) -> LibraryFile {
         LibraryFile {
@@ -1377,6 +1729,113 @@ mod tests {
         assert!(store.has_seen(id, "r").unwrap());
         assert!(store.update_follow(id, &Rule::default(), true).unwrap());
         assert!(!store.has_seen(id, "r").unwrap());
+    }
+
+    fn found(errand_id: i64, release: &str, past: bool, state: FindState) -> Find {
+        Find {
+            errand_id,
+            release: release.into(),
+            title: format!("Harbor {release}"),
+            source: String::new(),
+            size: Some(5),
+            published: Some(1),
+            past,
+            state,
+            attempts: 0,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn a_database_of_the_version_before_keeps_its_follows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tsukai.db");
+        {
+            let mut conn = Connection::open(&path).unwrap();
+            let before = Schema::new(&STEPS[..3]).application_id(0x5453_554b);
+            before.migrate(&mut conn).unwrap();
+            conn.execute_batch(
+                "INSERT INTO roots (id, uid, name, kind) VALUES (1, 'r', 'Anime', 'anime');
+                 INSERT INTO series (id, root_id, title, created_at) VALUES (1, 1, 'Harbor', 1);
+                 INSERT INTO follows (series_id, rule, created_at)
+                 VALUES (1, '{\"titles\":[\"Harbor\"]}', 1);
+                 INSERT INTO jobs (info_hash, source, title, state, created_at, updated_at)
+                 VALUES ('ab', 's', 'Harbor - 01', 'seeding', 1, 1);",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.follows().unwrap()[0].rule.titles, ["Harbor"]);
+        assert!(!store.open_jobs().unwrap()[0].quiet);
+        assert!(store.errands().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_folder_with_an_errand_stays_without_a_file() {
+        let (store, root, series) = with_series();
+        store.add_errand(series, &Errand::default(), 1).unwrap();
+        store.forget_bare().unwrap();
+        store.record_scan(root, &[], 2).unwrap();
+        assert!(store.series(series).unwrap().is_some());
+    }
+
+    #[test]
+    fn new_entries_come_before_past_ones_and_unticked_ones_never() {
+        let (store, _, series) = with_series();
+        let id = store.add_errand(series, &Errand::default(), 1).unwrap();
+        let errand = store.errand(id).unwrap().unwrap();
+        let finds = [
+            found(id, "a", true, FindState::Found),
+            found(id, "b", true, FindState::Found),
+            found(id, "c", false, FindState::Wanted),
+        ];
+        assert!(store.note_finds(&errand, &finds, 1).unwrap());
+        assert_eq!(store.count_finds(id, FindState::Found).unwrap(), (2, 10));
+        assert_eq!(store.take_finds_except(id, &["a".into()]).unwrap(), 1);
+        let mut order = Vec::new();
+        while let Some(next) = store.next_find(1).unwrap() {
+            store.set_find(&next, FindState::Queued).unwrap();
+            order.push(next.release);
+        }
+        assert_eq!(order, ["c", "b"]);
+        // Found once more, it is still not wanted.
+        store.note_finds(&errand, &finds, 2).unwrap();
+        assert_eq!(store.count_finds(id, FindState::Found).unwrap().0, 0);
+        // Unless its owner thinks better of it.
+        assert_eq!(store.take_finds(id, &["a".into()]).unwrap(), 1);
+        assert_eq!(store.pass_finds(id, FindState::Wanted).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_reading_for_a_rule_since_changed_counts_for_nothing() {
+        let (store, _, series) = with_series();
+        let id = store.add_errand(series, &Errand::default(), 1).unwrap();
+        let before = store.errand(id).unwrap().unwrap();
+        let waiting = [
+            found(id, "a", false, FindState::Wanted),
+            found(id, "b", false, FindState::Wanted),
+        ];
+        store.note_finds(&before, &waiting, 1).unwrap();
+        let rule = Errand {
+            words: "harbor a".into(),
+            excluded: vec!["harbor b".into()],
+            ..Errand::default()
+        };
+        assert!(store.update_errand(id, &rule, true, 9).unwrap());
+        assert_eq!(store.errand(id).unwrap().unwrap().created_at, 9);
+        let late = [found(id, "d", false, FindState::Wanted)];
+        assert!(!store.note_finds(&before, &late, 1).unwrap());
+        let left = store.finds(id, FindState::Wanted).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].release, "a");
+        // How it is shared afterwards changes nothing about what is found.
+        let shared = Errand {
+            seeding: Some(SeedPolicy::None),
+            ..rule
+        };
+        assert!(store.update_errand(id, &shared, true, 20).unwrap());
+        let errand = store.errand(id).unwrap().unwrap();
+        assert_eq!((errand.created_at, errand.rule), (9, shared));
     }
 
     #[test]

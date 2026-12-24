@@ -700,6 +700,38 @@ fn a_special_and_films_that_came_with_their_season() {
     assert!(plan(&story, &shelves, &[], Layout::Seasons).is_empty());
 }
 
+/// The disc of a film brings its menu, and both were filed as extras.
+#[test]
+fn the_menu_beside_a_film_is_not_the_film() {
+    const FILM: &str = "[Oak-Raws] Harbor the Movie [BDRip 3840x1612 HEVC HDR TrueHD].mkv";
+    const MENU: &str =
+        "[Oak-Raws] Harbor the Movie (BD Menu) [BDRip 3840x2160 HEVC HDR TrueHD].mkv";
+    let entries = linked(
+        vec![
+            entry(1, "TV", &["Harbor"], 13, 2018),
+            entry(3, "MOVIE", &["Harbor: the Movie"], 1, 2020),
+        ],
+        vec![],
+    );
+    let season = run("", "S01E{}-A Letter.mkv", 1..=13);
+    let shelves = [
+        shelf(1, "Harbor", Some(1), &borrowed(&season)),
+        shelf(
+            2,
+            "Harbor: the Movie",
+            Some(3),
+            &[("Extras", FILM), ("Extras", MENU)],
+        ),
+    ];
+    let story = one(&entries, &shelves);
+    let found: Vec<_> = sum(&story).into_iter().map(|p| (p.0, p.1)).collect();
+    assert_eq!(found, [(1, 13), (3, 1)]);
+    assert!(story.twice.is_empty(), "{:?}", story.twice);
+    let moves = plan(&story, &shelves, &[], Layout::Entries).moves;
+    let moved: Vec<_> = moves.iter().map(|step| step.name.as_str()).collect();
+    assert_eq!(moved, [FILM]);
+}
+
 #[test]
 fn a_file_of_two_episodes_is_both() {
     let entries = linked(vec![entry(1, "TV", &["Harbor"], 6, 2000)], Vec::new());

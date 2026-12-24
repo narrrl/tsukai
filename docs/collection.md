@@ -47,7 +47,9 @@ only when that is turned on.
   episodes. When as many files are left over as the specials beside the season
   have episodes, they are those.
 - **Films among the extras** of a show, as `Extras/Harbor Gaiden (2019)`. The name
-  has to be that of one film, or the beginning of only one. Other extras stay.
+  has to be that of one film, or the beginning of only one. Other extras stay,
+  and so does what calls itself a menu or a trailer. A film that lies in `Extras`
+  of its own folder is moved out of it.
 - **Two episodes in one file**, as `133-134`. It counts as both.
 - **Files that fit nowhere.** With more than two of them, nothing is said about
   what is missing.

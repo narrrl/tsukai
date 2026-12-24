@@ -1157,7 +1157,10 @@ fn is_beside(file: &LibraryFile) -> bool {
 /// of `Harbor Gaiden: The Long Night`.
 fn film_called(file: &LibraryFile, slots: &[Slot]) -> Option<usize> {
     let parsed = naming::parse(&file.name);
-    if parsed.is_episode() || parsed.is_credits() {
+    let bonus = slots
+        .iter()
+        .all(|slot| pack::is_bonus(&file.name, &slot.entry.meta.titles));
+    if parsed.is_episode() || parsed.is_credits() || bonus {
         return None;
     }
     let name = Release::parse(&file.name, Kind::Anime)

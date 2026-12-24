@@ -305,11 +305,15 @@ fn by_entry(story: &Story, shelves: &HashMap<i64, &Shelf>, plan: &mut Plan) {
             let nested = part.role == Role::Season
                 && whole.contains(&from)
                 && layout::season_of(&file.folder).is_some_and(|season| season > 1);
-            if !done.insert(&file.uid) || (into == Into::Series(from) && !nested) {
+            // A film taken for an extra of itself.
+            let hidden =
+                part.role != Role::Season && file.folder.rsplit('/').any(layout::is_extras);
+            let stays = into == Into::Series(from);
+            if !done.insert(&file.uid) || (stays && !nested && !hidden) {
                 continue;
             }
             // Another cut of a film, in a folder of its own.
-            let cut = part.role != Role::Season && homes.contains_key(&part.id);
+            let cut = !stays && part.role != Role::Season && homes.contains_key(&part.id);
             if cut && whole.contains(&from) {
                 continue;
             }

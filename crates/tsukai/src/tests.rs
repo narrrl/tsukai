@@ -491,6 +491,49 @@ async fn a_job_cancelled_during_its_upload_stays_cancelled() {
     assert!(case.events(EventKind::Held).is_empty());
 }
 
+/// Without its library a download has nowhere to go, wherever it stands.
+#[tokio::test]
+async fn downloads_for_a_removed_library_are_given_up() {
+    for steps in 0..3 {
+        let case = Case::new(Kind::Anime);
+        case.follow(season_three());
+        let title = "[Oak] Harbor - S03E12";
+        case.engine
+            .release(1, title, &[("[Oak] Harbor - S03E12.mkv", b"video")]);
+        watch::poll(&case.app).await.unwrap();
+        for _ in 0..steps {
+            pipeline::advance(&case.app).await.unwrap();
+        }
+        let (root, series) = case.app.store.remove_root(case.root).unwrap().unwrap();
+        assert_eq!((root.name.as_str(), series), ("Library", 1));
+        assert!(case.app.store.remove_root(case.root).unwrap().is_none());
+        case.work().await;
+        assert_eq!(case.states(), [JobState::Cancelled], "after {steps}");
+        assert!(case.engine.state.lock().running.is_empty());
+        assert_eq!(case.drive.uploads(), 0);
+        // Nothing is left to say about it.
+        crate::upkeep::scan_all(&case.app).await.unwrap();
+        assert!(case.states().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_library_that_works_does_not_hide_one_that_fails() {
+    let case = Case::new(Kind::Anime);
+    let root = FakeDrive::ROOT;
+    let folder = case.drive.create_folder(root, "Attic").await.unwrap();
+    let store = &case.app.store;
+    let attic = store.add_root(&folder, "Attic", Kind::Manga).unwrap();
+    // The first by name is read first.
+    case.drive.fail_next("scan");
+    crate::upkeep::scan_all(&case.app).await.unwrap();
+    let errors = case.app.health.lock().scan_errors.clone();
+    assert_eq!(errors.keys().copied().collect::<Vec<_>>(), [attic]);
+    assert!(errors[&attic].starts_with("Attic: "), "{errors:?}");
+    crate::upkeep::scan_all(&case.app).await.unwrap();
+    assert!(case.app.health.lock().scan_errors.is_empty());
+}
+
 /// Cancelled while the engine still looks for the torrent.
 #[tokio::test]
 async fn a_job_cancelled_before_the_engine_has_it_is_taken_out_again() {
@@ -1426,6 +1469,57 @@ mod site {
             .ask("DELETE", &format!("/api/series/{id}"), Value::Null)
             .await;
         assert_eq!(gone.0, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn long_answers_are_compressed_for_who_can_read_them() {
+        let mut site = Site::new();
+        site.set_up().await;
+        for (accepts, encoding) in [(Some("gzip, br"), Some("gzip")), (None, None)] {
+            let mut request = Request::builder()
+                .uri("/api/home")
+                .header(header::HOST, "tsukai.test")
+                .header(header::COOKIE, site.cookie.as_ref().unwrap());
+            if let Some(accepts) = accepts {
+                request = request.header(header::ACCEPT_ENCODING, accepts);
+            }
+            let request = request.body(Body::empty()).unwrap();
+            let response = site.router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let own = response.headers().get(header::CONTENT_ENCODING);
+            assert_eq!(own.map(|own| own.to_str().unwrap()), encoding);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_removed_library_is_noted_and_its_upload_stops() {
+        let mut site = Site::new();
+        site.set_up().await;
+        site.case.follow(season_three());
+        let title = "[Oak] Harbor - S03E12";
+        let file = format!("{title}.mkv");
+        site.case.engine.release(1, title, &[(&file, b"video")]);
+        watch::poll(&site.case.app).await.unwrap();
+        site.case.drive.stall_uploads(true);
+        let app = site.case.app.clone();
+        let work = tokio::spawn(async move {
+            for _ in 0..3 {
+                pipeline::advance(&app).await.unwrap();
+            }
+        });
+        site.case.drive.stalled().await;
+        let path = format!("/api/roots/{}", site.case.root);
+        let (status, _) = site.ask("DELETE", &path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        let patience = std::time::Duration::from_secs(10);
+        tokio::time::timeout(patience, work).await.unwrap().unwrap();
+        site.case.drive.stall_uploads(false);
+        assert_eq!(site.case.drive.uploads(), 0);
+        let notes = site.case.events(EventKind::Info);
+        assert!(notes[0].contains("Library was removed"), "{notes:?}");
+        assert!(site.case.events(EventKind::Held).is_empty());
+        let (status, _) = site.ask("DELETE", &path, Value::Null).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

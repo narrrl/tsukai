@@ -1,5 +1,6 @@
 //! The running service: what every part of it shares.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -53,7 +54,8 @@ pub struct Health {
     pub signed_out_told: bool,
     pub disk_told: bool,
     pub mail_error: Option<String>,
-    pub scan_error: Option<String>,
+    /// By library: one that can be read says nothing about another.
+    pub scan_errors: BTreeMap<i64, String>,
 }
 
 impl App {

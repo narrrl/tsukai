@@ -15,24 +15,41 @@ const DAY: i64 = 86_400;
 
 /// Scan the libraries that changed.
 pub async fn scan_all(app: &App) -> Result<()> {
+    app.store.forget_empty_jobs()?;
     for root in app.store.roots()? {
-        let result = scan(app, &root, false).await;
-        match result {
-            Ok(()) => app.health.lock().scan_error = None,
+        match scan(app, &root, false).await {
             Err(e) if is_signed_out(&e) => {
                 app.tell_signed_out();
                 return Ok(());
             }
-            Err(e) => {
-                tracing::warn!("could not scan {}: {e:#}", root.name);
-                app.health.lock().scan_error = Some(format!("{}: {e:#}", root.name));
-            }
+            Err(e) => tracing::warn!("could not scan {}: {e:#}", root.name),
+            Ok(()) => {}
         }
     }
     Ok(())
 }
 
+/// Read a library again if anything in it changed, or in any case with `force`,
+/// and keep in mind whether that worked.
 pub async fn scan(app: &App, root: &Root, force: bool) -> Result<()> {
+    let result = look(app, root, force).await;
+    // One that was removed in the meantime is nobody's trouble any more.
+    let here = app.store.root(root.id)?.is_some();
+    let mut health = app.health.lock();
+    match &result {
+        Err(e) if here && is_signed_out(e) => {}
+        Err(e) if here => {
+            let error = format!("{}: {e:#}", root.name);
+            health.scan_errors.insert(root.id, error);
+        }
+        _ => {
+            health.scan_errors.remove(&root.id);
+        }
+    }
+    result
+}
+
+async fn look(app: &App, root: &Root, force: bool) -> Result<()> {
     if !force && root.scanned_at.is_some() && !app.drive.changed(&root.uid).await? {
         return Ok(());
     }

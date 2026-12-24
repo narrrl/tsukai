@@ -54,6 +54,9 @@ pub async fn advance(app: &App) -> Result<()> {
         }
         let status = torrents.as_ref().and_then(|all| all.get(&job.info_hash));
         let result = match (job.state, &torrents) {
+            (JobState::Seeding, _) => Ok(()),
+            // Its library was removed, so there is nowhere to put it.
+            (_, Some(_)) if job.files.is_empty() => cancel(app, job.id).await,
             (JobState::Queued, Some(all)) => start(app, &job, status, all).await,
             (JobState::Downloading, Some(_)) => check(app, &job, status).await,
             (JobState::Uploading, _) => upload(app, &job).await,
@@ -121,7 +124,7 @@ fn failed(app: &App, job: &Job, error: &anyhow::Error) -> Result<()> {
     if app
         .store
         .job(job.id)?
-        .is_none_or(|own| own.state != job.state)
+        .is_none_or(|own| own.state != job.state || own.files.is_empty())
     {
         // Cancelled in the middle of it, which takes its files away.
         tracing::debug!(job = job.id, "was given up: {error:#}");
@@ -312,7 +315,8 @@ async fn upload(app: &App, job: &Job) -> Result<()> {
     Ok(())
 }
 
-/// Resolves once a job that is being uploaded has been cancelled.
+/// Resolves once a job that is being uploaded has been cancelled, or its
+/// library removed.
 async fn given_up(app: &App, id: i64) -> Result<()> {
     loop {
         let told = app.cancelled.notified();
@@ -322,7 +326,7 @@ async fn given_up(app: &App, id: i64) -> Result<()> {
         if app
             .store
             .job(id)?
-            .is_none_or(|own| own.state == JobState::Cancelled)
+            .is_none_or(|own| own.state == JobState::Cancelled || own.files.is_empty())
         {
             return Ok(());
         }

@@ -19,7 +19,7 @@ use tsukai_core::layout;
 use tsukai_core::pack::{self, Pack, Part, Season};
 use tsukai_core::plan::{Pick, TorrentFile};
 use tsukai_core::release::{Item, Kind, Release, version};
-use tsukai_core::store::{FindState, Follow, Meta, Root, Series};
+use tsukai_core::store::{EventKind, FindState, Follow, Meta, Root, Series};
 use tsukai_drive::{DISCLOSURE, Entry, LoginStep, Volume};
 use tsukai_engine::TorrentInfo;
 use zeroize::Zeroizing;
@@ -165,7 +165,7 @@ async fn home(State(web): Shared) -> Answer<Value> {
         "proton": web.account.username(),
         "free_bytes": free_space(&web.app.downloads).ok(),
         "mail_error": health.mail_error,
-        "scan_error": health.scan_error,
+        "scan_errors": health.scan_errors.values().collect::<Vec<_>>(),
     })))
 }
 
@@ -296,7 +296,6 @@ async fn add_root(State(web): Shared, Json(body): Json<NewRoot>) -> Answer<i64> 
     tokio::spawn(async move {
         if let Err(e) = upkeep::scan(&app, &root, true).await {
             tracing::warn!("could not scan {}: {e:#}", root.name);
-            app.health.lock().scan_error = Some(format!("{}: {e:#}", root.name));
         }
     });
     Ok(Json(id))
@@ -304,7 +303,17 @@ async fn add_root(State(web): Shared, Json(body): Json<NewRoot>) -> Answer<i64> 
 
 /// Forget a library here. Nothing changes in Drive.
 async fn remove_root(State(web): Shared, Path(id): Path<i64>) -> Answer<()> {
-    web.app.store.remove_root(id)?;
+    let app = &web.app;
+    let (root, series) = app.store.remove_root(id)?.ok_or_else(Failure::missing)?;
+    let text = format!(
+        "The library {} was removed here, with {series} series. Drive keeps its files.",
+        root.name
+    );
+    app.note(EventKind::Info, None, &text);
+    app.health.lock().scan_errors.remove(&id);
+    // What was on its way there is given up.
+    app.cancelled.notify_waiters();
+    app.nudge.notify_one();
     Ok(Json(()))
 }
 

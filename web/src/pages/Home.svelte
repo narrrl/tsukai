@@ -72,7 +72,7 @@
     else if (!home.engine.device) list.push('Downloads run without a VPN. Every peer sees this server’s address.')
     else if (!home.engine.forwarded) list.push('The VPN forwards no port, so fewer peers can be reached.')
     if (home.mail_error) list.push(`Mail is not sent: ${home.mail_error}`)
-    if (home.scan_error) list.push(`The library could not be read: ${home.scan_error}`)
+    for (const error of home.scan_errors) list.push(`A library could not be read. ${error}`)
     for (const feed of home.feeds)
       if (feed.state.failures > 2) list.push(`${new URL(feed.url).host} does not answer: ${feed.state.error}`)
     return list

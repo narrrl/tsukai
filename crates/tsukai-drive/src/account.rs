@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use parking_lot::{Mutex, RwLock};
+use proton_auth_rs::SessionKeeper;
 use proton_drive_rs::ProtonDriveClient;
 use proton_sdk::api::HumanVerificationCredential;
 use proton_sdk::config::ProtonClientConfiguration;
@@ -82,6 +83,8 @@ struct SignedIn {
     username: String,
     session: ProtonApiSession,
     client: ProtonDriveClient,
+    /// Saves renewed tokens until the sign-out.
+    keeper: SessionKeeper,
     /// Whether the client has been told of the account's computers.
     knows_devices: Arc<AtomicBool>,
 }
@@ -136,23 +139,18 @@ impl Account {
     }
 
     fn connect(&self, session: ProtonApiSession, stored: StoredSession) {
-        let store = self.store.clone();
-        let base = stored.clone();
-        session.http().set_on_tokens_refreshed(move |tokens| {
-            let refreshed = StoredSession {
-                access_token: tokens.access_token,
-                refresh_token: tokens.refresh_token,
-                ..base.clone()
-            };
-            if let Err(e) = store.save(&refreshed) {
-                tracing::error!("could not save the renewed Proton session: {e:#}");
-            }
-        });
+        let keeper = SessionKeeper::attach(
+            &session,
+            self.store.clone(),
+            "session",
+            stored.refresh_token.as_str(),
+        );
         let client = ProtonDriveClient::with_key_passphrases(&session, stored.key_passphrases);
         *self.signed_in.write() = Some(SignedIn {
             username: stored.username,
             session,
             client,
+            keeper,
             knows_devices: Arc::default(),
         });
     }
@@ -243,6 +241,9 @@ impl Account {
             unlocked.resume_parameters().await,
             unlocked.key_passphrases.clone(),
         );
+        if let Some(before) = &*self.signed_in.read() {
+            before.keeper.retire();
+        }
         self.store.save(&stored)?;
         // It may be another account.
         self.seen.lock().clear();
@@ -259,6 +260,10 @@ impl Account {
     pub async fn sign_out(&self) -> Result<()> {
         self.waiting.lock().take();
         let signed_in = self.signed_in.write().take();
+        // A request still running may renew the session after this.
+        if let Some(signed_in) = &signed_in {
+            signed_in.keeper.retire();
+        }
         self.store.clear()?;
         if let Some(signed_in) = signed_in {
             signed_in.session.end().await.map_err(|e| {

@@ -24,6 +24,7 @@ chrono.workspace = true
 futures.workspace = true
 getrandom.workspace = true
 parking_lot.workspace = true
+proton-auth-rs.workspace = true
 proton-base-rs.workspace = true
 proton-drive-rs.workspace = true
 proton-drive-tree-rs.workspace = true

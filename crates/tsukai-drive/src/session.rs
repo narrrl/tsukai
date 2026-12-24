@@ -126,6 +126,15 @@ impl SessionStore {
     }
 
     pub(crate) fn load(&self) -> Result<Option<StoredSession>> {
+        let Some(json) = self.read()? else {
+            return Ok(None);
+        };
+        let stored = serde_json::from_slice(&json)
+            .with_context(|| format!("{} is not a session", self.path.display()))?;
+        Ok(Some(stored))
+    }
+
+    fn read(&self) -> Result<Option<Zeroizing<Vec<u8>>>> {
         let sealed = match std::fs::read(&self.path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -133,16 +142,17 @@ impl SessionStore {
                 return Err(e).with_context(|| format!("could not read {}", self.path.display()));
             }
         };
-        let json = open(&self.key, &sealed)
-            .with_context(|| format!("could not open {}", self.path.display()))?;
-        let stored = serde_json::from_slice(&json)
-            .with_context(|| format!("{} is not a session", self.path.display()))?;
-        Ok(Some(stored))
+        open(&self.key, &sealed)
+            .map(Some)
+            .with_context(|| format!("could not open {}", self.path.display()))
     }
 
     pub(crate) fn save(&self, stored: &StoredSession) -> Result<()> {
-        let json = Zeroizing::new(serde_json::to_vec(stored)?);
-        write_private(&self.path, &seal(&self.key, &json)?)
+        self.write(&Zeroizing::new(serde_json::to_vec(stored)?))
+    }
+
+    fn write(&self, json: &[u8]) -> Result<()> {
+        write_private(&self.path, &seal(&self.key, json)?)
     }
 
     pub(crate) fn clear(&self) -> Result<()> {
@@ -153,6 +163,30 @@ impl SessionStore {
             _ => Ok(()),
         }
     }
+}
+
+/// One file holds one session, so the key names nothing.
+impl proton_auth_rs::SecretStore for SessionStore {
+    fn set(&self, _: &str, value: &str) -> proton_auth_rs::Result<()> {
+        self.write(value.as_bytes()).map_err(refused)
+    }
+
+    fn get(&self, _: &str) -> proton_auth_rs::Result<Option<String>> {
+        let Some(json) = self.read().map_err(refused)? else {
+            return Ok(None);
+        };
+        std::str::from_utf8(&json)
+            .map(|json| Some(json.to_owned()))
+            .map_err(|e| refused(e.into()))
+    }
+
+    fn delete(&self, _: &str) -> proton_auth_rs::Result<()> {
+        self.clear().map_err(refused)
+    }
+}
+
+fn refused(error: anyhow::Error) -> proton_auth_rs::Error {
+    proton_auth_rs::Error::Store(format!("{error:#}"))
 }
 
 fn read_key(file: &Path) -> Result<Zeroizing<[u8; 32]>> {
@@ -273,6 +307,40 @@ mod tests {
         again.clear().unwrap();
         again.clear().unwrap();
         assert!(again.load().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_renewed_token_goes_into_the_file_until_the_sign_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            SessionStore::open(dir.path().join("session"), &dir.path().join("key"), true).unwrap();
+        store.save(&stored()).unwrap();
+        let session = proton_sdk::session::ProtonApiSession::resume(
+            proton_sdk::config::ProtonClientConfiguration::new("external-drive-tsukai@0.0.0-alpha"),
+            stored().resume_parameters(),
+        )
+        .unwrap();
+        let keeper = proton_auth_rs::SessionKeeper::attach(
+            &session,
+            store.clone(),
+            "session",
+            "refresh-secret",
+        );
+        let renewal = |n: u8| proton_sdk::http::Tokens {
+            access_token: format!("access {n}"),
+            refresh_token: format!("refresh {n}"),
+        };
+        keeper.renewed(renewal(1));
+        let loaded = store.load().unwrap().unwrap();
+        assert_eq!(loaded.refresh_token, "refresh 1");
+        assert!(loaded.two_passwords);
+        assert_eq!(loaded.key_passphrases.iter().count(), 2);
+
+        // A request that ends after the sign-out does not bring it back.
+        keeper.retire();
+        store.clear().unwrap();
+        keeper.renewed(renewal(2));
+        assert!(store.load().unwrap().is_none());
     }
 
     #[test]

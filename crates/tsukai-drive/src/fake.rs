@@ -19,11 +19,13 @@ struct State {
     uploads: usize,
     failures: Vec<String>,
     signed_out: bool,
+    stall: bool,
 }
 
 #[derive(Default)]
 pub struct FakeDrive {
     state: Mutex<State>,
+    stalled: tokio::sync::Notify,
 }
 
 impl FakeDrive {
@@ -49,6 +51,16 @@ impl FakeDrive {
     /// Let the next call of `operation` fail, before it does anything.
     pub fn fail_next(&self, operation: &str) {
         self.state.lock().failures.push(operation.into());
+    }
+
+    /// Let uploads begin and never end.
+    pub fn stall_uploads(&self, stall: bool) {
+        self.state.lock().stall = stall;
+    }
+
+    /// Wait until an upload has begun that never ends.
+    pub async fn stalled(&self) {
+        self.stalled.notified().await;
     }
 
     pub fn sign_out(&self, out: bool) {
@@ -184,6 +196,10 @@ impl Drive for FakeDrive {
     }
 
     async fn upload(&self, parent: &str, name: &str, from: &Path) -> Result<String> {
+        if self.state.lock().stall {
+            self.stalled.notify_one();
+            std::future::pending::<()>().await;
+        }
         let mut state = self.enter("upload")?;
         let uid = state.add(parent, name, false, std::fs::read(from)?)?;
         state.uploads += 1;

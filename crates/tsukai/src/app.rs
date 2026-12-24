@@ -38,6 +38,8 @@ pub struct App {
     pub collecting: Mutex<Progress>,
     /// The file on its way to Drive, as its job and its place in it.
     pub uploading: Mutex<Option<(i64, usize)>>,
+    /// A job was cancelled, which may be the one on its way to Drive.
+    pub cancelled: Notify,
     /// Work to do now rather than at the next tick.
     pub nudge: Notify,
     pub health: Mutex<Health>,
@@ -76,6 +78,7 @@ impl App {
             browser: Browser::default(),
             collecting: Mutex::default(),
             uploading: Mutex::default(),
+            cancelled: Notify::new(),
             nudge: Notify::new(),
             health: Mutex::default(),
         }

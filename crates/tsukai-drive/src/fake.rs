@@ -178,7 +178,11 @@ impl Drive for FakeDrive {
             .nodes
             .values()
             .filter(|(entry, _)| entry.parent.as_deref() == Some(folder))
-            .map(|(entry, _)| entry.clone())
+            .map(|(entry, _)| Entry {
+                // Encrypted, a file is a little larger.
+                size: entry.size + u64::from(!entry.folder),
+                ..entry.clone()
+            })
             .collect())
     }
 

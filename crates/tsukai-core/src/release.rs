@@ -337,7 +337,7 @@ impl Release {
                     episode: None,
                 },
                 (name, episode) => Alias {
-                    title: bare_name(name),
+                    title: bare_name(without_season(name, segment)),
                     season: parsed.season,
                     episode,
                 },
@@ -376,6 +376,10 @@ impl Release {
             aliases.iter_mut().for_each(|alias| alias.episode = None);
         }
         aliases.retain(|alias| !alias.title.is_empty());
+        // `Harbor | 1080p`, `Harbor (English Subbed)`: no show is called that.
+        if aliases.iter().any(|alias| !says_only_how(&alias.title)) {
+            aliases.retain(|alias| !says_only_how(&alias.title));
+        }
         batch |= aliases.iter().all(|alias| alias.episode.is_none());
 
         Self {
@@ -625,6 +629,60 @@ fn bare_name(name: &str) -> String {
     }
 }
 
+/// `Harbor Season S2` is season two of Harbor, not of `Harbor Season`.
+fn without_season<'a>(name: &'a str, segment: &str) -> &'a str {
+    static TWICE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\sseason\s+s\d{1,2}\b").unwrap());
+    static LAST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\s+season$").unwrap());
+    match LAST.find(name) {
+        Some(last) if last.start() > 0 && TWICE.is_match(segment) => &name[..last.start()],
+        _ => name,
+    }
+}
+
+/// Whether a name holds nothing but languages, subtitles and picture sizes.
+fn says_only_how(name: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "english",
+        "eng",
+        "japanese",
+        "jpn",
+        "german",
+        "ger",
+        "french",
+        "spanish",
+        "italian",
+        "ita",
+        "vostfr",
+        "vf",
+        "multi",
+        "dual",
+        "audio",
+        "dub",
+        "dubs",
+        "dubbed",
+        "sub",
+        "subs",
+        "subbed",
+        "subtitles",
+        "hardsub",
+        "hardsubs",
+        "hardsubbed",
+        "softsub",
+        "softsubs",
+        "480p",
+        "720p",
+        "1080p",
+        "2160p",
+        "4k",
+    ];
+    let mut words = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .peekable();
+    words.peek().is_some() && words.all(|word| WORDS.contains(&word.to_lowercase().as_str()))
+}
+
 fn strip_notes(text: &str) -> String {
     let mut text = text.to_owned();
     // Brackets within brackets go from the inside out.
@@ -661,6 +719,33 @@ mod tests {
             season,
             episode,
         }
+    }
+
+    #[test]
+    fn a_name_is_never_a_note_and_never_ends_in_a_season_said_twice() {
+        let names = |title: &str| -> Vec<String> {
+            let aliases = Release::parse(title, Kind::Anime).aliases.into_iter();
+            aliases.map(|alias| alias.title).collect()
+        };
+        assert_eq!(
+            names("[Oak] Minato S02 v2 (Batch) [WEBRip 1080p] (Multi Subs) | Harbor Season S2"),
+            ["Minato", "Harbor"]
+        );
+        assert_eq!(
+            names("[Oak] Harbor - S04E05 (HEVC AAC) | 1080p"),
+            ["Harbor"]
+        );
+        assert_eq!(
+            names("[Oak] Harbor [DVD 480p] (English Subbed)"),
+            ["Harbor"]
+        );
+        assert_eq!(names("Harbor (1991) (VHS | English Hardsubs)"), ["Harbor"]);
+        // Names that only look like it.
+        assert_eq!(
+            names("[Oak] Harbor - The Final Season - 28 [1080p]"),
+            ["Harbor - The Final Season"]
+        );
+        assert_eq!(names("[Oak] Dub - 05 [1080p]"), ["Dub"]);
     }
 
     /// Every case is the way some group writes its titles.

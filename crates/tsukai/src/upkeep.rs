@@ -115,12 +115,18 @@ pub async fn watch_late(app: &App) -> Result<()> {
         return Ok(());
     }
     for follow in app.store.follows()? {
-        // One that never found anything is being set up, not late.
-        let Some(found_at) = follow.found_at.filter(|_| follow.enabled) else {
+        // A show nobody has released yet is watched in its own way.
+        if !follow.enabled || follow.rule.waits.is_some() {
             continue;
+        }
+        // One that never found anything may look for the wrong name, but may
+        // also just have been set up.
+        let (since, patience) = match follow.found_at {
+            Some(found_at) => (found_at, i64::from(settings.late_days)),
+            None => (follow.created_at, i64::from(settings.late_days).max(14)),
         };
-        let quiet = (now() - found_at) / DAY;
-        if follow.late_told_at.is_some() || quiet < i64::from(settings.late_days) {
+        let quiet = (now() - since) / DAY;
+        if follow.late_told_at.is_some() || quiet < patience {
             continue;
         }
         let Some(series) = app.store.series(follow.series_id)? else {
@@ -136,6 +142,13 @@ pub async fn watch_late(app: &App) -> Result<()> {
         }
         let group = follow.rule.group.as_deref().unwrap_or("anyone");
         let mut text = format!("{}: nothing from {group} for {quiet} days.", series.title);
+        if follow.found_at.is_none() {
+            text = format!(
+                "{}: its follow has never found anything in {quiet} days. \
+                 Look at the names and the group it goes by.",
+                series.title
+            );
+        }
         let others = others(app, &follow, &settings).await;
         if !others.is_empty() {
             text.push_str(&format!(" Others have a newer one: {}.", others.join(", ")));

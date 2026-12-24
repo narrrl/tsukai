@@ -67,6 +67,8 @@ pub trait Drive: Send + Sync {
     async fn quota(&self) -> Result<Quota>;
     async fn entry(&self, uid: &str) -> Result<Option<Entry>>;
     /// What a folder holds, without the trash and without unfinished uploads.
+    /// The sizes are what the files take up in Drive: the true ones cost a key
+    /// derivation each, and a long show has hundreds.
     async fn children(&self, folder: &str) -> Result<Vec<Entry>>;
     async fn create_folder(&self, parent: &str, name: &str) -> Result<String>;
     /// Part of a file. Nothing is read past its end.

@@ -784,3 +784,48 @@ fn a_follow_goes_with_its_season() {
     assert_eq!((own.follow, own.season, own.flat), (7, Some(2), true));
     assert_eq!(own.into, found.moves[0].into);
 }
+
+/// Groups name a season by its title and count from there, on into the next.
+#[test]
+fn an_episode_counted_from_a_later_season_is_found() {
+    let mut shows = vec![
+        entry(1, "TV", &["Harbor"], 25, 2013),
+        entry(2, "TV", &["Harbor: Low Tide"], 13, 2022),
+        entry(3, "TV", &["Harbor: Low Tide - The Parting"], 13, 2023),
+    ];
+    // Television has the two as one season.
+    for (at, before) in [(1, 0), (2, 13)] {
+        shows[at].numbering = (1..=13)
+            .map(|n| Aired {
+                season: 2,
+                number: before + n,
+                through: Some(25 + before + n),
+            })
+            .collect();
+    }
+    let entries = linked(shows, Vec::new());
+    let files = run("", "[Oak] Harbor - S02E{}.mkv", 14..=26);
+    let shelf = shelf(1, "Harbor The Parting", Some(3), &borrowed(&files));
+    let story = one(&entries, &[shelf]);
+    let called = |name: &str, season: Option<u32>, number: u32| {
+        let (part, number) = story.episode_called(name, season, number)?;
+        let item = part.item(number)?.to_string();
+        Some((item, part.held.contains_key(&number)))
+    };
+    let low = "Harbor Low Tide";
+    assert_eq!(called(low, Some(1), 26), Some(("s02e26".into(), true)));
+    assert_eq!(called(low, None, 3), Some(("s02e03".into(), false)));
+    let parting = "Harbor Low Tide - The Parting";
+    for number in [5, 18] {
+        let item = Some(("s02e18".into(), true));
+        assert_eq!(called(parting, None, number), item, "{number}");
+    }
+    // Counted from the first season on, which has 25.
+    assert_eq!(called(low, None, 27), Some(("s02e02".into(), false)));
+    assert_eq!(called(parting, None, 39), Some(("s02e14".into(), true)));
+    // Beyond the last, by the number of the season, or by the show's name.
+    assert_eq!(called(low, None, 52), None);
+    assert_eq!(called(low, Some(2), 14), None);
+    assert_eq!(called("Harbor", None, 26), None);
+    assert_eq!(called("Lanterns", None, 1), None);
+}

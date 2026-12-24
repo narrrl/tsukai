@@ -228,7 +228,7 @@ impl Drive for Account {
         if uids.is_empty() {
             return Ok(Vec::new());
         }
-        let nodes = self.judge(client.enumerate_nodes(&uids).await)?;
+        let nodes = self.judge(client.enumerate_nodes_light(&uids).await)?;
         Ok(nodes
             .into_iter()
             .filter(|node| !is_absent(node))

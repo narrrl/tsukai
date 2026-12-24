@@ -949,6 +949,7 @@ async fn carry_out(app: &App, work: &Work) -> Result<Vec<String>> {
         .context("the library folder is gone")?;
     let mut stayed = Vec::new();
     {
+        let _folders = app.folders.lock().await;
         let _shelf = app.shelf.lock().await;
         let mut places: HashMap<String, (i64, String)> = HashMap::new();
         let mut targets: BTreeMap<String, (i64, Vec<&Move>)> = BTreeMap::new();

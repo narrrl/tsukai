@@ -24,13 +24,14 @@ pub struct Filing<'a> {
     pub corrects: Option<&'a str>,
 }
 
-/// Where a file ended up.
+/// The folders a file goes to.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Filed {
+pub struct Spot {
     pub series_folder: String,
     /// The folder below the series, such as `Season 03`, or nothing.
     pub folder: String,
-    pub entry: Entry,
+    /// The id of the folder the file lies in.
+    pub parent: String,
 }
 
 /// Another file has the name. Which one to keep is not ours to say.
@@ -38,14 +39,12 @@ pub struct Filed {
 #[error("{0} is already in Drive with other content")]
 pub struct Conflict(pub String);
 
-pub async fn file(drive: &dyn Drive, filing: &Filing<'_>) -> Result<Filed> {
+/// Find the folders for a file, and make those that are missing.
+pub async fn prepare(drive: &dyn Drive, filing: &Filing<'_>) -> Result<Spot> {
     let name = &filing.place.name;
     if !belongs(filing.kind, name) {
         bail!("{name} is not a file for this library");
     }
-    let size = std::fs::metadata(filing.from)
-        .with_context(|| format!("{} is missing", filing.from.display()))?
-        .len();
     let series_folder = series_folder(drive, filing).await?;
     let (parent, folder) = match &filing.place.shelf {
         Shelf::Series => (series_folder.clone(), String::new()),
@@ -53,8 +52,20 @@ pub async fn file(drive: &dyn Drive, filing: &Filing<'_>) -> Result<Filed> {
         Shelf::Extras => extras_folder(drive, &series_folder).await?,
         Shelf::Within(folders) => folders_within(drive, &series_folder, folders).await?,
     };
+    Ok(Spot {
+        series_folder,
+        folder,
+        parent,
+    })
+}
 
-    let there = drive.children(&parent).await?;
+/// Bring the file to its folder, which can take hours.
+pub async fn file(drive: &dyn Drive, filing: &Filing<'_>, spot: &Spot) -> Result<Entry> {
+    let name = &filing.place.name;
+    let size = std::fs::metadata(filing.from)
+        .with_context(|| format!("{} is missing", filing.from.display()))?
+        .len();
+    let there = drive.children(&spot.parent).await?;
     let namesake = match there.into_iter().find(|entry| entry.name == *name) {
         // Its true size says whether it is this very file.
         Some(same) if !same.folder => drive.entry(&same.uid).await?,
@@ -87,8 +98,8 @@ pub async fn file(drive: &dyn Drive, filing: &Filing<'_>) -> Result<Filed> {
                 }
                 // Nothing to correct any more: file it like any other.
                 None => Entry {
-                    uid: drive.upload(&parent, name, filing.from).await?,
-                    parent: Some(parent),
+                    uid: drive.upload(&spot.parent, name, filing.from).await?,
+                    parent: Some(spot.parent.clone()),
                     name: name.clone(),
                     folder: false,
                     size,
@@ -96,11 +107,7 @@ pub async fn file(drive: &dyn Drive, filing: &Filing<'_>) -> Result<Filed> {
             }
         }
     };
-    Ok(Filed {
-        series_folder,
-        folder,
-        entry,
-    })
+    Ok(entry)
 }
 
 async fn series_folder(drive: &dyn Drive, filing: &Filing<'_>) -> Result<String> {
@@ -191,25 +198,30 @@ mod tests {
             }
         }
 
-        async fn file(&self, name: &str, body: &str, corrects: Option<&str>) -> Result<Filed> {
+        async fn file(
+            &self,
+            name: &str,
+            body: &str,
+            corrects: Option<&str>,
+        ) -> Result<(Spot, Entry)> {
             let from = self.dir.path().join("download");
             std::fs::write(&from, body).unwrap();
-            file(
-                &self.drive,
-                &Filing {
-                    kind: Kind::Anime,
-                    root: FakeDrive::ROOT,
-                    series_folder: None,
-                    series_title: "Harbor",
-                    place: &Place {
-                        shelf: Shelf::Season(3),
-                        name: name.into(),
-                    },
-                    from: &from,
-                    corrects,
-                },
-            )
-            .await
+            let place = Place {
+                shelf: Shelf::Season(3),
+                name: name.into(),
+            };
+            let filing = Filing {
+                kind: Kind::Anime,
+                root: FakeDrive::ROOT,
+                series_folder: None,
+                series_title: "Harbor",
+                place: &place,
+                from: &from,
+                corrects,
+            };
+            let spot = prepare(&self.drive, &filing).await?;
+            let entry = file(&self.drive, &filing, &spot).await?;
+            Ok((spot, entry))
         }
     }
 
@@ -240,16 +252,16 @@ mod tests {
             .unwrap();
         let season = case.drive.create_folder(&series, "S3").await.unwrap();
         let filed = case.file("Harbor - 12.mkv", "one", None).await.unwrap();
-        assert_eq!(filed.series_folder, series);
-        assert_eq!(filed.folder, "S3");
-        assert_eq!(filed.entry.parent.as_deref(), Some(season.as_str()));
+        assert_eq!(filed.0.series_folder, series);
+        assert_eq!(filed.0.folder, "S3");
+        assert_eq!(filed.1.parent.as_deref(), Some(season.as_str()));
     }
 
     #[tokio::test]
     async fn a_corrected_release_keeps_the_file_id() {
         let case = Case::new();
         let first = case.file("Harbor - 12.mkv", "one", None).await.unwrap();
-        let uid = first.entry.uid.clone();
+        let uid = first.1.uid.clone();
         // Stopped between the revision and the rename.
         case.drive.fail_next("rename");
         let corrected = case.file("Harbor - 12v2.mkv", "two!", Some(&uid));
@@ -258,7 +270,7 @@ mod tests {
             .file("Harbor - 12v2.mkv", "two!", Some(&uid))
             .await
             .unwrap();
-        assert_eq!(done.entry.uid, uid);
+        assert_eq!(done.1.uid, uid);
         assert_eq!(
             case.drive.paths().last().unwrap(),
             "Harbor/Season 03/Harbor - 12v2.mkv"
@@ -266,7 +278,7 @@ mod tests {
         assert_eq!(case.drive.content(&uid), b"two!");
         // And once more, now that it is all done.
         let again = case.file("Harbor - 12v2.mkv", "two!", Some(&uid)).await;
-        assert_eq!(again.unwrap().entry.uid, uid);
+        assert_eq!(again.unwrap().1.uid, uid);
     }
 
     #[tokio::test]
@@ -278,7 +290,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.is::<Conflict>());
-        assert_eq!(case.drive.content(&first.entry.uid), b"one");
+        assert_eq!(case.drive.content(&first.1.uid), b"one");
     }
 
     #[tokio::test]

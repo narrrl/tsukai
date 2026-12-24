@@ -531,6 +531,7 @@ pub async fn merge(app: &App, from: &Series, into: &Series) -> Result<()> {
         .root(from.root_id)?
         .context("the library folder is gone")?;
     {
+        let _folders = app.folders.lock().await;
         let _shelf = app.shelf.lock().await;
         for entry in app.drive.children(source).await? {
             match layout::season_of(&entry.name).filter(|_| entry.folder) {

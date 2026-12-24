@@ -58,7 +58,7 @@ impl FakeDrive {
         self.state.lock().stall = stall;
     }
 
-    /// Wait until an upload has begun that never ends.
+    /// Wait until an upload has begun that is held up.
     pub async fn stalled(&self) {
         self.stalled.notified().await;
     }
@@ -202,7 +202,9 @@ impl Drive for FakeDrive {
     async fn upload(&self, parent: &str, name: &str, from: &Path) -> Result<String> {
         if self.state.lock().stall {
             self.stalled.notify_one();
-            std::future::pending::<()>().await;
+            while self.state.lock().stall {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
         }
         let mut state = self.enter("upload")?;
         let uid = state.add(parent, name, false, std::fs::read(from)?)?;

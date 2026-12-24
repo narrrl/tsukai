@@ -335,7 +335,7 @@ impl Case {
 
     async fn work(&self) {
         for _ in 0..5 {
-            pipeline::advance(&self.app).await.unwrap();
+            both_loops(&self.app).await.unwrap();
         }
     }
 
@@ -433,10 +433,10 @@ async fn a_crash_at_any_step_changes_nothing_in_the_end() {
             );
             watch::poll(&case.app).await.unwrap();
             for _ in 0..skipped {
-                pipeline::advance(&case.app).await.unwrap();
+                both_loops(&case.app).await.unwrap();
             }
             case.drive.fail_next(step);
-            pipeline::advance(&case.app).await.unwrap();
+            both_loops(&case.app).await.unwrap();
             case.restart();
             // The wait after a failure is over.
             for job in case.app.store.open_jobs().unwrap() {
@@ -456,6 +456,12 @@ async fn a_crash_at_any_step_changes_nothing_in_the_end() {
     }
 }
 
+/// One round of both loops the service has for its jobs.
+async fn both_loops(app: &App) -> anyhow::Result<()> {
+    pipeline::upload_finished(app).await?;
+    pipeline::advance(app).await
+}
+
 /// Cancelled while its file is on the way to Drive: the file does not arrive,
 /// and nothing brings the job back.
 #[tokio::test]
@@ -472,7 +478,7 @@ async fn a_job_cancelled_during_its_upload_stays_cancelled() {
     let app = case.app.clone();
     let work = tokio::spawn(async move {
         for _ in 0..3 {
-            pipeline::advance(&app).await.unwrap();
+            both_loops(&app).await.unwrap();
         }
     });
     case.drive.stalled().await;
@@ -502,6 +508,53 @@ async fn a_job_cancelled_during_its_upload_stays_cancelled() {
     assert!(case.events(EventKind::Held).is_empty());
 }
 
+/// A large file takes hours. The library can be read and renamed meanwhile, and
+/// the other downloads go on.
+#[tokio::test]
+async fn an_upload_keeps_nothing_else_waiting() {
+    let case = Case::new(Kind::Anime);
+    case.follow(season_three());
+    let release = |number: u8, title: &str| {
+        let file = format!("{title}.mkv");
+        case.engine.release(number, title, &[(&file, b"video")]);
+    };
+    release(1, "[Oak] Harbor - S03E12");
+    watch::poll(&case.app).await.unwrap();
+    pipeline::advance(&case.app).await.unwrap();
+    pipeline::advance(&case.app).await.unwrap();
+    assert_eq!(case.states(), [JobState::Uploading]);
+    case.drive.stall_uploads(true);
+    let app = case.app.clone();
+    let upload = tokio::spawn(async move { pipeline::upload_finished(&app).await });
+    case.drive.stalled().await;
+
+    // Its folder is there already, and stays the folder of this series.
+    let series = case.app.store.all_series().unwrap().len();
+    let patience = std::time::Duration::from_secs(5);
+    let scan = crate::upkeep::scan_all(&case.app);
+    tokio::time::timeout(patience, scan).await.unwrap().unwrap();
+    assert_eq!(case.app.store.all_series().unwrap().len(), series);
+    release(2, "[Oak] Harbor - S03E13");
+    case.app.feeds.wake();
+    watch::poll(&case.app).await.unwrap();
+    for _ in 0..2 {
+        let step = pipeline::advance(&case.app);
+        tokio::time::timeout(patience, step).await.unwrap().unwrap();
+    }
+    assert_eq!(case.states(), [JobState::Uploading, JobState::Uploading]);
+    // What may put a folder in the trash has to wait.
+    assert!(case.app.folders.try_lock().is_err());
+
+    case.drive.stall_uploads(false);
+    upload.await.unwrap().unwrap();
+    assert!(case.app.folders.try_lock().is_ok());
+    case.run().await;
+    assert_eq!(case.states(), [JobState::Cleaned, JobState::Cleaned]);
+    assert_eq!(case.drive.uploads(), 2);
+    assert_eq!(case.app.store.files(case.series).unwrap().len(), 2);
+    assert!(case.events(EventKind::Held).is_empty());
+}
+
 /// Without its library a download has nowhere to go, wherever it stands.
 #[tokio::test]
 async fn downloads_for_a_removed_library_are_given_up() {
@@ -513,7 +566,7 @@ async fn downloads_for_a_removed_library_are_given_up() {
             .release(1, title, &[("[Oak] Harbor - S03E12.mkv", b"video")]);
         watch::poll(&case.app).await.unwrap();
         for _ in 0..steps {
-            pipeline::advance(&case.app).await.unwrap();
+            both_loops(&case.app).await.unwrap();
         }
         let (root, series) = case.app.store.remove_root(case.root).unwrap().unwrap();
         assert_eq!((root.name.as_str(), series), ("Library", 1));
@@ -556,7 +609,7 @@ async fn a_job_cancelled_before_the_engine_has_it_is_taken_out_again() {
     watch::poll(&case.app).await.unwrap();
     let gate = case.engine.gate.lock().await;
     let app = case.app.clone();
-    let work = tokio::spawn(async move { pipeline::advance(&app).await });
+    let work = tokio::spawn(async move { both_loops(&app).await });
     while case.engine.state.lock().adds == 0 {
         tokio::task::yield_now().await;
     }
@@ -733,8 +786,8 @@ async fn uploads_go_on_while_the_engine_is_away() {
         &[("[Oak] Harbor - S03E12.mkv", b"video")],
     );
     watch::poll(&case.app).await.unwrap();
-    pipeline::advance(&case.app).await.unwrap();
-    pipeline::advance(&case.app).await.unwrap();
+    both_loops(&case.app).await.unwrap();
+    both_loops(&case.app).await.unwrap();
     assert_eq!(case.states(), [JobState::Uploading]);
     case.engine.state.lock().down = true;
     case.work().await;
@@ -992,7 +1045,7 @@ async fn a_path_out_of_the_torrent_is_never_followed() {
         &[("[Oak] Harbor - S03E12.mkv", b"video")],
     );
     watch::poll(&case.app).await.unwrap();
-    pipeline::advance(&case.app).await.unwrap();
+    both_loops(&case.app).await.unwrap();
     // An engine someone has taken over puts a link where the file should be.
     let secret = case.dir.path().join("secret");
     std::fs::write(&secret, b"key!!").unwrap();
@@ -1545,7 +1598,7 @@ mod site {
         let app = site.case.app.clone();
         let work = tokio::spawn(async move {
             for _ in 0..3 {
-                pipeline::advance(&app).await.unwrap();
+                both_loops(&app).await.unwrap();
             }
         });
         site.case.drive.stalled().await;
@@ -2312,7 +2365,7 @@ mod watches {
                     case.app.store.take_finds_except(id, &[]).unwrap();
                 }
                 case.drive.fail_next(step);
-                pipeline::advance(&case.app).await.unwrap();
+                both_loops(&case.app).await.unwrap();
                 case.restart();
                 for _ in 0..20 {
                     // The wait after a failure is over.

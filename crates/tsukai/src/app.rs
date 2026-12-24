@@ -30,9 +30,13 @@ pub struct App {
     pub anilist: AniList,
     pub numbering: AniZip,
     pub downloads: PathBuf,
-    /// Held while a file is filed or the library scanned, so a scan never puts
-    /// an older view over what was just filed.
+    /// Held while the place of a file is found, what was filed is written down
+    /// or the library is scanned, so a scan never puts an older view over what
+    /// was just filed. Not during an upload, which can take hours.
     pub shelf: tokio::sync::Mutex<()>,
+    /// Held while a file goes up, and by what may put a folder in the trash: the
+    /// file could be on its way there. Always taken before `shelf`.
+    pub folders: tokio::sync::Mutex<()>,
     pub feeds: Feeds,
     pub errands: Errands,
     pub browser: Browser,
@@ -41,8 +45,10 @@ pub struct App {
     pub uploading: Mutex<Option<(i64, usize)>>,
     /// A job was cancelled, which may be the one on its way to Drive.
     pub cancelled: Notify,
-    /// Work to do now rather than at the next tick.
+    /// Jobs to look at now rather than at the next tick.
     pub nudge: Notify,
+    /// The same for what waits for its upload.
+    pub finished: Notify,
     pub health: Mutex<Health>,
 }
 
@@ -75,6 +81,7 @@ impl App {
             numbering,
             downloads,
             shelf: tokio::sync::Mutex::new(()),
+            folders: tokio::sync::Mutex::new(()),
             feeds: Feeds::default(),
             errands: Errands::default(),
             browser: Browser::default(),
@@ -82,12 +89,19 @@ impl App {
             uploading: Mutex::default(),
             cancelled: Notify::new(),
             nudge: Notify::new(),
+            finished: Notify::new(),
             health: Mutex::default(),
         }
     }
 
     pub fn settings(&self) -> Result<Settings> {
         Ok(self.store.setting(Settings::KEY)?.unwrap_or_default())
+    }
+
+    /// Look at every job now, wherever it stands.
+    pub fn hurry(&self) {
+        self.nudge.notify_one();
+        self.finished.notify_one();
     }
 
     /// Note something for the activity list and the next mail.

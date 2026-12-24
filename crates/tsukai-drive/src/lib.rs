@@ -21,7 +21,7 @@ use tsukai_core::release::Kind;
 use tsukai_core::store::ScannedSeries;
 
 pub use account::{Account, Ask, DISCLOSURE, LoginStep};
-pub use filing::{Conflict, Filed, Filing, file, season_folder};
+pub use filing::{Conflict, Filing, Spot, file, prepare, season_folder};
 pub use scan::read_series;
 pub use session::SessionStore;
 

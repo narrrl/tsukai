@@ -62,6 +62,7 @@ pub async fn run(config: Config, embedded_engine: bool) -> Result<()> {
         stopped(),
     ));
     tasks.spawn(jobs(app.clone()));
+    tasks.spawn(uploads(app.clone()));
     tasks.spawn(feeds(app.clone()));
     tasks.spawn(run_errands(app.clone()));
     tasks.spawn(every(60, app.clone(), |app| async move {
@@ -136,6 +137,19 @@ async fn jobs(app: Arc<App>) -> Result<()> {
         tokio::select! {
             () = tokio::time::sleep(Duration::from_secs(20)) => {}
             () = app.nudge.notified() => {}
+        }
+    }
+}
+
+/// Apart from the other steps, which would wait for hours behind a large file.
+async fn uploads(app: Arc<App>) -> Result<()> {
+    loop {
+        if let Err(e) = pipeline::upload_finished(&app).await {
+            tracing::warn!("{e:#}");
+        }
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(20)) => {}
+            () = app.finished.notified() => {}
         }
     }
 }

@@ -3366,6 +3366,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "proton-auth-rs"
+version = "0.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bcec1a0271aad48782f84b40d3dcabfc7c7c1f4da7d12951abd3a8ad05a806bc"
+dependencies = [
+ "proton-sdk",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
 name = "proton-base-rs"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4577,7 +4591,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -4988,6 +5002,7 @@ dependencies = [
  "futures",
  "getrandom 0.4.4",
  "parking_lot 0.12.5",
+ "proton-auth-rs",
  "proton-base-rs",
  "proton-drive-rs",
  "proton-drive-tree-rs",

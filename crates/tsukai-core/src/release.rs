@@ -460,6 +460,17 @@ impl Release {
     pub fn is_by(&self, group: &str) -> bool {
         same_group(self.group.as_deref(), Some(group))
     }
+
+    /// The same for a name a person wrote down, who may leave out what so many
+    /// groups end in: `Elm` is `Elm-raws`.
+    pub fn is_by_any_name(&self, group: &str) -> bool {
+        let short = self.group.as_deref().and_then(|own| {
+            let own = fold(own);
+            let mut ends = ["raws", "subs"].iter();
+            ends.find_map(|end| own.strip_suffix(end).map(str::to_owned))
+        });
+        self.is_by(group) || short.is_some_and(|own| !own.is_empty() && own == fold(group))
+    }
 }
 
 /// A title for comparing: lower case, letters and digits only.

@@ -251,7 +251,7 @@ impl Case {
         self.app = Self::boot(store, &self.drive, &self.engine);
     }
 
-    fn with_source(&self) {
+    pub fn with_source(&self) {
         let mut settings = self.app.settings().unwrap();
         settings.sources = vec![crate::config::Source {
             name: "Site".into(),
@@ -1228,6 +1228,44 @@ mod site {
             site.ask("POST", "/api/login", right).await.0,
             StatusCode::TOO_MANY_REQUESTS
         );
+    }
+
+    /// The number of a series that is gone goes to the next one, and its cover
+    /// must not go with it.
+    #[tokio::test]
+    async fn a_browser_never_shows_the_cover_of_another_series() {
+        let mut site = Site::new();
+        site.set_up().await;
+        let store = &site.case.app.store;
+        let uri = format!("/api/series/{}/cover?v=2", site.case.series);
+        let get = async |tag: Option<&str>| {
+            let mut request = Request::get(&uri)
+                .header(header::HOST, "tsukai.test")
+                .header(header::COOKIE, site.cookie.clone().unwrap());
+            if let Some(tag) = tag {
+                request = request.header(header::IF_NONE_MATCH, tag);
+            }
+            let request = request.body(Body::empty()).unwrap();
+            let response = site.router.clone().oneshot(request).await.unwrap();
+            let headers = response.headers();
+            assert_eq!(headers[header::CACHE_CONTROL], "private, no-cache");
+            let tag = headers[header::ETAG].to_str().unwrap().to_owned();
+            (response.status(), tag)
+        };
+        store
+            .set_cover(site.case.series, "image/png", b"one")
+            .unwrap();
+        let (status, first) = get(None).await;
+        assert_eq!(status, StatusCode::OK);
+        for known in [first.clone(), format!("W/{first}")] {
+            assert_eq!(get(Some(&known)).await.0, StatusCode::NOT_MODIFIED);
+        }
+        store
+            .set_cover(site.case.series, "image/png", b"two")
+            .unwrap();
+        let (status, second) = get(Some(&first)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_ne!(first, second);
     }
 
     #[tokio::test]

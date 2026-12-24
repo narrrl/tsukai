@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { get, post, put } from '../lib/api'
+  import { get, picture, post, put } from '../lib/api'
   import { live, Task } from '../lib/task.svelte'
   import type { Collection, Layout, Settings, Story as Told, Tile } from '../lib/types'
   import Choices from './Choices.svelte'
@@ -118,12 +118,15 @@
   {/if}
   {#each shown as story (story.key)}
     <section class="card one">
-      {#if cover(story)}<img class="thumb" src="/api/series/{cover(story)}/cover" alt="" loading="lazy" />{:else}<span class="thumb"></span>{/if}
+      {#if cover(story)}<img class="thumb" src={picture(cover(story)!)} alt="" loading="lazy" />{:else}<span class="thumb"></span>{/if}
       <div class="grow"><Story {story} choices={page.choices} group={group(story)} changed={load} /></div>
     </section>
   {:else}
     <p>{!stories.length ? (page.progress.running ? 'Looking your shows up. This takes a minute the first time.' : 'No show is matched with AniList yet.') : show === 'todo' && !words ? 'No show needs anything. Every season you have is whole and in its place.' : 'No show matches.'}</p>
   {/each}
+  {#if page.pending.length && show !== 'folders'}
+    <p class="small soft">Not looked up yet: {page.pending.map(([, title]) => title).join(', ')}.</p>
+  {/if}
   {#if page.unmatched.length && show !== 'folders'}
     <section class="card">
       <h2>Not matched with AniList</h2>

@@ -367,6 +367,8 @@ fn bring_strays(story: &Story, shelves: &HashMap<i64, &Shelf>, plan: &mut Plan) 
         let strays = shelf.files.iter().filter(|file| {
             !file.leftover
                 && !file.folder.is_empty()
+                // Extras are of the show, whichever film lay among them.
+                && !file.folder.rsplit('/').any(layout::is_extras)
                 && naming::is_video_file(&file.name)
                 && !story.lost.contains(&file.uid)
                 && !places.contains_key(file.uid.as_str())

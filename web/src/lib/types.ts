@@ -486,6 +486,8 @@ export interface Collection {
   stories: Story[]
   boxes: { series: number; title: string; known: number; all: number; listed: boolean }[]
   unmatched: [number, string][]
+  /** Matched, but not looked up yet. */
+  pending: [number, string][]
 }
 
 export interface Step {

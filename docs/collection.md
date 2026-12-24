@@ -43,6 +43,11 @@ only when that is turned on.
   files are left over as specials follow the last season, they are those.
 - **A special between two seasons**, numbered on from the first of them as
   `S02E11` after ten episodes.
+- **A special that came with its season**, as `S01E14 [OVA]` after thirteen
+  episodes. When as many files are left over as the specials beside the season
+  have episodes, they are those.
+- **Films among the extras** of a show, as `Extras/Harbor Gaiden (2019)`. The name
+  has to be that of one film, or the beginning of only one. Other extras stay.
 - **Two episodes in one file**, as `133-134`. It counts as both.
 - **Files that fit nowhere.** With more than two of them, nothing is said about
   what is missing.

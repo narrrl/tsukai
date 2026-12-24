@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { get, post, put, remove } from '../lib/api'
+  import { get, picture, post, put, remove } from '../lib/api'
   import { bytes, edition, item, onDay, ranges, wanted, when } from '../lib/format'
   import { go } from '../lib/route.svelte'
   import { live, Task } from '../lib/task.svelte'
@@ -148,7 +148,7 @@
 {:else if page}
   {const { series, follows, jobs, missing } = $derived(page)}
   <div class="head">
-    {#if page.cover}<img src="/api/series/{id}/cover" alt="" />{/if}
+    {#if page.cover}<img src={picture(id)} alt="" />{/if}
     <div>
       {#if renaming === undefined}
         <h1>{series.title}</h1>

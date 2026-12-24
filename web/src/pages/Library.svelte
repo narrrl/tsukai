@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { get, post } from '../lib/api'
+  import { get, picture, post } from '../lib/api'
   import { bytes, item, when } from '../lib/format'
   import { route, settle } from '../lib/route.svelte'
   import { live, Task } from '../lib/task.svelte'
@@ -107,7 +107,7 @@
     <li>
       {#snippet face()}
         <span class="cover">
-          {#if one.cover}<img src="/api/series/{one.id}/cover" alt="" loading="lazy" />{:else}<span>{one.title.slice(0, 1)}</span>{/if}
+          {#if one.cover}<img src={picture(one.id)} alt="" loading="lazy" />{:else}<span>{one.title.slice(0, 1)}</span>{/if}
         </span>
         <strong>{one.title}</strong>
       {/snippet}

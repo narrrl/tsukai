@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { get, post } from '../lib/api'
+  import { get, picture, post } from '../lib/api'
   import { bytes, onDay, when } from '../lib/format'
   import { live, Task } from '../lib/task.svelte'
   import type { Home, Job, Torrent, Upload } from '../lib/types'
@@ -92,7 +92,7 @@
 </script>
 
 {#snippet cover(id: number, title: string)}
-  <span class="cover"><span>{title.slice(0, 1)}</span><img src="/api/series/{id}/cover" alt="" loading="lazy" onerror={(event) => (event.currentTarget as HTMLElement).remove()} /></span>
+  <span class="cover"><span>{title.slice(0, 1)}</span><img src={picture(id)} alt="" loading="lazy" onerror={(event) => (event.currentTarget as HTMLElement).remove()} /></span>
 {/snippet}
 
 <div class="row spread">

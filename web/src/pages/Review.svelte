@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { get, post } from '../lib/api'
+  import { get, picture, post } from '../lib/api'
   import { item, ranges, when } from '../lib/format'
   import { live, Task } from '../lib/task.svelte'
   import type { Review } from '../lib/types'
@@ -50,7 +50,7 @@
         <li>
           <label class="row">
             <input type="checkbox" checked={!left.includes(one.series)} onchange={() => toggle(one.series)} />
-            {#if one.cover}<img class="thumb" src="/api/series/{one.series}/cover" alt="" loading="lazy" />{:else}<span class="thumb"></span>{/if}
+            {#if one.cover}<img class="thumb" src={picture(one.series)} alt="" loading="lazy" />{:else}<span class="thumb"></span>{/if}
             <span class="grow">
               <strong>{one.title}</strong> <span class="soft small">{one.group}{one.last ? `, you have up to ${item(one.last)}` : ''}</span><br />
               {#if one.new.length}<span class="good">New: {ranges(one.new)}</span>{:else}<span class="soft">{one.airing ? 'Up to date, still running' : 'Nothing newer'}</span>{/if}

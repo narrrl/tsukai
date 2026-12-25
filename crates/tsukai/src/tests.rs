@@ -1759,6 +1759,13 @@ mod site {
                 self.cookie = cookie.split(';').next().map(ToOwned::to_owned);
             }
             let status = response.status();
+            // An open page learns of an update from it. Strangers are not told.
+            let version = response.headers().get("x-tsukai-version");
+            if status == StatusCode::UNAUTHORIZED {
+                assert!(version.is_none());
+            } else if path == "/api/home" {
+                assert_eq!(version.unwrap(), env!("CARGO_PKG_VERSION"));
+            }
             let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
                 .await
                 .unwrap();

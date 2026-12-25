@@ -1,3 +1,5 @@
+import { session } from './session.svelte'
+
 /** The page shown, kept in the address so reload and back work. */
 export const route = $state({ path: location.pathname, search: location.search })
 
@@ -7,6 +9,8 @@ function show() {
 }
 
 export function go(path: string) {
+  // This page is older than the server: fetch the new one.
+  if (session.updated) return location.assign(path)
   history.pushState(null, '', path)
   show()
   scrollTo(0, 0)

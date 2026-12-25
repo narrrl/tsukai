@@ -17,6 +17,8 @@ use tsukai_core::story::{Entry, Link, Relation, count_seasons, is_season};
 const ENDPOINT: &str = "https://graphql.anilist.co";
 /// AniList allows ninety requests a minute, and thirty when it is struggling.
 const SPACING: Duration = Duration::from_millis(2100);
+/// The longest wait after a refusal that is worth another try.
+const PATIENCE: Duration = Duration::from_secs(60);
 const MAX_COVER: usize = 4 * 1024 * 1024;
 
 pub(crate) const FIELDS: &str = "id title { romaji english native } synonyms description(asHtml: false) \
@@ -33,6 +35,7 @@ const MAX_ENTRIES: usize = 24;
 
 pub struct AniList {
     http: reqwest::Client,
+    endpoint: String,
     next: Mutex<Instant>,
     /// Seasons by the entry they start from.
     seasons: parking_lot::Mutex<HashMap<u64, (Instant, Vec<Season>)>>,
@@ -61,6 +64,7 @@ impl AniList {
                 .timeout(Duration::from_secs(20))
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
+            endpoint: ENDPOINT.to_owned(),
             next: Mutex::new(Instant::now()),
             seasons: parking_lot::Mutex::default(),
             answers: parking_lot::Mutex::default(),
@@ -68,13 +72,28 @@ impl AniList {
     }
 
     async fn ask(&self, query: String, variables: serde_json::Value) -> Result<serde_json::Value> {
+        let body = json!({ "query": query, "variables": variables });
+        let (mut answer, wait) = self.post(&body).await?;
+        if answer.status() == reqwest::StatusCode::TOO_MANY_REQUESTS && wait <= PATIENCE {
+            // It says when to come back, and the next request waits until then.
+            (answer, _) = self.post(&body).await?;
+        }
+        if !answer.status().is_success() {
+            bail!("AniList answered {}", answer.status());
+        }
+        Ok(answer.json().await?)
+    }
+
+    /// Send a question when its turn has come. Also returns how long the next
+    /// one has to wait.
+    async fn post(&self, body: &serde_json::Value) -> Result<(reqwest::Response, Duration)> {
         // Held over the wait, so callers queue up behind one another.
         let mut next = self.next.lock().await;
         tokio::time::sleep_until((*next).into()).await;
         let answer = self
             .http
-            .post(ENDPOINT)
-            .json(&json!({ "query": query, "variables": variables }))
+            .post(&self.endpoint)
+            .json(body)
             .send()
             .await
             .map_err(reqwest::Error::without_url)
@@ -87,11 +106,7 @@ impl AniList {
                 Duration::from_secs(seconds.min(300))
             });
         *next = Instant::now() + wait;
-        drop(next);
-        if !answer.status().is_success() {
-            bail!("AniList answered {}", answer.status());
-        }
-        Ok(answer.json().await?)
+        Ok((answer, wait))
     }
 
     /// The same, unless it was asked not longer ago than `age`.
@@ -148,6 +163,21 @@ impl AniList {
             .ok()
             .and_then(Media::found)
             .context("AniList has no such title")
+    }
+
+    /// The same for up to `BATCH` ids at once. Ones that are gone are left out.
+    pub async fn by_ids(&self, ids: &[u64], kind: Kind) -> Result<HashMap<u64, Found>> {
+        let query = format!(
+            "query ($ids: [Int], $type: MediaType) {{ Page(perPage: {BATCH}) {{ \
+             media(id_in: $ids, type: $type) {{ {FIELDS} }} }} }}"
+        );
+        let mut body = self
+            .ask(query, json!({ "ids": ids, "type": media_type(kind)? }))
+            .await?;
+        let media: Vec<Media> = serde_json::from_value(body["data"]["Page"]["media"].take())
+            .context("AniList changed its answer")?;
+        let found = media.into_iter().map(|media| (media.id, media.found()));
+        Ok(found.filter_map(|(id, found)| Some((id, found?))).collect())
     }
 
     /// Entries with their links, up to `BATCH` of them. Ones that are gone are
@@ -433,6 +463,41 @@ fn plain(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Refused once for asking too much, it asks again when it may.
+    #[tokio::test]
+    async fn a_refusal_is_waited_out_once() {
+        use axum::http::StatusCode;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        let answer = async || match ASKED.fetch_add(1, Ordering::SeqCst) {
+            1 => {
+                let media = json!([{ "id": 7, "title": { "romaji": "Minato" } }]);
+                let body = json!({ "data": { "Page": { "media": media } } });
+                (StatusCode::OK, [("retry-after", "0")], body.to_string())
+            }
+            _ => {
+                let status = StatusCode::TOO_MANY_REQUESTS;
+                (status, [("retry-after", "0")], String::new())
+            }
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let site = axum::Router::new().route("/", axum::routing::post(answer));
+        tokio::spawn(async move { axum::serve(listener, site).await });
+
+        let mut anilist = AniList::new().unwrap();
+        anilist.endpoint = format!("http://{address}/");
+        // Of two entries, one is gone.
+        let found = anilist.by_ids(&[7, 8], Kind::Anime).await.unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[&7].title, "Minato");
+        assert_eq!(ASKED.load(Ordering::SeqCst), 2);
+        // Refused again and again, it gives up.
+        let error = anilist.by_ids(&[7], Kind::Anime).await.unwrap_err();
+        assert!(error.to_string().contains("429"), "{error}");
+        assert_eq!(ASKED.load(Ordering::SeqCst), 4);
+    }
 
     #[test]
     fn an_answer_with_gaps_is_read() {

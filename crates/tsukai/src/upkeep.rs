@@ -1,11 +1,14 @@
 //! Keeping the picture of the library fresh, and noticing trouble.
 
+use std::collections::HashMap;
+
 use anyhow::Result;
 use tsukai_core::follow::Match;
 use tsukai_core::release::{Kind, Release};
 use tsukai_core::store::{EventKind, Follow, Root};
 use tsukai_drive::is_signed_out;
 
+use crate::anilist::BATCH;
 use crate::app::{App, now};
 use crate::propose::search_address;
 
@@ -207,6 +210,7 @@ pub async fn describe(app: &App) -> Result<()> {
     if !app.settings()?.anilist {
         return Ok(());
     }
+    let mut open = Vec::new();
     for series in app.store.all_series()? {
         // What else there is, is nobody's business.
         if series.kind == Kind::Other {
@@ -223,8 +227,32 @@ pub async fn describe(app: &App) -> Result<()> {
         if settled && has_cover {
             continue;
         }
+        open.push((series, id, has_cover));
+    }
+    let mut known = HashMap::new();
+    for kind in [Kind::Anime, Kind::Manga] {
+        let ids: Vec<u64> = open
+            .iter()
+            .filter(|(series, ..)| series.kind == kind)
+            .filter_map(|(_, id, _)| *id)
+            .collect();
+        for ids in ids.chunks(BATCH) {
+            match anilist.by_ids(ids, kind).await {
+                Ok(found) => known.extend(found),
+                Err(e) => {
+                    tracing::warn!("AniList could not be asked: {e:#}");
+                    return Ok(());
+                }
+            }
+        }
+    }
+    for (series, id, has_cover) in open {
         let found = match id {
-            Some(id) => anilist.by_id(id, series.kind).await.map(Some),
+            Some(id) => match known.get(&id) {
+                Some(found) => Ok(Some(found.clone())),
+                // Taken off AniList: what is known stays.
+                None => continue,
+            },
             None => anilist.identify(&series.title, series.kind).await,
         };
         match found {

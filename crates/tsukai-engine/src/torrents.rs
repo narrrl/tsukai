@@ -24,6 +24,8 @@ use crate::{AddTorrent, EngineConfig, TorrentInfo, TorrentStatus, torrent_folder
 const MAGNET_TIMEOUT: Duration = Duration::from_secs(90);
 /// Torrent files kept from an inspection, for the add that usually follows.
 const KEPT_FILES: usize = 32;
+/// And how large they may be together. Most are far below one megabyte.
+const KEPT_BYTES: usize = 64 << 20;
 
 pub struct Torrents {
     session: Arc<Session>,
@@ -162,12 +164,8 @@ impl Torrents {
             .name()
             .map_or_else(|| info_hash.clone(), |name| name.into_owned());
 
-        let mut kept = self.inspected.lock();
-        kept.retain(|(hash, _)| *hash != info_hash);
-        if kept.len() >= KEPT_FILES {
-            kept.remove(0);
-        }
-        kept.push((info_hash.clone(), listed.torrent_bytes.to_vec()));
+        let bytes = listed.torrent_bytes.to_vec();
+        keep(&mut self.inspected.lock(), info_hash.clone(), bytes);
         Ok(TorrentInfo {
             info_hash,
             name,
@@ -326,9 +324,33 @@ pub enum Source {
     File(Vec<u8>),
 }
 
+/// Keep the file of the latest inspection, and drop the oldest for it.
+fn keep(kept: &mut Vec<(String, Vec<u8>)>, info_hash: String, bytes: Vec<u8>) {
+    kept.retain(|(hash, _)| *hash != info_hash);
+    kept.push((info_hash, bytes));
+    let size = |kept: &[(String, Vec<u8>)]| kept.iter().map(|(_, own)| own.len()).sum::<usize>();
+    while kept.len() > KEPT_FILES || (kept.len() > 1 && size(kept) > KEPT_BYTES) {
+        kept.remove(0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inspected_files_stay_within_bounds() {
+        let mut kept = Vec::new();
+        for number in 0..40 {
+            keep(&mut kept, number.to_string(), vec![0]);
+        }
+        assert_eq!((kept.len(), kept[0].0.as_str()), (KEPT_FILES, "8"));
+        for name in ["a", "b", "b", "c"] {
+            keep(&mut kept, name.into(), vec![0; KEPT_BYTES / 2]);
+        }
+        let names: Vec<&str> = kept.iter().map(|(hash, _)| hash.as_str()).collect();
+        assert_eq!(names, ["b", "c"]);
+    }
 
     #[test]
     fn what_was_given_adds_up_over_restarts() {

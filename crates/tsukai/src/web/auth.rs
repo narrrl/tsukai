@@ -27,6 +27,8 @@ const DAYS: i64 = 30;
 const PASSWORD: &str = "password";
 /// Tries before a wrong password starts to cost time.
 const FREE_TRIES: u32 = 3;
+/// How long after the last wrong one they are forgotten, in seconds.
+const FORGOTTEN: i64 = 15 * 60;
 
 pub struct Auth {
     /// Set until the first password is chosen. Shown in the log, so choosing it
@@ -39,7 +41,23 @@ pub struct Auth {
 #[derive(Default)]
 struct Throttle {
     failures: u32,
+    failed_at: i64,
     next_at: i64,
+}
+
+impl Throttle {
+    /// Note a wrong password, and make the next try wait after a few.
+    fn failed(&mut self, now: i64) {
+        if now - self.failed_at > FORGOTTEN {
+            self.failures = 0;
+        }
+        self.failures += 1;
+        self.failed_at = now;
+        if self.failures >= FREE_TRIES {
+            let wait = 1i64 << (self.failures - FREE_TRIES).min(6);
+            self.next_at = now + wait.min(60);
+        }
+    }
 }
 
 fn random() -> Result<String> {
@@ -250,11 +268,7 @@ async fn login(State(web): State<Arc<Web>>, Json(body): Json<Login>) -> Result<R
         return Err(Failure::new(StatusCode::CONFLICT, "no password is set yet"));
     };
     if !verify(body.password, hash).await? {
-        throttle.failures += 1;
-        if throttle.failures >= FREE_TRIES {
-            let wait = 1i64 << (throttle.failures - FREE_TRIES).min(6);
-            throttle.next_at = now() + wait.min(60);
-        }
+        throttle.failed(now());
         return Err(Failure::new(StatusCode::FORBIDDEN, "wrong password"));
     }
     *throttle = Throttle::default();
@@ -267,4 +281,25 @@ async fn logout(State(web): State<Arc<Web>>, headers: HeaderMap) -> Result<Respo
     }
     let cookie = web.auth.cookie("", 0);
     Ok(([(header::SET_COOKIE, cookie)], Json(())).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrong_passwords_cost_time_until_they_are_forgotten() {
+        let mut throttle = Throttle::default();
+        let mut wait = |at: i64| {
+            throttle.failed(at);
+            throttle.next_at - at
+        };
+        assert!(wait(10_000) <= 0 && wait(10_001) <= 0);
+        assert_eq!([wait(10_002), wait(10_010), wait(10_020)], [1, 2, 4]);
+        for at in 0..9 {
+            assert!(wait(10_100 + at * 60) <= 60);
+        }
+        // Long after the last one, a slip of the finger is free again.
+        assert!(wait(20_000) <= 0);
+    }
 }

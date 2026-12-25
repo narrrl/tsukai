@@ -19,7 +19,7 @@ use tsukai_core::layout;
 use tsukai_core::pack::{self, Pack, Part, Season};
 use tsukai_core::plan::{Pick, TorrentFile};
 use tsukai_core::release::{Item, Kind, Release, version};
-use tsukai_core::store::{EventKind, FindState, Follow, Meta, Root, Series};
+use tsukai_core::store::{EventKind, FindState, Follow, JobState, Meta, Root, Series};
 use tsukai_drive::{DISCLOSURE, Entry, LoginStep, Volume};
 use tsukai_engine::TorrentInfo;
 use zeroize::Zeroizing;
@@ -1322,14 +1322,26 @@ async fn start(State(web): Shared, Json(body): Json<Start>) -> Answer<i64> {
 
 async fn jobs(State(web): Shared) -> Answer<Value> {
     let torrents = web.app.engine.torrents().await.unwrap_or_default();
+    let mut jobs = web.app.store.recent_jobs(100)?;
+    for job in &mut jobs {
+        // Asked for every few seconds, and of these only the title is shown.
+        if matches!(job.state, JobState::Cleaned | JobState::Cancelled) {
+            job.files.clear();
+        }
+    }
+    let files = jobs.iter().flat_map(|job| &job.files);
+    let shown: BTreeSet<i64> = files.map(|file| file.series_id).collect();
     let series = web.app.store.all_series()?.into_iter();
-    let titles: BTreeMap<i64, String> = series.map(|own| (own.id, own.title)).collect();
+    let titles: BTreeMap<i64, String> = series
+        .filter(|own| shown.contains(&own.id))
+        .map(|own| (own.id, own.title))
+        .collect();
     let uploading = *web.app.uploading.lock();
     let upload = uploading
         .map(|(job, index)| json!({ "job": job, "index": index, "sent": web.app.drive.sent() }));
     Ok(Json(json!({
         "upload": upload,
-        "jobs": web.app.store.recent_jobs(100)?,
+        "jobs": jobs,
         "torrents": torrents,
         "titles": titles,
     })))

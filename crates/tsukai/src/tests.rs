@@ -1925,11 +1925,20 @@ mod site {
             assert_eq!(status, StatusCode::OK, "{id}");
             assert_eq!(titles(&site), ["Harbor", "Harbor Dawn"]);
             let job = site.case.app.store.open_jobs().unwrap()[0].id;
+            let queue = async |site: &mut Site| site.ask("GET", "/api/jobs", Value::Null).await.1;
+            let open = queue(&mut site).await;
+            assert_eq!(open["jobs"][0]["files"].as_array().unwrap().len(), 1);
+            assert_eq!(open["titles"].as_object().unwrap().len(), 1);
             let (status, _) = site
                 .ask("POST", &format!("/api/jobs/{job}/cancel"), Value::Null)
                 .await;
             assert_eq!(status, StatusCode::OK);
             assert_eq!(titles(&site), ["Harbor"]);
+            // Of one that is over, only what the list shows is sent.
+            let over = queue(&mut site).await;
+            assert_eq!(over["jobs"][0]["state"], "cancelled");
+            assert_eq!(over["jobs"][0]["files"], json!([]));
+            assert_eq!(over["titles"], json!({}));
         }
 
         // One with files is never taken for a new one.

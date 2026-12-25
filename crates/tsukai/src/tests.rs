@@ -703,8 +703,58 @@ async fn an_opening_in_use_is_not_moved_away() {
     crate::openings::read(&case.app).await.unwrap();
     let gaps = crate::openings::gaps(&case.app).unwrap();
     assert_eq!(gaps.len(), 1);
-    assert_eq!((gaps[0].folder.as_str(), gaps[0].gone), ("Season 02", 1));
-    assert!(gaps[0].near.is_empty());
+    let gap = &gaps[0];
+    assert_eq!(gap.folder, "Season 02");
+    assert_eq!((gap.gone, gap.shared, gap.near.len()), (0, 0, 0));
+    assert_eq!(gap.strays.len(), 1);
+}
+
+/// Episodes in a folder of their own go to the files they are played with when
+/// others are played with those as well, unless that folder has them already.
+#[tokio::test]
+async fn episodes_apart_from_their_opening_are_moved_to_it() {
+    for step in ["children", "move_to", "scan", "none"] {
+        let case = Case::new(Kind::Anime);
+        for (path, body) in [
+            ("Harbor/Harbor - OP.mkv", matroska(7, &[])),
+            ("Harbor/Harbor - 02.mkv", matroska(2, &[7])),
+            ("Harbor/Harbor - 03.mkv", matroska(3, &[7])),
+            ("Harbor/Batch/Harbor - 01.mkv", matroska(1, &[7])),
+            ("Harbor/Batch/Harbor - 01.en.ass", b"text".to_vec()),
+            ("Harbor/Batch/Harbor - 02 (v2).mkv", matroska(4, &[7])),
+            ("Harbor/Batch/Harbor - 04.mkv", matroska(5, &[7, 8])),
+        ] {
+            by_hand(&case, path, &body).await;
+        }
+        crate::upkeep::scan_all(&case.app).await.unwrap();
+        crate::openings::read(&case.app).await.unwrap();
+        let gaps = crate::openings::gaps(&case.app).unwrap();
+        assert_eq!(gaps.len(), 1);
+        let gap = &gaps[0];
+        assert_eq!((gap.folder.as_str(), gap.episodes), ("Batch", 3));
+        let strays: Vec<_> = gap
+            .strays
+            .iter()
+            .map(|one| (&*one.name, &*one.to))
+            .collect();
+        assert_eq!(strays, [("Harbor - 01.mkv", "")]);
+        // Of the other two, one lacks a file nobody has.
+        assert_eq!((gap.gone, gap.shared, gap.near.len()), (1, 1, 0));
+
+        let series = case.app.store.series(gap.series).unwrap().unwrap();
+        case.drive.fail_next(step);
+        let first = crate::openings::bring(&case.app, &series).await;
+        assert_eq!(first.is_ok(), step == "none", "{step}");
+        crate::upkeep::scan_all(&case.app).await.unwrap();
+        let again = crate::openings::bring(&case.app, &series).await.unwrap();
+        assert_eq!(again, usize::from(matches!(step, "children" | "move_to")));
+        let paths = case.drive.paths();
+        for path in ["Harbor/Harbor - 01.mkv", "Harbor/Harbor - 01.en.ass"] {
+            assert!(paths.iter().any(|own| own == path), "{step}: {paths:?}");
+        }
+        let gaps = crate::openings::gaps(&case.app).unwrap();
+        assert_eq!((gaps[0].episodes, gaps[0].strays.len()), (2, 0));
+    }
 }
 
 /// Without a link, an opening stays where it is.

@@ -328,8 +328,12 @@ export interface Gap {
   title: string
   folder: string
   episodes: number
-  /** How many of those files are nowhere in the library. */
+  /** Those that would be whole in another folder of the series. */
+  strays: { uid: string; name: string; to: string }[]
+  /** How many files the others lack that are nowhere in the library. */
   gone: number
+  /** How many of those files other episodes need where they lie. */
+  shared: number
   /** Those that lie in another folder. */
   near: { uid: string; name: string; series: string; folder: string }[]
   origins: { source: string; title: string }[]

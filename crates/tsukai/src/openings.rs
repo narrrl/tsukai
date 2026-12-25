@@ -12,6 +12,7 @@ use serde::Serialize;
 use tsukai_core::follow::Rule;
 use tsukai_core::layout::{self, Place, Shelf};
 use tsukai_core::matroska::{self, HEAD_BYTES, Head, MAX_CHAPTERS_BYTES, SegmentUid};
+use tsukai_core::naming;
 use tsukai_core::release::{Item, Kind};
 use tsukai_core::store::{FileState, JobFile, KnownHead, LibraryFile, Series};
 use tsukai_drive::is_signed_out;
@@ -40,6 +41,20 @@ pub struct Near {
     pub folder: String,
 }
 
+/// An episode that lies apart from the files it is played with.
+#[derive(Debug, Clone, Serialize)]
+pub struct Stray {
+    pub uid: String,
+    pub name: String,
+    /// The folder of its series that has all of them.
+    pub to: String,
+    #[serde(skip)]
+    to_uid: String,
+    /// Its subtitles, which go along.
+    #[serde(skip)]
+    subtitles: Vec<(String, String)>,
+}
+
 /// A folder whose episodes link to files that are not in it.
 #[derive(Debug, Clone, Serialize)]
 pub struct Gap {
@@ -48,8 +63,13 @@ pub struct Gap {
     pub folder: String,
     /// How many of its episodes are played with something left out.
     pub episodes: usize,
-    /// How many files they lack that are nowhere in the library.
+    /// Those that would be whole in another folder of the series.
+    pub strays: Vec<Stray>,
+    /// How many files the others lack that are nowhere in the library.
     pub gone: usize,
+    /// How many of those files lie elsewhere and have to stay, because other
+    /// episodes are played with them there.
+    pub shared: usize,
     /// Those that lie elsewhere, where no episode needs them.
     pub near: Vec<Near>,
     /// Where the episodes came from, as far as that is known.
@@ -58,6 +78,9 @@ pub struct Gap {
     parent_uid: String,
     #[serde(skip)]
     lacking: BTreeSet<SegmentUid>,
+    /// Those of them that moving its strays does not settle.
+    #[serde(skip)]
+    open: BTreeSet<SegmentUid>,
 }
 
 /// Read the heads of videos that have not been read yet.
@@ -146,6 +169,7 @@ pub fn gaps(app: &App) -> Result<Vec<Gap>> {
     }
 
     let mut gaps: BTreeMap<(i64, &str), Gap> = BTreeMap::new();
+    let mut settled = Vec::new();
     for (series, file, head) in &files {
         let parent = file.parent_uid.as_str();
         let links = head.links.iter().copied();
@@ -160,14 +184,43 @@ pub fn gaps(app: &App) -> Result<Vec<Gap>> {
             title: series.title.clone(),
             folder: file.folder.clone(),
             episodes: 0,
+            strays: Vec::new(),
             gone: 0,
+            shared: 0,
             near: Vec::new(),
             origins: Vec::new(),
             parent_uid: parent.to_owned(),
             lacking: BTreeSet::new(),
+            open: BTreeSet::new(),
         });
         gap.episodes += 1;
-        gap.lacking.extend(lacking);
+        gap.lacking.extend(&lacking);
+        // Files that are in use elsewhere stay there, so the episode goes to
+        // them. Not to a folder that has this episode already.
+        let better = files.iter().find(|(other, one, _)| {
+            let to = one.parent_uid.as_str();
+            other.id == series.id
+                && to != parent
+                && head.links.iter().all(|uid| there.contains(&(to, *uid)))
+                && lacking.iter().any(|uid| needed.contains(&(to, *uid)))
+                && !files.iter().any(|(_, own, _)| {
+                    own.parent_uid == to
+                        && (own.name == file.name || (own.item.is_some() && own.item == file.item))
+                })
+        });
+        match better {
+            Some((_, one, _)) => {
+                settled.extend(head.links.iter().map(|uid| (&*one.parent_uid, *uid)));
+                gap.strays.push(Stray {
+                    uid: file.uid.clone(),
+                    name: file.name.clone(),
+                    to: one.folder.clone(),
+                    to_uid: one.parent_uid.clone(),
+                    subtitles: subtitles(app, file, series)?,
+                });
+            }
+            None => gap.open.extend(lacking),
+        }
         if let Some((source, title)) = app.store.origin(&file.uid)? {
             let origin = Origin { source, title };
             if !gap.origins.contains(&origin) {
@@ -176,23 +229,25 @@ pub fn gaps(app: &App) -> Result<Vec<Gap>> {
         }
     }
     let mut gaps: Vec<Gap> = gaps.into_values().collect();
+    needed.extend(settled);
     // One file cannot be moved to two folders.
     let mut promised = BTreeSet::new();
     for gap in &mut gaps {
         let root = all.iter().find(|own| own.id == gap.series);
         let root = root.map(|own| own.root_id);
-        for uid in &gap.lacking {
-            let found = holders
+        for uid in &gap.open {
+            let here: Vec<_> = holders
                 .get(uid)
                 .into_iter()
                 .flatten()
-                .find(|(series, file)| {
-                    Some(series.root_id) == root
-                    && !needed.contains(&(&*file.parent_uid, *uid))
+                .filter(|(series, _)| Some(series.root_id) == root)
+                .collect();
+            let found = here.iter().find(|(_, file)| {
+                !needed.contains(&(&*file.parent_uid, *uid))
                     && !promised.contains(&file.uid)
                     // An episode that others show a part of stays where it is.
                     && matches!(file.item, None | Some(Item::Extra(_)))
-                });
+            });
             match found {
                 Some((series, file)) => {
                     promised.insert(file.uid.clone());
@@ -203,7 +258,8 @@ pub fn gaps(app: &App) -> Result<Vec<Gap>> {
                         folder: file.folder.clone(),
                     });
                 }
-                None => gap.gone += 1,
+                None if here.is_empty() => gap.gone += 1,
+                None => gap.shared += 1,
             }
         }
     }
@@ -211,8 +267,26 @@ pub fn gaps(app: &App) -> Result<Vec<Gap>> {
     Ok(gaps)
 }
 
-/// Move openings and endings that lie elsewhere beside the episodes of a series
-/// that are played with them. Tells how many were moved.
+/// The subtitles that lie beside a video under its name.
+fn subtitles(app: &App, video: &LibraryFile, series: &Series) -> Result<Vec<(String, String)>> {
+    let stem = video
+        .name
+        .rsplit_once('.')
+        .map_or(&*video.name, |(stem, _)| stem);
+    let files = app.store.files(series.id)?.into_iter();
+    Ok(files
+        .filter(|file| file.parent_uid == video.parent_uid && naming::is_subtitle_file(&file.name))
+        .filter(|file| {
+            let rest = file.name.strip_prefix(stem);
+            rest.is_some_and(|rest| rest.starts_with('.'))
+        })
+        .map(|file| (file.uid, file.name))
+        .collect())
+}
+
+/// Bring the episodes of a series together with the openings and endings they
+/// are played with, whichever of the two has to move. Tells how many openings,
+/// endings and episodes were moved.
 pub async fn bring(app: &App, series: &Series) -> Result<usize> {
     let root = app
         .store
@@ -233,6 +307,22 @@ pub async fn bring(app: &App, series: &Series) -> Result<usize> {
                 }
                 let uids = std::slice::from_ref(&file.uid);
                 app.drive.move_to(uids, &gap.parent_uid).await?;
+                moved += 1;
+            }
+            for stray in &gap.strays {
+                let there = app.drive.children(&stray.to_uid).await?;
+                let free = |name: &str| !there.iter().any(|own| own.name == name);
+                if !free(&stray.name) {
+                    taken.push(stray.name.clone());
+                    continue;
+                }
+                let mut uids = vec![stray.uid.clone()];
+                for (uid, name) in &stray.subtitles {
+                    if free(name) {
+                        uids.push(uid.clone());
+                    }
+                }
+                app.drive.move_to(&uids, &stray.to_uid).await?;
                 moved += 1;
             }
         }

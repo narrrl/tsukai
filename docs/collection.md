@@ -62,8 +62,21 @@ several seasons and a film goes to as many folders, and those that are not there
 yet are made. The form says which. A folder for each entry is what new downloads
 get until another layout is chosen; what is there is left alone until then.
 
+A release may hold shows that AniList does not link as seasons, such as
+`Harbor` beside `Harbor Zero`, or a side story with episodes of its own. Each is
+looked up by the name its files go by. Only what no name explains is asked for.
+
 The entries have to be known for that. When AniList is off or cannot be reached,
 the seasons go into season folders of the show, and can be moved later.
+
+## Openings and endings
+
+Some releases keep an opening or an ending once, in a file of its own, and every
+episode links to it (ordered chapters in Matroska files). The player needs those
+files in the folder of the episodes. So once an episode is downloaded, Tsukai
+reads its chapters. When they link to other files, the openings and endings of
+the release are downloaded as well and filed beside the episodes that play them.
+Otherwise they are left out. They never count as an episode or a film.
 
 ## Moving files
 

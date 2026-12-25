@@ -318,7 +318,7 @@ impl Rule {
             return None;
         }
         let parsed = naming::parse(name);
-        if parsed.is_credits() || layout::is_half(name) {
+        if layout::is_credits(name) || layout::is_half(name) {
             return None;
         }
         if self.is_pack(title) && !self.is_titled(&parsed.title) {

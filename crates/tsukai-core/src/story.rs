@@ -1223,7 +1223,7 @@ fn film_called(file: &LibraryFile, slots: &[Slot]) -> Option<usize> {
     let bonus = slots
         .iter()
         .all(|slot| pack::is_bonus(&file.name, &slot.entry.meta.titles));
-    if parsed.is_episode() || parsed.is_credits() || bonus {
+    if parsed.is_episode() || layout::is_credits(&file.name) || bonus {
         return None;
     }
     let name = Release::parse(&file.name, Kind::Anime)
@@ -1263,11 +1263,26 @@ fn film_called(file: &LibraryFile, slots: &[Slot]) -> Option<usize> {
     if let Some(at) = begun.next() {
         return begun.next().is_none().then_some(*at);
     }
-    // `Harbor Movie Night Train` is `Harbor: Night Train` on AniList.
+    // `Harbor OVA`, when the show has only the one.
+    let ova = name.rsplit_once(' ').filter(|(_, last)| {
+        let last = last.to_lowercase();
+        matches!(last.as_str(), "ova" | "oad" | "oav")
+    });
+    if let Some((show, _)) = ova {
+        let own = |slot: &Slot| {
+            let mut titles = slot.entry.meta.titles.iter();
+            slot.place.is_some() && titles.any(|title| layout::same_series(title, show))
+        };
+        let is_ova = |at: &&usize| slots[**at].entry.format.as_deref() == Some("OVA");
+        let mut ovas = films.iter().filter(is_ova);
+        let at = ovas.next().filter(|_| slots.iter().any(own))?;
+        return ovas.next().is_none().then_some(*at);
+    }
+    // `Harbor Movie Deja Vu` is `Harbor: Déjà Vu` on AniList.
     let plain = |title: &str| {
         let words = title.split(|c: char| !c.is_alphanumeric());
         let words = words.filter(|word| !word.eq_ignore_ascii_case("movie"));
-        words.collect::<Vec<_>>().join(" ")
+        without_accents(&words.collect::<Vec<_>>().join(" "))
     };
     if !words(&name).contains("movie") {
         return None;
@@ -1281,6 +1296,23 @@ fn film_called(file: &LibraryFile, slots: &[Slot]) -> Option<usize> {
     });
     let at = called.next()?;
     called.next().is_none().then_some(*at)
+}
+
+/// Release names leave them out.
+fn without_accents(text: &str) -> String {
+    text.to_lowercase()
+        .chars()
+        .map(|c| match c {
+            'à'..='å' | 'ā' => 'a',
+            'ç' => 'c',
+            'è'..='ë' | 'ē' => 'e',
+            'ì'..='ï' | 'ī' => 'i',
+            'ñ' => 'n',
+            'ò'..='ö' | 'ō' => 'o',
+            'ù'..='ü' | 'ū' => 'u',
+            c => c,
+        })
+        .collect()
 }
 
 fn words(text: &str) -> BTreeSet<String> {
@@ -1304,6 +1336,11 @@ fn without_notes(name: &str) -> String {
             false
         })
         .collect()
+}
+
+/// The entries of the story one belongs to: its seasons, films and specials.
+pub fn around(entries: &HashMap<u64, Entry>, id: u64) -> BTreeSet<u64> {
+    reach(entries, id, STORY)
 }
 
 /// The seasons of the show an entry belongs to, from its first one on.

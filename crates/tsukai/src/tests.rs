@@ -481,6 +481,109 @@ async fn a_crash_at_any_step_changes_nothing_in_the_end() {
     }
 }
 
+/// The head of a Matroska file with this identity, whose chapters are played
+/// from the files with these.
+fn matroska(own: u8, links: &[u8]) -> Vec<u8> {
+    let element = |id: &[u8], data: &[u8]| {
+        let size = (data.len() as u64 | 1 << 56).to_be_bytes();
+        [id, &size, data].concat()
+    };
+    let atoms = links.iter().map(|link| {
+        let link = element(&[0x6E, 0x67], &[*link; 16]);
+        element(&[0xB6], &link)
+    });
+    let ordered = element(&[0x45, 0xDD], &[1]);
+    let edition = element(
+        &[0x45, 0xB9],
+        &[ordered, atoms.flatten().collect()].concat(),
+    );
+    let info = element(&[0x73, 0xA4], &[own; 16]);
+    let segment = [
+        element(&[0x15, 0x49, 0xA9, 0x66], &info),
+        element(&[0x10, 0x43, 0xA7, 0x70], &edition),
+    ];
+    [
+        element(&[0x1A, 0x45, 0xDF, 0xA3], b""),
+        element(&[0x18, 0x53, 0x80, 0x67], &segment.concat()),
+    ]
+    .concat()
+}
+
+/// An episode that keeps its opening in a file of its own is only whole with
+/// it, wherever that lies in the torrent, and whatever goes wrong on the way.
+#[tokio::test]
+async fn an_opening_that_episodes_link_to_comes_along() {
+    let (one, opening) = (matroska(1, &[7]), matroska(7, &[]));
+    for step in ["entry", "children", "create_folder", "upload", "none"] {
+        for skipped in 0..5 {
+            let mut case = Case::new(Kind::Anime);
+            case.follow(season_three());
+            case.engine.release(
+                1,
+                "[Oak] Harbor S03 (Batch)",
+                &[
+                    ("Extras/[Oak] Harbor - NCOP.mkv", &opening),
+                    ("Extras/[Oak] Harbor - Trailer.mkv", b"trailer"),
+                    ("[Oak] Harbor - S03E01.mkv", &one),
+                    ("[Oak] Harbor - S03E02.mkv", b"whole"),
+                ],
+            );
+            watch::poll(&case.app).await.unwrap();
+            for _ in 0..skipped {
+                both_loops(&case.app).await.unwrap();
+            }
+            case.drive.fail_next(step);
+            both_loops(&case.app).await.unwrap();
+            case.restart();
+            for _ in 0..2 {
+                for job in case.app.store.open_jobs().unwrap() {
+                    case.app.store.set_job(job.id, job.state, now()).unwrap();
+                }
+                case.run().await;
+            }
+            assert_eq!(
+                case.drive.paths(),
+                [
+                    "Harbor/",
+                    "Harbor/Season 03/",
+                    "Harbor/Season 03/[Oak] Harbor - NCOP.mkv",
+                    "Harbor/Season 03/[Oak] Harbor - S03E01.mkv",
+                    "Harbor/Season 03/[Oak] Harbor - S03E02.mkv",
+                ],
+                "{step} after {skipped}"
+            );
+            assert_eq!(case.drive.uploads(), 3, "{step} after {skipped}");
+            assert_eq!(case.states(), [JobState::Cleaned], "{step} after {skipped}");
+            // It is no episode and no film, now and after a scan.
+            let store = &case.app.store;
+            let items = || store.library(case.series).unwrap().len();
+            assert_eq!(items(), 2);
+            crate::upkeep::scan_all(&case.app).await.unwrap();
+            assert_eq!(items(), 2);
+        }
+    }
+}
+
+/// Without a link, an opening stays where it is.
+#[tokio::test]
+async fn an_opening_nothing_links_to_is_left_out() {
+    let case = Case::new(Kind::Anime);
+    case.follow(season_three());
+    case.engine.release(
+        1,
+        "[Oak] Harbor S03 (Batch)",
+        &[
+            ("[Oak] Harbor - NCOP.mkv", &matroska(7, &[])),
+            ("[Oak] Harbor - S03E01.mkv", &matroska(1, &[])),
+        ],
+    );
+    case.run().await;
+    assert_eq!(
+        case.videos(),
+        ["Harbor/Season 03/[Oak] Harbor - S03E01.mkv"]
+    );
+}
+
 /// One round of both loops the service has for its jobs.
 async fn both_loops(app: &App) -> anyhow::Result<()> {
     pipeline::upload_finished(app).await?;
@@ -2180,6 +2283,109 @@ mod site {
             let owned = again["owned"].as_array().unwrap();
             assert!(owned.contains(&file["item"]), "{file} of {again}");
         }
+    }
+
+    /// AniList does not say that `Harbor Zero` and `Harbor` belong together, and
+    /// neither is a season of the other.
+    #[tokio::test]
+    async fn shows_that_only_share_a_release_are_told_apart_by_name() {
+        let mut site = Site::new();
+        site.set_up().await;
+        let main = harbor_on_anilist(&site)[0].clone();
+        let app = site.case.app.clone();
+        let store = &app.store;
+        let one = |id: u64, title: &str, format: &str, count: u32, to: &[(Relation, u64)]| {
+            let links = to.iter();
+            let links = links.map(|(relation, id)| Link {
+                relation: *relation,
+                id: *id,
+            });
+            let entry = Entry {
+                id,
+                format: Some(format.into()),
+                start: Some((2000 + id as u32, 1, 1)),
+                meta: Meta {
+                    anilist_id: Some(id),
+                    titles: vec![title.into()],
+                    count: Some(count),
+                    ..main.clone()
+                },
+                links: links.collect(),
+                ..Entry::default()
+            };
+            store.put_entry(&entry, now()).unwrap();
+            entry.meta
+        };
+        let story = [
+            (Relation::Sequel, 13),
+            (Relation::SideStory, 14),
+            (Relation::SideStory, 15),
+        ];
+        let zero = one(11, "Harbor Zero", "TV", 2, &[(Relation::Prequel, 16)]);
+        for id in [1, 2, 3] {
+            // Not of this story.
+            one(id, &format!("Lanterns {id}"), "TV", 2, &[]);
+        }
+        one(12, "Harbor", "TV", 2, &story);
+        one(
+            13,
+            "Harbor: Last Ferry",
+            "OVA",
+            1,
+            &[(Relation::Prequel, 12)],
+        );
+        one(14, "Harbor The Movie – Café Lumière", "MOVIE", 1, &[]);
+        one(15, "Harbor: Wise Lamp", "ONA", 2, &[]);
+        one(
+            16,
+            "Harbor: Missing Link",
+            "OVA",
+            1,
+            &[(Relation::Sequel, 11)],
+        );
+
+        site.case.engine.release(
+            8,
+            "[Oak] Harbor Complete Series (Harbor+Harbor Zero+OVAs+Specials+Movie) [BD]",
+            &[
+                ("[Oak] Harbor - The Movie - Cafe Lumiere.mkv", b"movie"),
+                ("[Oak] Harbor/[Oak] Harbor - 01.mkv", b"one"),
+                ("[Oak] Harbor/[Oak] Harbor - 02.mkv", b"two"),
+                ("[Oak] Harbor/[Oak] Harbor OVA.mkv", b"ova"),
+                ("[Oak] Harbor/OP 01.mkv", b"opening"),
+                ("[Oak] Harbor Zero/[Oak] Harbor Zero - 01.mkv", b"zero one"),
+                ("[Oak] Harbor Zero/[Oak] Harbor Zero - 02.mkv", b"zero two"),
+                ("[Oak] Harbor Missing Link/[Oak] Harbor - 02β.mkv", b"link"),
+                (
+                    "[Oak] Harbor Wise Lamp (Specials)/[Oak] Harbor - Wise Lamp - 01.mkv",
+                    b"lamp one",
+                ),
+            ],
+        );
+        store.remove_series(site.case.series).unwrap();
+        let source = format!("https://example.org/{}.torrent", "08".repeat(20));
+        let goal = json!({ "new": {
+            "root_id": site.case.root, "title": "Harbor Zero", "meta": zero,
+        } });
+        let (looked, _) = take_all(&mut site, &goal, &source).await;
+        for part in looked["parts"].as_array().unwrap() {
+            let settled = part["sort"] != "season" || !part["season"].is_null();
+            assert!(settled, "nothing is left to ask: {looked}");
+        }
+        site.case.work().await;
+        assert_eq!(
+            site.case.videos(),
+            [
+                "Harbor The Movie – Café Lumière/[Oak] Harbor - The Movie - Cafe Lumiere.mkv",
+                "Harbor Zero/[Oak] Harbor Zero - 01.mkv",
+                "Harbor Zero/[Oak] Harbor Zero - 02.mkv",
+                "Harbor/[Oak] Harbor - 01.mkv",
+                "Harbor/[Oak] Harbor - 02.mkv",
+                "Harbor: Last Ferry/[Oak] Harbor OVA.mkv",
+                "Harbor: Missing Link/[Oak] Harbor - 02β.mkv",
+                "Harbor: Wise Lamp/[Oak] Harbor - Wise Lamp - 01.mkv",
+            ]
+        );
     }
 
     /// A stop between the download and the upload changes nothing about it.

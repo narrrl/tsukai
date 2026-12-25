@@ -66,13 +66,6 @@ pub struct Pack {
     pub entries: Vec<Entry>,
 }
 
-/// Openings and endings without credits: `NCOP`, `NCED2`.
-static CREDITS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)(?:^|[^a-z0-9])(?:nc[ ._-]?(?:op|ed)|creditless)\s?\d*[a-z]?(?:v\d)?(?:[^a-z0-9]|$)",
-    )
-    .unwrap()
-});
 /// A name that ends by saying it is not part of the run: `Harbor - OVA 2`.
 static ASIDE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:^|[^a-z0-9])(?:ova|oav|oad|sp|specials?)\s?\d{0,2}$").unwrap()
@@ -196,7 +189,7 @@ fn video(
         parsed.episode = Some(placed.number);
         parsed.title.clone_from(&placed.title);
     }
-    if !naming::is_video_file(name) || parsed.is_credits() || CREDITS.is_match(name) {
+    if !naming::is_video_file(name) || layout::is_credits(name) {
         return None;
     }
     let folders: Vec<FolderRole> = file

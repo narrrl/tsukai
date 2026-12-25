@@ -11,6 +11,8 @@ use anyhow::{Context, Result, bail};
 use tsukai_core::chapters;
 use tsukai_core::edition::Edition;
 use tsukai_core::layout::{self, Place};
+use tsukai_core::matroska::{self, SegmentUid};
+use tsukai_core::naming;
 use tsukai_core::plan::Owned;
 use tsukai_core::release::{Item, Kind, Release};
 use tsukai_core::seeding::{self, Seed};
@@ -19,6 +21,7 @@ use tsukai_drive::{Conflict, Filing, is_signed_out};
 use tsukai_engine::{AddTorrent, TorrentStatus, torrent_folder};
 
 use crate::app::{App, disk_size, free_space, now};
+use crate::watch;
 
 /// How often a step is tried before a person is asked to look.
 const ATTEMPTS: u32 = 8;
@@ -283,6 +286,11 @@ async fn check(app: &App, job: &Job, status: Option<&TorrentStatus>) -> Result<(
 }
 
 async fn upload(app: &App, job: &Job) -> Result<()> {
+    let links = links(app, job).await?;
+    if fetch_linked(app, job, &links).await? {
+        // It comes back here with them.
+        return Ok(());
+    }
     let mut filed = Vec::new();
     // Videos before their subtitles, whose names follow.
     let mut files: Vec<&JobFile> = job.files.iter().collect();
@@ -291,6 +299,7 @@ async fn upload(app: &App, job: &Job) -> Result<()> {
         if file.state != FileState::Wanted {
             continue;
         }
+        let file = &with_its_episode(app, job, file, &links).await?;
         let series = app
             .store
             .series(file.series_id)?
@@ -330,6 +339,112 @@ async fn upload(app: &App, job: &Job) -> Result<()> {
             .step_job(job.id, job.state, JobState::Seeding, now())?;
     }
     Ok(())
+}
+
+/// What the chapters of an episode link to, by its place in the torrent.
+type Links = Vec<(usize, Vec<SegmentUid>)>;
+
+/// Read something from the head of a downloaded video. Nothing when it is not
+/// there, which is told when it is filed.
+async fn head_of<T: Default + Send + 'static>(
+    app: &App,
+    job: &Job,
+    file: &JobFile,
+    read: fn(&mut std::fs::File) -> std::io::Result<T>,
+) -> Result<T> {
+    let matroska = file.path.to_ascii_lowercase().ends_with(".mkv");
+    let Ok(path) = locate(&app.downloads, &job.info_hash, &file.path) else {
+        return Ok(T::default());
+    };
+    if !matroska {
+        return Ok(T::default());
+    }
+    let found = tokio::task::spawn_blocking(move || read(&mut std::fs::File::open(path)?)).await?;
+    Ok(found.unwrap_or_default())
+}
+
+/// The episodes of a download that keep their opening or ending elsewhere.
+async fn links(app: &App, job: &Job) -> Result<Links> {
+    let mut links = Links::new();
+    for file in &job.files {
+        if file.rule.kind != Kind::Anime || file.companion {
+            continue;
+        }
+        let found = head_of(app, job, file, |file| matroska::links_of(file)).await?;
+        if !found.is_empty() {
+            links.push((file.index, found));
+        }
+    }
+    Ok(links)
+}
+
+/// Episodes with ordered chapters are played with the openings and endings that
+/// came with them, so those are downloaded as well. Tells whether there was
+/// anything to add. Asked again, it finds them in the job.
+async fn fetch_linked(app: &App, job: &Job, links: &Links) -> Result<bool> {
+    let own: Vec<&JobFile> = job
+        .files
+        .iter()
+        .filter(|file| links.iter().any(|(index, _)| *index == file.index))
+        .collect();
+    if own.is_empty() {
+        return Ok(false);
+    }
+    let info = app.engine.inspect(&job.source).await?;
+    let mut more = Vec::new();
+    for file in &info.files {
+        let known = job.files.iter().any(|known| known.index == file.index);
+        if known || !layout::is_credits(file.name()) {
+            continue;
+        }
+        // Which episode plays it is known once it is here.
+        let shared = |other: &&&JobFile| {
+            let folders = |path: &str| -> Vec<String> {
+                let folders = path.rsplit_once('/').map_or("", |(folders, _)| folders);
+                folders.split('/').map(ToOwned::to_owned).collect()
+            };
+            let (a, b) = (folders(&file.path), folders(&other.path));
+            a.iter().zip(&b).take_while(|(a, b)| a == b).count()
+        };
+        let Some(beside) = own.iter().max_by_key(shared) else {
+            continue;
+        };
+        more.push(JobFile {
+            index: file.index,
+            path: file.path.clone(),
+            size: file.size,
+            companion: true,
+            state: FileState::Wanted,
+            node_uid: None,
+            error: None,
+            ..(*beside).clone()
+        });
+    }
+    let uploading = |own: Job| own.state == JobState::Uploading;
+    if more.is_empty() || !app.store.job(job.id)?.is_some_and(uploading) {
+        return Ok(false);
+    }
+    let (_, added) = watch::enqueue(app, &job.source, &job.title, &info, &more)?;
+    Ok(added)
+}
+
+/// An opening or ending goes where an episode is that plays it.
+async fn with_its_episode(app: &App, job: &Job, file: &JobFile, links: &Links) -> Result<JobFile> {
+    let mut file = file.clone();
+    if !file.companion || !naming::is_video_file(&file.path) {
+        return Ok(file);
+    }
+    let uid = head_of(app, job, &file, |file| matroska::uid_of(file)).await?;
+    let episode = links
+        .iter()
+        .find(|(_, links)| uid.is_some_and(|uid| links.contains(&uid)))
+        .and_then(|(index, _)| job.files.iter().find(|own| own.index == *index));
+    if let Some(episode) = episode {
+        file.series_id = episode.series_id;
+        file.item = episode.item.clone();
+        file.rule = episode.rule.clone();
+    }
+    Ok(file)
 }
 
 /// Resolves once a job that is being uploaded has been cancelled, or its
@@ -536,7 +651,8 @@ async fn inspect(file: &JobFile, from: &Path) -> Result<Option<chapters::Book>> 
     Ok(Some(book))
 }
 
-/// Where a file goes. A subtitle takes the name its video gets.
+/// Where a file goes. A subtitle takes the name its video gets, and an opening
+/// or ending keeps its own beside the episodes that play it.
 fn place(job: &Job, file: &JobFile, series: &Series) -> Option<Place> {
     let name = |path: &str| path.rsplit('/').next().unwrap_or(path).to_owned();
     let stem = |name: &str| {
@@ -547,6 +663,17 @@ fn place(job: &Job, file: &JobFile, series: &Series) -> Option<Place> {
         return layout::place(&file.rule, &series.title, &file.item, &name(&file.path));
     }
     let own = name(&file.path);
+    if naming::is_video_file(&own) {
+        let episode = job.files.iter().find(|other| {
+            !other.companion && other.series_id == file.series_id && other.item == file.item
+        })?;
+        let name = name(&episode.path);
+        let placed = layout::place(&episode.rule, &series.title, &episode.item, &name)?;
+        return Some(Place {
+            shelf: placed.shelf,
+            name: layout::clean_name(&own)?,
+        });
+    }
     let video = job.files.iter().find(|other| {
         !other.companion
             && other.series_id == file.series_id

@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 use tsukai_core::arrange::{self, Into, Layout, Move, Plan};
 use tsukai_core::follow::Rule;
 use tsukai_core::layout;
-use tsukai_core::pack::{self, Season};
+use tsukai_core::naming;
+use tsukai_core::pack::{self, Pack, Season};
+use tsukai_core::plan::TorrentFile;
 use tsukai_core::release::{Item, Kind, Release, stated_seasons};
 use tsukai_core::store::{FileState, Follow, LibraryFile, Series};
 use tsukai_core::story::{self, Entry, Part, Role, Shelf, Story};
@@ -67,13 +69,188 @@ pub struct Home {
     pub item: Item,
 }
 
-/// Where the chosen files of a release for `series` belong, by their index. It
-/// is where laying the show out would move them once they were filed. Those
-/// that are not named here stay with `series`, which need not be stored yet.
-pub async fn homes(
+/// A file of a release on its way into the library.
+#[derive(Debug, Clone)]
+pub struct Coming {
+    pub index: usize,
+    pub name: String,
+    pub item: Item,
+    /// The entry it is of, when that is not the one of the series it came for.
+    pub entry: Option<u64>,
+}
+
+/// Where the chosen files of a release for `series` belong, by their index.
+/// Those that are not named here stay with `series`, which need not be stored
+/// yet.
+pub async fn homes(app: &App, series: &Series, files: &[Coming]) -> Result<HashMap<usize, Home>> {
+    let mut parts: BTreeMap<Option<u64>, Vec<&Coming>> = BTreeMap::new();
+    for file in files {
+        parts.entry(file.entry).or_default().push(file);
+    }
+    let mut homes = HashMap::new();
+    for (entry, files) in parts {
+        let Some(id) = entry else {
+            homes.extend(homes_around(app, series, &files).await?);
+            continue;
+        };
+        let here = app.store.all_series()?.into_iter().find(|own| {
+            own.root_id == series.root_id && own.id != series.id && anilist_id(own) == Some(id)
+        });
+        let known = entries(app)?.remove(&id);
+        let meta = known.context("look at the release again")?.meta;
+        let title = meta.titles.first().cloned().unwrap_or_default();
+        let into = match &here {
+            Some(own) => Into::Series(own.id),
+            None => Into::New {
+                entry: id,
+                title: title.clone(),
+            },
+        };
+        let own = here.unwrap_or_else(|| Series {
+            // None that is stored has such a number.
+            id: -1,
+            root_id: series.root_id,
+            kind: series.kind,
+            folder_uid: None,
+            title,
+            meta: Some(meta),
+        });
+        let mut found = homes_around(app, &own, &files).await?;
+        for file in files {
+            let mut home = found.remove(&file.index).unwrap_or_else(|| Home {
+                into: into.clone(),
+                item: file.item.clone(),
+            });
+            if home.into == Into::Series(own.id) {
+                home.into = into.clone();
+            }
+            homes.insert(file.index, home);
+        }
+    }
+    Ok(homes)
+}
+
+/// Find out what the parts of a release are that `series` does not explain, by
+/// their names. AniList may know nothing of two shows belonging together, and
+/// a number of a season would not say which show it is of. Gives the entry of
+/// each file that is of another one, and puts its number right.
+pub async fn tell_apart(
     app: &App,
     series: &Series,
-    files: &[(usize, String, Item)],
+    pack: &mut Pack,
+    files: &[TorrentFile],
+) -> Result<HashMap<usize, u64>> {
+    let mut found = HashMap::new();
+    let main = anilist_id(series);
+    if series.kind != Kind::Anime || !is_by_entry(app)? || !app.settings()?.anilist {
+        return Ok(found);
+    }
+    // The entries this is about, each with the names it goes by.
+    let mut shows: Vec<(Option<u64>, Vec<String>)> = Vec::new();
+    let mut own = vec![series.title.clone()];
+    own.extend(series.meta.iter().flat_map(|meta| meta.titles.clone()));
+    shows.push((None, own));
+    for at in 0..pack.parts.len() {
+        let part = &pack.parts[at];
+        if part.sort != pack::Sort::Season || part.season.is_some() || part.name.is_empty() {
+            continue;
+        }
+        let Some((id, titles)) = entry_called(app, &part.name).await? else {
+            continue;
+        };
+        gather(app, BTreeSet::from([id])).await?;
+        let known = seasons(app, id)?;
+        let place = known.iter().find(|season| season.titles == titles);
+        let (season, before) = place.map_or((1, 0), |own| (own.number, own.before));
+        let count = place.and_then(|own| own.count);
+        for entry in pack.entries.iter_mut().filter(|entry| entry.part == at) {
+            let Some(number) = entry.number else { continue };
+            let within = count.is_none_or(|count| number <= count);
+            let number = number + if within { before } else { 0 };
+            entry.item = Some(Item::Episode { season, number });
+            found.insert(entry.index, id);
+        }
+        pack.parts[at].season = Some(season);
+        shows.push((Some(id), titles));
+    }
+    if shows.len() == 1 {
+        return Ok(found);
+    }
+
+    // The films and specials around all of them.
+    if let Some(id) = main {
+        gather(app, BTreeSet::from([id])).await?;
+    }
+    let known = entries(app)?;
+    let ids = shows.iter().filter_map(|(id, _)| id.or(main));
+    let near: BTreeSet<u64> = ids.flat_map(|id| story::around(&known, id)).collect();
+    let single = |name: &str| {
+        near.iter().copied().find(|id| {
+            let entry = &known[id];
+            let mut titles = entry.meta.titles.iter();
+            !entry.is_season() && titles.any(|title| layout::same_series(title, name))
+        })
+    };
+    let words = |text: &str| -> Vec<String> {
+        text.split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .map(str::to_lowercase)
+            .collect()
+    };
+    for entry in &mut pack.entries {
+        let Some(file) = files.iter().find(|file| file.index == entry.index) else {
+            continue;
+        };
+        // `Harbor Night Train/Harbor - 11b.mkv` is no eleventh episode.
+        let folder = file.path.rsplit('/').nth(1).unwrap_or_default();
+        let folder = naming::parse(folder).title;
+        if let Some(id) = single(&folder).filter(|id| Some(*id) != main) {
+            entry.item = layout::reads_as(Kind::Anime, None, file.name()).or(entry.item.take());
+            found.insert(entry.index, id);
+            continue;
+        }
+        if !matches!(entry.item, Some(Item::Extra(_))) {
+            continue;
+        }
+        // Beside the show whose name it begins with.
+        let name = words(&naming::parse(file.name()).title);
+        let begins = shows.iter().filter_map(|(id, titles)| {
+            let titles = titles.iter().map(|title| words(title));
+            let fits = titles.filter(|title| !title.is_empty() && name.starts_with(title));
+            Some((fits.map(|title| title.len()).max()?, *id))
+        });
+        if let Some((_, Some(id))) = begins.max_by_key(|(len, _)| *len) {
+            found.insert(entry.index, id);
+        }
+    }
+    Ok(found)
+}
+
+/// The show that goes by a name, from what is known already or from AniList.
+async fn entry_called(app: &App, name: &str) -> Result<Option<(u64, Vec<String>)>> {
+    let called = |titles: &[String]| titles.iter().any(|own| layout::same_series(own, name));
+    let known = entries(app)?.into_values();
+    let known = known.filter(|entry| entry.is_season() && called(&entry.meta.titles));
+    if let Some(entry) = known.min_by_key(|entry| entry.id) {
+        return Ok(Some((entry.id, entry.meta.titles)));
+    }
+    let found = match app.anilist.identify(name, Kind::Anime).await {
+        Ok(found) => found,
+        Err(e) => {
+            // Its season can still be said by hand.
+            tracing::warn!("{name:?} could not be looked up: {e:#}");
+            None
+        }
+    };
+    Ok(found.and_then(|found| Some((found.meta.anilist_id?, found.meta.titles))))
+}
+
+/// Where files belong that came for a series or stand beside it. It is where
+/// laying the show out would move them once they were filed.
+async fn homes_around(
+    app: &App,
+    series: &Series,
+    files: &[&Coming],
 ) -> Result<HashMap<usize, Home>> {
     let mut homes = HashMap::new();
     let choices: Choices = app.store.setting(Choices::KEY)?.unwrap_or_default();
@@ -101,7 +278,10 @@ pub async fn homes(
         shelves.len() - 1
     });
     let uid = |index: usize| format!("coming:{index}");
-    for (index, name, item) in files {
+    for Coming {
+        index, name, item, ..
+    } in files
+    {
         // As in one folder for the show, which keeps the seasons apart.
         let rule = Rule {
             season: Some(1),
@@ -141,7 +321,7 @@ pub async fn homes(
         return Ok(homes);
     }
     let mut plan = arrange::plan(&story, &shelves, &[], Layout::Entries);
-    for (index, ..) in files {
+    for Coming { index, .. } in files {
         let Some(at) = plan.moves.iter().position(|step| step.uid == uid(*index)) else {
             continue;
         };

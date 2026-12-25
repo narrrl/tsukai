@@ -211,7 +211,7 @@ struct ProtonLogin {
 fn signed_in(web: &Web, step: LoginStep) -> Json<LoginStep> {
     if step == LoginStep::Done {
         web.app.health.lock().signed_out_told = false;
-        web.app.nudge.notify_one();
+        web.app.hurry();
     }
     Json(step)
 }
@@ -313,7 +313,7 @@ async fn remove_root(State(web): Shared, Path(id): Path<i64>) -> Answer<()> {
     app.health.lock().scan_errors.remove(&id);
     // What was on its way there is given up.
     app.cancelled.notify_waiters();
-    app.nudge.notify_one();
+    app.hurry();
     Ok(Json(()))
 }
 
@@ -1337,7 +1337,7 @@ async fn jobs(State(web): Shared) -> Answer<Value> {
 
 async fn retry(State(web): Shared, Path(id): Path<i64>) -> Answer<()> {
     web.app.store.retry_job(id, now())?;
-    web.app.nudge.notify_one();
+    web.app.hurry();
     Ok(Json(()))
 }
 

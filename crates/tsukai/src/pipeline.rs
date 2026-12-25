@@ -25,13 +25,31 @@ const ATTEMPTS: u32 = 8;
 /// How long nothing at all may arrive before nobody is said to share it.
 const UNSHARED: i64 = 3600;
 
-/// Move every open job on as far as it goes.
+/// Bring what has been downloaded to Drive, one file after the other.
+pub async fn upload_finished(app: &App) -> Result<()> {
+    for job in app.store.open_jobs()? {
+        // As it is now: the ones before may have taken hours.
+        let Some(job) = app.store.job(job.id)? else {
+            continue;
+        };
+        // Without files it has no library any more, and is given up elsewhere.
+        if job.state != JobState::Uploading || job.files.is_empty() || job.retry_at > now() {
+            continue;
+        }
+        if let Err(e) = upload(app, &job).await {
+            failed(app, &job, &e)?;
+        }
+    }
+    Ok(())
+}
+
+/// Move every open job on as far as it goes, but for the uploads.
 pub async fn advance(app: &App) -> Result<()> {
     let jobs = app.store.open_jobs()?;
     if jobs.is_empty() {
         return Ok(());
     }
-    // Uploads go on while the engine is away; everything else has to wait.
+    // While the engine is away, everything here has to wait.
     let torrents: Option<HashMap<String, TorrentStatus>> = match app.engine.torrents().await {
         Ok(torrents) => Some(
             torrents
@@ -45,7 +63,7 @@ pub async fn advance(app: &App) -> Result<()> {
         }
     };
     for job in jobs {
-        // As it is now: the ones before may have taken hours.
+        // As it is now: the ones before may have taken a while.
         let Some(job) = app.store.job(job.id)? else {
             continue;
         };
@@ -59,7 +77,6 @@ pub async fn advance(app: &App) -> Result<()> {
             (_, Some(_)) if job.files.is_empty() => cancel(app, job.id).await,
             (JobState::Queued, Some(all)) => start(app, &job, status, all).await,
             (JobState::Downloading, Some(_)) => check(app, &job, status).await,
-            (JobState::Uploading, _) => upload(app, &job).await,
             _ => Ok(()),
         };
         if let Err(e) = result {
@@ -260,7 +277,7 @@ async fn check(app: &App, job: &Job, status: Option<&TorrentStatus>) -> Result<(
     if status.finished && status.total >= wanted {
         app.store
             .step_job(job.id, job.state, JobState::Uploading, now())?;
-        app.nudge.notify_one();
+        app.finished.notify_one();
     }
     Ok(())
 }
@@ -410,14 +427,15 @@ async fn put_away(app: &App, job: &Job, file: &JobFile, series: &Series) -> Resu
     let place =
         place(job, file, series).ok_or_else(|| Unusable("no name could be found for it".into()))?;
 
-    let _shelf = app.shelf.lock().await;
+    let _folders = app.folders.lock().await;
+    let shelf = app.shelf.lock().await;
     // As it is now: an earlier file of this job may have made the folder.
     let series = app.store.series(series.id)?.context("the series is gone")?;
     let root = app
         .store
         .root(series.root_id)?
         .context("the library folder is gone")?;
-    let shelved = app.store.files(series.id)?;
+    let mut shelved = app.store.files(series.id)?;
     let editions = app.store.editions(series.id)?;
     let edition = match series.kind {
         Kind::Anime => Edition::of(&job.title),
@@ -451,22 +469,35 @@ async fn put_away(app: &App, job: &Job, file: &JobFile, series: &Series) -> Resu
         gone = given_up(app, job.id) => {
             gone.and_then(|()| bail!("it was cancelled on its way to Drive"))
         }
-        filed = tsukai_drive::file(&*app.drive, &filing) => filed,
+        filed = async {
+            let spot = tsukai_drive::prepare(&*app.drive, &filing).await?;
+            // Before a scan sees the folder and takes it for another series.
+            app.store.set_series_folder(series.id, &spot.series_folder)?;
+            drop(shelf);
+            let entry = tsukai_drive::file(&*app.drive, &filing, &spot).await?;
+            Ok((spot, entry))
+        } => filed,
     };
     *app.uploading.lock() = None;
-    let filed = filed?;
+    let (spot, entry) = filed?;
 
+    let _shelf = app.shelf.lock().await;
+    // Much may have happened meanwhile, in Tsukai as well as in Drive.
+    if app.drive.entry(&entry.uid).await?.is_none() {
+        bail!("it was put in the trash on its way to Drive");
+    }
+    shelved = app.store.files(series.id)?;
     app.store
-        .set_series_folder(series.id, &filed.series_folder)?;
-    let release = Release::parse(&filed.entry.name, series.kind);
+        .set_series_folder(series.id, &spot.series_folder)?;
+    let release = Release::parse(&entry.name, series.kind);
     app.store.put_file(
         series.id,
         &LibraryFile {
-            uid: filed.entry.uid.clone(),
-            parent_uid: filed.entry.parent.clone().unwrap_or_default(),
-            folder: filed.folder,
-            name: filed.entry.name,
-            size: filed.entry.size,
+            uid: entry.uid.clone(),
+            parent_uid: entry.parent.clone().unwrap_or_default(),
+            folder: spot.folder,
+            name: entry.name,
+            size: entry.size,
             item: (!file.companion).then(|| file.item.clone()),
             group: file.rule.group.clone().or(release.group),
             height: release.height,
@@ -477,7 +508,7 @@ async fn put_away(app: &App, job: &Job, file: &JobFile, series: &Series) -> Resu
     if let (true, Some(book)) = (file.replace_chapters, book) {
         retire(app, &series, &file.item, &book, &shelved).await?;
     }
-    Ok(filed.entry.uid)
+    Ok(entry.uid)
 }
 
 /// Look inside a comic before it goes into the library.

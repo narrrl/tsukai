@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { get } from '../lib/api'
+  import { get, picture } from '../lib/api'
   import { go } from '../lib/route.svelte'
   import type { Tile } from '../lib/types'
 
@@ -22,7 +22,7 @@
     const series = own ? tiles.filter((one) => fits(one.title)).sort((a, b) => first(a.title) - first(b.title) || a.title.localeCompare(b.title)).slice(0, 7) : []
     const kinds = new Set(tiles.map((one) => one.kind))
     return [
-      ...series.map((one) => ({ name: one.title, about: { anime: 'Anime', manga: 'Manga', other: 'Other' }[one.kind], href: `/series/${one.id}`, cover: one.cover ? `/api/series/${one.id}/cover` : '' })),
+      ...series.map((one) => ({ name: one.title, about: { anime: 'Anime', manga: 'Manga', other: 'Other' }[one.kind], href: `/series/${one.id}`, cover: one.cover ? picture(one.id) : '' })),
       ...pages.filter(([name]) => fits(name)).slice(0, own ? 3 : 9).map(([name, href]) => ({ name, about: 'Page', href, cover: '' })),
       ...(own ? (['anime', 'manga'] as const).filter((kind) => !kinds.size || kinds.has(kind)).map((kind) => ({ name: `Look for “${words.trim()}”`, about: `New ${kind}`, href: `/discover?kind=${kind}&query=${encodeURIComponent(words.trim())}`, cover: '' })) : []),
     ]

@@ -133,7 +133,7 @@
           </span>
         </div>
         {#if finding === first.id && into}
-          <div class="inside"><Offers series={into} missing={wanted(parts)} {group} taken={changed} only names={[...(group ? [`${story.title} ${group}`] : []), ...parts.slice(0, 2).map((part) => part.title)]} /></div>
+          <div class="inside"><Offers series={into} missing={wanted(parts)} {group} taken={changed} only names={[...(group ? [`${story.title} ${group}`] : []), ...parts.slice(0, 2).map((part) => part.title), ...parts.slice(0, 2).filter((part) => part.season).map((part) => `${story.title} S${String(part.season).padStart(2, '0')}`)]} /></div>
         {/if}
       </li>
     {/each}

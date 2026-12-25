@@ -11,7 +11,7 @@ use tsukai_core::follow::Rule;
 use tsukai_core::release::Kind;
 use tsukai_core::waiting::{Preset, Waiting};
 
-use super::api::{NewSeries, fetch_cover, needs_anilist, settle_series};
+use super::api::{NewSeries, fetch_cover, look_around, needs_anilist, settle_series};
 use super::{Failure, Web};
 use crate::anilist::Found;
 use crate::app::now;
@@ -153,6 +153,7 @@ async fn follow(
                 }
             }
             fetch_cover(&web, series, new.meta.as_ref()).await?;
+            look_around(&web);
             series
         }
     };

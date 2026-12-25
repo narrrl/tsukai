@@ -120,7 +120,17 @@ pub async fn search(app: &App, kind: Kind, words: &str) -> Result<Vec<FeedEntry>
 
 /// Everything the sources have of one AniList entry: what goes by its own name,
 /// and what goes by the name of its show and the number of the season.
+///
+/// A source answers with its newest releases only. While a second season is
+/// coming out, that is nothing but the second, so the first is asked for by its
+/// number as well, and what is of later seasons is left out.
 pub async fn search_entry(app: &App, id: u64, names: &[String]) -> Result<Vec<FeedEntry>> {
+    // The entries around it tell which season it is.
+    if app.settings()?.anilist
+        && let Err(e) = collection::gather(app, BTreeSet::from([id])).await
+    {
+        tracing::warn!("what is around a title could not be looked up: {e:#}");
+    }
     let mut found = Vec::new();
     for name in names.iter().take(3) {
         found = search(app, Kind::Anime, name).await?;
@@ -136,6 +146,10 @@ pub async fn search_entry(app: &App, id: u64, names: &[String]) -> Result<Vec<Fe
                     found.push(entry);
                 }
             }
+        }
+        if place.is_first() {
+            let seasons = collection::seasons(app, id)?;
+            found.retain(|entry| !collection::is_later(&entry.title, &seasons));
         }
     }
     Ok(found)

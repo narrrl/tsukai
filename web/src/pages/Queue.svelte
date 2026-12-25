@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { get, post } from '../lib/api'
+  import { get, picture, post } from '../lib/api'
   import { bytes, item, ranges, when } from '../lib/format'
   import { live, Task } from '../lib/task.svelte'
   import type { Job, Torrent, Upload } from '../lib/types'
@@ -103,7 +103,7 @@
 {:else if !open.length}<p class="soft">Nothing in the queue. <a href="/discover">Find something new</a></p>{/if}
 
 {#snippet poster(id: number)}
-  {#if id}<a class="poster" href="/series/{id}" aria-label={titles[id] ?? 'Series'}><img class="thumb" src="/api/series/{id}/cover" alt="" loading="lazy" onerror={(event) => ((event.currentTarget as HTMLElement).style.visibility = 'hidden')} /></a>{/if}
+  {#if id}<a class="poster" href="/series/{id}" aria-label={titles[id] ?? 'Series'}><img class="thumb" src={picture(id)} alt="" loading="lazy" onerror={(event) => ((event.currentTarget as HTMLElement).style.visibility = 'hidden')} /></a>{/if}
 {/snippet}
 
 {#snippet one(job: Job, alone = false)}

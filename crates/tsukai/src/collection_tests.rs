@@ -325,6 +325,68 @@ fn half_a_season_is_found_by_the_name_of_its_show() {
     }
 }
 
+/// While the second season comes out, a site's newest releases are all of it.
+#[tokio::test]
+async fn the_first_season_is_found_behind_a_later_one() {
+    let case = Case::new(Kind::Anime);
+    let store = &case.app.store;
+    store
+        .put_entry(&entry(11, "Lanterns", 12, Some(12)), now())
+        .unwrap();
+    store
+        .put_entry(&entry(12, "Lanterns: Dusk", 12, None), now())
+        .unwrap();
+    // Nothing of the show is in the library.
+    let place = place_of(&case.app, 11).unwrap().unwrap();
+    assert!(place.is_first());
+    assert_eq!(place.searches(), ["Lanterns Season 1", "Lanterns S01"]);
+    assert_eq!((place.wanted.len(), place.into), (0, None));
+    let later = place_of(&case.app, 12).unwrap().unwrap();
+    assert_eq!((later.season, later.is_first()), (Some(2), false));
+    assert!(place_of(&case.app, 13).unwrap().is_none());
+
+    let titles = [
+        "[Oak] Lanterns - S02E03 [1080p]",
+        "[Oak] Lanterns (Season 2) [1080p] (Batch)",
+        "[Oak] Lanterns Dusk - 03 [1080p]",
+        "[Elm] Lanterns - S01E03 [1080p]",
+        "[Elm] Lanterns (Seasons 1-2) [1080p] (Batch)",
+        "[Elm] Lanterns - 04 [1080p]",
+    ];
+    for (id, title) in titles.iter().enumerate() {
+        let file = format!("{title}.mkv");
+        case.engine.release(id as u8, title, &[(&file, b"video")]);
+    }
+    case.with_source();
+    let found = async |id: u64, name: &str| {
+        let names = [name.to_owned()];
+        let found = crate::discover::search_entry(&case.app, id, &names).await;
+        let mut found: Vec<String> = found.unwrap().into_iter().map(|e| e.title).collect();
+        found.sort_by_key(|title| titles.iter().position(|own| own == title));
+        found
+    };
+    assert_eq!(found(11, "Lanterns").await, titles[3..]);
+    // A later one may go by any number, so a person chooses.
+    assert_eq!(found(12, "Lanterns").await, titles);
+}
+
+/// Matched is not the same as looked up, and nobody has to do it by hand.
+#[tokio::test]
+async fn a_series_nobody_looked_up_yet_is_not_called_unmatched() {
+    let case = Case::new(Kind::Anime);
+    let store = &case.app.store;
+    let known = entry(11, "Harbor", 12, None);
+    let lists = |case: &Case| {
+        let all = collection(&case.app).unwrap();
+        (all.pending.len(), all.unmatched.len())
+    };
+    assert_eq!(lists(&case), (0, 1));
+    store.set_meta(case.series, Some(&known.meta)).unwrap();
+    assert_eq!(lists(&case), (1, 0));
+    store.put_entry(&known, now()).unwrap();
+    assert_eq!(lists(&case), (0, 0));
+}
+
 #[tokio::test]
 async fn films_that_only_share_a_folder_get_their_own() {
     let mut case = Case::new(Kind::Anime);

@@ -40,7 +40,8 @@ impl Preset {
     /// Where a release stands, or nothing when it is not one of those wanted.
     /// What a title leaves unsaid does not count as wanted.
     pub fn rank(&self, release: &Release) -> Option<Rank> {
-        let group = self.groups.iter().position(|group| release.is_by(group))?;
+        let mut groups = self.groups.iter();
+        let group = groups.position(|group| release.is_by_any_name(group))?;
         self.version(release)
             .map(|(codec, height)| (group, codec, height))
     }
@@ -215,8 +216,13 @@ mod tests {
             Some((0, 0, 1080))
         );
         assert_eq!(rank("[Elm] Harbor - 01 [2160p][AV1]"), Some((1, 1, 2160)));
+        assert_eq!(
+            rank("[Elm-raws] Harbor - 01 [1080p][HEVC]"),
+            Some((1, 0, 1080))
+        );
         for title in [
             "[Birch] Harbor - S01E01 [1080p][HEVC]",
+            "[Elmwood] Harbor - S01E01 [1080p][HEVC]",
             "[Oak] Harbor - S01E01 [1080p][x264]",
             "[Oak] Harbor - S01E01 [1080p]",
             "[Oak] Harbor - S01E01 [720p][HEVC]",

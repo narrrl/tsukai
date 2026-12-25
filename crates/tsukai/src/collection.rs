@@ -407,6 +407,25 @@ impl Place {
             _ => stated_seasons(title, &release).contains(&season),
         }
     }
+
+    /// Whether this is where its show begins.
+    pub fn is_first(&self) -> bool {
+        self.season == Some(1) && self.before == 0
+    }
+}
+
+/// Whether a release is of later seasons and holds nothing of the first, going
+/// by the number it states or the name it has.
+pub fn is_later(title: &str, seasons: &[Season]) -> bool {
+    let release = Release::parse(title, Kind::Anime);
+    let stated = stated_seasons(title, &release);
+    let later = |name: &str| pack::season_named(name, seasons).is_some_and(|own| own.number > 1);
+    match stated.is_empty() {
+        true => {
+            !release.aliases.is_empty() && release.aliases.iter().all(|alias| later(&alias.title))
+        }
+        false => !stated.contains(&1),
+    }
 }
 
 /// Later seasons in folders of their own whose names lead away from the first.
@@ -434,6 +453,39 @@ fn renames(story: &Story, shelves: &[Shelf]) -> Vec<Rename> {
 
 pub fn place_of(app: &App, id: u64) -> Result<Option<Place>> {
     let (stories, shelves) = tell(app)?;
+    if let Some(place) = place_among(app, id, stories, &shelves)? {
+        return Ok(Some(place));
+    }
+    // Nothing of its show is here, but which season it is can be told as well.
+    let entries = entries(app)?;
+    let Some(entry) = entries.get(&id) else {
+        return Ok(None);
+    };
+    let alone = [Shelf {
+        series: Series {
+            id: 0,
+            root_id: 0,
+            kind: Kind::Anime,
+            folder_uid: None,
+            title: entry.title().to_owned(),
+            meta: Some(entry.meta.clone()),
+        },
+        files: Vec::new(),
+    }];
+    let place = place_among(app, id, story::stories(&entries, &alone), &alone)?;
+    // All of it is, so there is no part of a release to point at.
+    Ok(place.map(|place| Place {
+        wanted: Vec::new(),
+        ..place
+    }))
+}
+
+fn place_among(
+    app: &App,
+    id: u64,
+    stories: Vec<Story>,
+    shelves: &[Shelf],
+) -> Result<Option<Place>> {
     for story in stories {
         let part = |part: &&Part| part.id == id && part.role == Role::Season;
         let Some(part) = story.parts.iter().find(part) else {
@@ -493,6 +545,8 @@ pub struct Collection {
     pub boxes: Vec<Films>,
     /// Series without an entry, which nothing can be said about.
     pub unmatched: Vec<(i64, String)>,
+    /// Series whose entry has not been looked up yet.
+    pub pending: Vec<(i64, String)>,
 }
 
 #[derive(Debug, Serialize)]
@@ -542,12 +596,17 @@ pub fn collection(app: &App) -> Result<Collection> {
         })
         .filter(|films| films.known > 0)
         .collect();
-    let unmatched = shelves
+    let (pending, unmatched): (Vec<&Shelf>, Vec<&Shelf>) = shelves
         .iter()
         .filter(|shelf| !told.contains(&shelf.series.id))
         .filter(|shelf| boxes.iter().all(|films| films.series != shelf.series.id))
-        .map(|shelf| (shelf.series.id, shelf.series.title.clone()))
-        .collect();
+        .partition(|shelf| anilist_id(&shelf.series).is_some());
+    let named = |shelves: Vec<&Shelf>| {
+        let own = shelves.into_iter().map(|shelf| &shelf.series);
+        own.map(|series| (series.id, series.title.clone()))
+            .collect()
+    };
+    let (pending, unmatched) = (named(pending), named(unmatched));
     let stories = stories
         .into_iter()
         .map(|mut story| {
@@ -669,6 +728,7 @@ pub fn collection(app: &App) -> Result<Collection> {
         stories,
         boxes,
         unmatched,
+        pending,
     })
 }
 

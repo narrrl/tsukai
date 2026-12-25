@@ -5,13 +5,14 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result as Fallible, bail};
 use axum::extract::{Path, Query, State};
-use axum::http::header;
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use chrono::Datelike as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use tsukai_core::edition::Edition;
 use tsukai_core::follow::Rule;
 use tsukai_core::layout;
@@ -471,16 +472,48 @@ async fn remove_series(State(web): Shared, Path(id): Path<i64>) -> Answer<()> {
     Ok(Json(()))
 }
 
-async fn cover(State(web): Shared, Path(id): Path<i64>) -> Result<Response, Failure> {
+/// A browser keeps it but asks each time whether it is still the one: a series
+/// can be matched anew, and the number of one that is gone is given out again.
+async fn cover(
+    State(web): Shared,
+    Path(id): Path<i64>,
+    asked: HeaderMap,
+) -> Result<Response, Failure> {
     let (kind, bytes) = web.app.store.cover(id)?.ok_or_else(Failure::missing)?;
-    Ok((
-        [
-            (header::CONTENT_TYPE, kind),
-            (header::CACHE_CONTROL, "private, max-age=86400".to_owned()),
-        ],
-        bytes,
-    )
-        .into_response())
+    let hash = Sha256::digest(&bytes);
+    let tag: String = hash[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let tag = format!("\"{tag}\"");
+    let known = asked.get(header::IF_NONE_MATCH);
+    let known = known.and_then(|known| known.to_str().ok());
+    // A proxy that packs answers marks the tag as a weak one.
+    let same = known.is_some_and(|known| {
+        known
+            .split(',')
+            .any(|one| one.trim().trim_start_matches("W/") == tag)
+    });
+    let headers = [
+        (header::CONTENT_TYPE, kind),
+        (header::CACHE_CONTROL, "private, no-cache".to_owned()),
+        (header::ETAG, tag),
+    ];
+    Ok(match same {
+        true => (StatusCode::NOT_MODIFIED, headers).into_response(),
+        false => (headers, bytes).into_response(),
+    })
+}
+
+/// Look up what is around a series that was just added or matched, so that the
+/// collection need not wait for the next scan to place it.
+pub(super) fn look_around(web: &Web) {
+    let app = web.app.clone();
+    tokio::spawn(async move {
+        if let Err(e) = collection::refresh(&app).await {
+            tracing::warn!("{e:#}");
+        }
+    });
 }
 
 #[derive(Deserialize)]
@@ -505,6 +538,7 @@ async fn match_series(
         let (kind, bytes) = web.app.anilist.cover(address).await?;
         web.app.store.set_cover(id, &kind, &bytes)?;
     }
+    look_around(&web);
     Ok(Json(()))
 }
 
@@ -912,6 +946,7 @@ async fn take(State(web): Shared, Json(body): Json<Take>) -> Answer<i64> {
     queue_picks(&web, &series, &body.source, &body.title, &info, &picks)?;
     if let Some(new) = &new {
         fetch_cover(&web, series.id, new.meta.as_ref()).await?;
+        look_around(&web);
     }
     Ok(Json(series.id))
 }
@@ -1070,6 +1105,9 @@ struct Placed {
 /// One entry, to start it from the collection.
 async fn title(State(web): Shared, Path(id): Path<u64>) -> Answer<Placed> {
     needs_anilist(&web)?;
+    if let Err(e) = collection::gather(&web.app, BTreeSet::from([id])).await {
+        tracing::warn!("what is around a title could not be looked up: {e:#}");
+    }
     Ok(Json(Placed {
         found: web.app.anilist.by_id(id, Kind::Anime).await?,
         place: collection::place_of(&web.app, id)?,
@@ -1267,6 +1305,7 @@ async fn start(State(web): Shared, Json(body): Json<Start>) -> Answer<i64> {
     web.app.store.add_follow(id, &rule, now())?;
     web.app.feeds.due.notify_one();
     fetch_cover(&web, id, new.meta.as_ref()).await?;
+    look_around(&web);
     Ok(Json(id))
 }
 

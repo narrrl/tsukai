@@ -78,6 +78,18 @@ static ASIDE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:^|[^a-z0-9])(?:ova|oav|oad|sp|specials?)\s?\d{0,2}$").unwrap()
 });
 
+/// What a disc holds beside its film: `Harbor the Movie (BD Menu)`.
+static BONUS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:^|[^a-z0-9])(?:menus?|trailers?|teasers?|previews?|pv|cm|interviews?|making[ ._-]of)\s?\d{0,2}(?:[^a-z0-9]|$)")
+        .unwrap()
+});
+
+/// Whether a video calls itself a menu, a trailer or the like, unless that is
+/// what one of `titles` is called.
+pub fn is_bonus(name: &str, titles: &[String]) -> bool {
+    BONUS.is_match(name) && !titles.iter().any(|title| BONUS.is_match(title))
+}
+
 fn is_any(name: &str, titles: &[String]) -> bool {
     titles.iter().any(|title| layout::same_series(title, name))
 }
@@ -208,7 +220,8 @@ fn video(
     let aside = folders
         .iter()
         .any(|folder| matches!(folder, FolderRole::Container))
-        || (ASIDE.is_match(&called) && !is_any(&called, own));
+        || (ASIDE.is_match(&called) && !is_any(&called, own))
+        || (parsed.episode.is_none() && is_bonus(name, own));
     Some(Video {
         index: file.index,
         name: name.to_owned(),
@@ -523,6 +536,25 @@ mod tests {
             items(&paths, "[Oak] Harbor [Batch]", &[]),
             ["s01e01", "xHarbor The Movie"]
         );
+    }
+
+    /// The menu is called like the film, which made two films and so none.
+    #[test]
+    fn the_menu_of_a_disc_leaves_its_film_the_film() {
+        let paths = [
+            "[Oak-Raws] Harbor the Movie [BDRip 3840x1612 HEVC].mkv",
+            "BD Menu/[Oak-Raws] Harbor the Movie (BD Menu) [BDRip 3840x2160 HEVC].mkv",
+        ];
+        assert_eq!(
+            items(&paths, "[Oak-Raws] Harbor the Movie [BDRip]", &[]),
+            [
+                "film",
+                "x[Oak-Raws] Harbor the Movie (BD Menu) [BDRip 3840x2160 HEVC]"
+            ]
+        );
+        let called = ["The Menu of Harbor".to_owned()];
+        assert!(!is_bonus("The Menu of Harbor (2020).mkv", &called));
+        assert!(!is_bonus("Harbor Menuet.mkv", &[]));
     }
 
     #[test]

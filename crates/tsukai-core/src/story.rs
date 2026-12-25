@@ -12,7 +12,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::release::{Item, Kind};
+use crate::release::{Item, Kind, Release};
 use crate::store::{LibraryFile, Meta, Series};
 use crate::{layout, naming, pack};
 
@@ -436,6 +436,7 @@ fn tell(
     }
     settle_ties(&mut slots, &mut lost);
     fill_breaks(&mut slots, &mut lost);
+    place_specials(&mut slots, &mut lost);
     finish_run(&mut slots, &mut lost);
 
     // Only what continues something the library has is part of the run.
@@ -612,6 +613,17 @@ fn shelve<'a>(
         })
         .filter(|file| !file.folder.rsplit('/').any(layout::is_extras))
         .collect();
+    // Whole films often lie among the extras of the show they belong to.
+    for file in shelf.files.iter().filter(|file| is_beside(file)) {
+        if let Some(at) = film_called(file, slots) {
+            *groups += 1;
+            slots[at].held.entry(1).or_default().push(Spot {
+                file,
+                series: shelf.series.id,
+                group: *groups,
+            });
+        }
+    }
     let mut runs: BTreeMap<Option<u32>, Vec<(u32, &LibraryFile)>> = BTreeMap::new();
     let film = own.filter(|at| slots[*at].place.is_none());
     for file in &videos {
@@ -907,6 +919,75 @@ fn fill_breaks<'a>(slots: &mut [Slot<'a>], lost: &mut Vec<Spot<'a>>) {
     }
 }
 
+/// Whether a name says it is no part of the run: `S01E14 [OVA]`.
+fn is_aside(name: &str) -> bool {
+    words(name).iter().any(|word| {
+        let word = word.trim_end_matches(|c: char| c.is_ascii_digit());
+        matches!(word, "ova" | "oav" | "oad" | "sp" | "special" | "specials")
+    })
+}
+
+/// The disc of a season often brings its special along, numbered on from the
+/// last episode: `S01E14 [OVA]` after thirteen. When as many files are left
+/// over as the specials beside the run have episodes, they are those.
+fn place_specials<'a>(slots: &mut [Slot<'a>], lost: &mut Vec<Spot<'a>>) {
+    let lines: BTreeSet<usize> = slots
+        .iter()
+        .filter(|slot| slot.place.is_some() && !slot.held.is_empty())
+        .map(|slot| slot.line)
+        .collect();
+    for line in lines {
+        let own = || slots.iter().filter(|slot| slot.line == line);
+        let linked = |a: &Entry, b: &Entry| a.links.iter().any(|link| link.id == b.id);
+        let open: Vec<(usize, u32)> = slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.place.is_none() && slot.held.is_empty())
+            .filter(|(_, slot)| {
+                matches!(slot.entry.format.as_deref(), Some("OVA" | "SPECIAL"))
+                    && slot.entry.out() != Some(0)
+            })
+            .filter(|(_, slot)| {
+                let entry = slot.entry;
+                slot.line == line
+                    || own().any(|own| linked(own.entry, entry) || linked(entry, own.entry))
+            })
+            // One of unknown length fits any number of files, so none.
+            .map(|(at, slot)| (at, slot.entry.meta.count.unwrap_or(u32::MAX)))
+            .collect();
+
+        // How far each season of each folder goes.
+        let mut ends: HashMap<(i64, Option<u32>), u32> = HashMap::new();
+        for spot in own().flat_map(|slot| slot.held.values().flatten()) {
+            let end = ends.entry((spot.series, stated(spot.file))).or_default();
+            *end = episode(spot).max(*end);
+        }
+        let mut left: Vec<Spot> = lost
+            .iter()
+            .copied()
+            .filter(|spot| ends.keys().any(|(series, _)| *series == spot.series))
+            .collect();
+        if left.iter().any(|spot| is_aside(&spot.file.name)) {
+            left.retain(|spot| is_aside(&spot.file.name));
+        }
+        left.sort_by_key(|spot| (spot.series, stated(spot.file), episode(spot)));
+        let runs_on = left.iter().all(|spot| {
+            let end = ends.entry((spot.series, stated(spot.file))).or_default();
+            *end += 1;
+            is_aside(&spot.file.name) || episode(spot) == *end
+        });
+        let wanted = open.iter().fold(0u32, |sum, (_, n)| sum.saturating_add(*n));
+        if !runs_on || left.is_empty() || left.len() != wanted as usize {
+            continue;
+        }
+        let places = open.iter().flat_map(|(at, n)| (1..=*n).map(|n| (*at, n)));
+        for ((at, number), spot) in places.zip(left) {
+            lost.retain(|other| other.file.uid != spot.file.uid);
+            slots[at].held.entry(number).or_default().push(spot);
+        }
+    }
+}
+
 /// A show that ends in specials is often numbered on through them, in files of
 /// several episodes each. When as many are left over as specials, they are it.
 fn finish_run<'a>(slots: &mut [Slot<'a>], lost: &mut Vec<Spot<'a>>) {
@@ -937,6 +1018,13 @@ fn finish_run<'a>(slots: &mut [Slot<'a>], lost: &mut Vec<Spot<'a>>) {
         after.sort_by_key(episode);
         let free = ends.iter().all(|at| slots[*at].held.is_empty());
         if ends.is_empty() || !free || ends.len() != after.len() {
+            continue;
+        }
+        // What calls itself a special is no film.
+        let odd = ends.iter().zip(&after).any(|(at, spot)| {
+            slots[*at].entry.format.as_deref() == Some("MOVIE") && is_aside(&spot.file.name)
+        });
+        if odd {
             continue;
         }
         for (at, spot) in ends.into_iter().zip(after) {
@@ -1054,6 +1142,63 @@ fn named<'a>(file: &LibraryFile, entries: impl Iterator<Item = &'a Entry>) -> Op
         [(best, id), (next, _), ..] if best >= 0.6 && best - next >= 0.05 => Some(id),
         _ => None,
     }
+}
+
+/// Whether a video is kept apart from the episodes of its folder.
+fn is_beside(file: &LibraryFile) -> bool {
+    !file.leftover
+        && naming::is_video_file(&file.name)
+        && (matches!(file.item, Some(Item::Extra(_)))
+            || file.folder.rsplit('/').any(layout::is_extras))
+}
+
+/// The film or single special a file among the extras is. Its name has to be
+/// the whole name of one, or the beginning no other shares, as `Harbor Gaiden`
+/// of `Harbor Gaiden: The Long Night`.
+fn film_called(file: &LibraryFile, slots: &[Slot]) -> Option<usize> {
+    let parsed = naming::parse(&file.name);
+    let bonus = slots
+        .iter()
+        .all(|slot| pack::is_bonus(&file.name, &slot.entry.meta.titles));
+    if parsed.is_episode() || parsed.is_credits() || bonus {
+        return None;
+    }
+    let name = Release::parse(&file.name, Kind::Anime)
+        .aliases
+        .into_iter()
+        .next()?
+        .title;
+    let is_called = |slot: &Slot| {
+        let mut titles = slot.entry.meta.titles.iter();
+        titles.any(|title| layout::same_series(title, &name))
+    };
+    if slots
+        .iter()
+        .any(|slot| slot.place.is_some() && is_called(slot))
+    {
+        return None;
+    }
+    let films: Vec<usize> = (0..slots.len())
+        .filter(|at| {
+            let entry = slots[*at].entry;
+            let years = parsed.year.zip(entry.meta.year);
+            slots[*at].place.is_none()
+                && entry.meta.count.is_none_or(|count| count == 1)
+                && entry.out() != Some(0)
+                && years.is_none_or(|(own, its)| own.abs_diff(its) <= 1)
+        })
+        .collect();
+    let mut whole = films.iter().filter(|at| is_called(&slots[**at]));
+    if let Some(at) = whole.next() {
+        return whole.next().is_none().then_some(*at);
+    }
+    let own = std::slice::from_ref(&name);
+    let mut begun = films.iter().filter(|at| {
+        let mut titles = slots[**at].entry.meta.titles.iter();
+        titles.any(|title| pack::is_sequel(title, own))
+    });
+    let at = begun.next()?;
+    begun.next().is_none().then_some(*at)
 }
 
 fn words(text: &str) -> BTreeSet<String> {

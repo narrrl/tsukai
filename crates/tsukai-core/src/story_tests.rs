@@ -609,6 +609,129 @@ fn a_special_between_seasons_and_what_lies_beside_them() {
     assert_eq!(of("S03E00"), (4, None));
 }
 
+/// A disc with thirteen episodes, the special numbered as the fourteenth, and
+/// the films thrown in as extras.
+#[test]
+fn a_special_and_films_that_came_with_their_season() {
+    let entries = linked(
+        vec![
+            entry(1, "TV", &["Harbor"], 13, 2018),
+            entry(
+                2,
+                "MOVIE",
+                &[
+                    "Harbor: Forever and the Lamp",
+                    "Harbor Gaiden: Eien no Akari",
+                ],
+                1,
+                2019,
+            ),
+            entry(3, "MOVIE", &["Harbor: the Movie"], 1, 2020),
+        ],
+        vec![entry(4, "OVA", &["Harbor: Special"], 1, 2018)],
+    );
+    let season = run("", "S01E{}-A Letter [0A1B2C3D].mkv", 1..=13);
+    let with = |more: &[(&str, &str)]| {
+        let mut files = season.clone();
+        files.extend(more.iter().map(|(a, b)| ((*a).into(), (*b).into())));
+        [shelf(1, "Harbor", Some(1), &borrowed(&files))]
+    };
+    const SPECIAL: (&str, &str) = ("", "S01E14 [OVA]-Someday [0A1B2C3D].mkv");
+    const GAIDEN: (&str, &str) = (
+        "Extras",
+        "Harbor.Gaiden.2019.1080..Dual.Audio.BDRip.10.bits.DD.x265-OAK.mkv",
+    );
+    const FILM: (&str, &str) = (
+        "Extras",
+        "Harbor.The.Movie.1080p.Dual.Audio.BDRip.10.bits.DD.x265-OAK.mkv",
+    );
+    const OPENING: (&str, &str) = ("Extras", "Harbor - NCOP.mkv");
+    let held = |shelves: &[Shelf]| {
+        let story = one(&entries, shelves);
+        let mut found: Vec<_> = sum(&story).into_iter().map(|p| (p.0, p.1)).collect();
+        found.sort_unstable();
+        (found, story.lost.len())
+    };
+    let shelves = with(&[SPECIAL, GAIDEN, FILM, OPENING]);
+    assert_eq!(
+        held(&shelves),
+        (vec![(1, 13), (2, 1), (3, 1), (4, 1)], 0),
+        "all of it is here"
+    );
+    // The number alone will do, but a gap before it says nothing.
+    for (name, lost) in [("S01E14-Someday.mkv", 0), ("S01E16-Someday.mkv", 1)] {
+        let found = held(&with(&[("", name)]));
+        let special = usize::from(lost == 0);
+        let parts = vec![(1, 13), (2, 0), (3, 0), (4, special)];
+        assert_eq!(found, (parts, lost), "{name}");
+    }
+    // Two files for one special, or an extra that is no film.
+    let twice = with(&[SPECIAL, ("", "S01E15 [OVA]-Again.mkv")]);
+    assert_eq!(held(&twice).1, 2);
+    for name in ["Harbor.mkv", "Harbor The Movie Trailer.mkv", "Menu.mkv"] {
+        let found = held(&with(&[("Extras", name)]));
+        assert_eq!(found.0, [(1, 13), (2, 0), (3, 0), (4, 0)], "{name}");
+    }
+
+    let story = one(&entries, &shelves);
+    let moves = plan(&story, &shelves, &[], Layout::Entries).moves;
+    let mut into: Vec<_> = moves
+        .iter()
+        .map(|step| (step.name.as_str(), step.into.clone(), step.rename.clone()))
+        .collect();
+    into.sort_by_key(|(_, into, _)| format!("{into:?}"));
+    let new = |entry, title: &str| Into::New {
+        entry,
+        title: title.into(),
+    };
+    assert_eq!(
+        into,
+        [
+            (GAIDEN.1, new(2, "Harbor: Forever and the Lamp"), None),
+            (FILM.1, new(3, "Harbor: the Movie"), None),
+            (SPECIAL.1, new(4, "Harbor: Special"), None),
+        ]
+    );
+    // The opening is of the show, even when a single film lay beside it.
+    let shelves = with(&[FILM, OPENING]);
+    let story = one(&entries, &shelves);
+    let moves = plan(&story, &shelves, &[], Layout::Entries).moves;
+    assert_eq!(moves.len(), 1);
+    assert!(plan(&story, &shelves, &[], Layout::Seasons).is_empty());
+}
+
+/// The disc of a film brings its menu, and both were filed as extras.
+#[test]
+fn the_menu_beside_a_film_is_not_the_film() {
+    const FILM: &str = "[Oak-Raws] Harbor the Movie [BDRip 3840x1612 HEVC HDR TrueHD].mkv";
+    const MENU: &str =
+        "[Oak-Raws] Harbor the Movie (BD Menu) [BDRip 3840x2160 HEVC HDR TrueHD].mkv";
+    let entries = linked(
+        vec![
+            entry(1, "TV", &["Harbor"], 13, 2018),
+            entry(3, "MOVIE", &["Harbor: the Movie"], 1, 2020),
+        ],
+        vec![],
+    );
+    let season = run("", "S01E{}-A Letter.mkv", 1..=13);
+    let shelves = [
+        shelf(1, "Harbor", Some(1), &borrowed(&season)),
+        shelf(
+            2,
+            "Harbor: the Movie",
+            Some(3),
+            &[("Extras", FILM), ("Extras", MENU)],
+        ),
+    ];
+    let story = one(&entries, &shelves);
+    let found: Vec<_> = sum(&story).into_iter().map(|p| (p.0, p.1)).collect();
+    assert_eq!(found, [(1, 13), (3, 1)]);
+    assert!(story.twice.is_empty(), "{:?}", story.twice);
+    let moves = plan(&story, &shelves, &[], Layout::Entries).moves;
+    let moved: Vec<_> = moves.iter().map(|step| step.name.as_str()).collect();
+    assert_eq!(moved, [FILM]);
+}
+
 #[test]
 fn a_file_of_two_episodes_is_both() {
     let entries = linked(vec![entry(1, "TV", &["Harbor"], 6, 2000)], Vec::new());

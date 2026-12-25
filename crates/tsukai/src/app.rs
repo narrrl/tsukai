@@ -64,6 +64,8 @@ pub struct Health {
     pub signed_out_told: bool,
     pub disk_told: bool,
     pub backup_told: bool,
+    /// Since when no copy could be put into Drive, and whether that was told.
+    pub drive_backup_down: Option<(i64, bool)>,
     pub mail_error: Option<String>,
     /// By library: one that can be read says nothing about another.
     pub scan_errors: BTreeMap<i64, String>,

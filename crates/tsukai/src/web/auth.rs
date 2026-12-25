@@ -24,7 +24,7 @@ use crate::app::now;
 
 const COOKIE: &str = "tsukai";
 const DAYS: i64 = 30;
-const PASSWORD: &str = "password";
+pub const PASSWORD: &str = "password";
 /// Tries before a wrong password starts to cost time.
 const FREE_TRIES: u32 = 3;
 /// How long after the last wrong one they are forgotten, in seconds.

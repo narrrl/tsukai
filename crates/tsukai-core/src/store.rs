@@ -634,6 +634,17 @@ impl Store {
         Ok(())
     }
 
+    /// The same for a copy that leaves this machine: without the logins and
+    /// without the setting `secret`, of which nothing stays in the file.
+    pub fn copy_without(&self, to: &Path, secret: &str) -> Result<()> {
+        self.copy_to(to)?;
+        let copy = Connection::open(to)?;
+        copy.execute("DELETE FROM logins", [])?;
+        copy.execute("DELETE FROM settings WHERE key = ?1", [secret])?;
+        copy.execute("VACUUM", [])?;
+        Ok(())
+    }
+
     // Settings
 
     pub fn setting<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {

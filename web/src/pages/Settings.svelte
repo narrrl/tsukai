@@ -12,6 +12,8 @@
   let settings = $state<Settings>()
   let mail = $state(false)
   let version = $state('')
+  /** The day of the last copy in Drive. */
+  let inDrive = $state<string | null>(null)
   let signIns = $state(0)
   const saving = new Task()
   const testing = new Task()
@@ -20,8 +22,8 @@
   let pastedKind = $state<Kind>('anime')
   let titles = $state<string[]>([])
   saving.run(async () => {
-    const all = await get<{ settings: Settings; mail: boolean; version: string }>('/settings')
-    ;({ settings, mail, version } = all)
+    const all = await get<{ settings: Settings; mail: boolean; version: string; in_drive: string | null }>('/settings')
+    ;({ settings, mail, version, in_drive: inDrive } = all)
   })
   const save = () => saving.run(async () => {
     await put('/settings', settings)
@@ -100,11 +102,14 @@
     <h2>Titles and covers</h2>
     <label class="tick"><input type="checkbox" bind:checked={settings.anilist} /><span>Look series up on AniList. This sends the titles in your library to AniList.</span></label>
     <label class="tick"><input type="checkbox" bind:checked={settings.numbering} disabled={!settings.anilist} /><span>Look up at ani.zip how television numbers their episodes, which most groups go by. This sends the AniList numbers of your shows to ani.zip.</span></label>
+
+    <h2>Backup</h2>
+    <p class="soft">Tsukai copies its database once a day and keeps a week of copies beside it. That does not help when the disk fails, so keep one elsewhere too.</p>
+    <label class="tick"><input type="checkbox" bind:checked={settings.drive_backup} /><span>Put a copy into the folder “Tsukai backups” of your Drive once a week. The last four are kept, older ones go to Drive’s trash.{#if settings.drive_backup && inDrive}<span class="soft small">{' '}The last one is from {new Date(inDrive).toLocaleDateString(undefined, { dateStyle: 'medium' })}.</span>{/if}</span></label>
+    <p><a href="/api/backup" download>Download a copy</a></p>
+    <p class="soft small">A copy holds your follows, settings and history, with the addresses of your sources and any key in them, so keep it private. Your Proton session, the password of this page and its logins are not in it.</p>
     <div class="row save"><button class="main" disabled={saving.busy}>Save settings</button><Say task={saving} /></div>
   </form>
-  <h2>Backup</h2>
-  <p class="soft">Tsukai copies its database once a day and keeps a week of copies beside it. Keep one on another machine too, in case the disk fails. It holds your follows, settings and history, so keep it private. Your Proton session is not in it.</p>
-  <p><a href="/api/backup" download>Download a copy</a></p>
   <p class="soft small">Tsukai {version}</p>
 {:else}
   <Say task={saving} />

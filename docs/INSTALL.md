@@ -64,7 +64,9 @@ Set `allow_no_vpn = true` and remove `device` and `port_file` under `[engine]`, 
 
 ## Backup
 
-Tsukai copies its database once a day to `backups` in the `data` volume and keeps the last seven copies. They help against a mistake, not against a broken disk: download one now and then under Settings, or back up the `data` volume to another machine. To go back to a copy, stop the containers, put it in place of `tsukai.db`, delete `tsukai.db-wal` and `tsukai.db-shm`, and start them again.
+Tsukai copies its database once a day to `backups` in the `data` volume and keeps the last seven copies. They help against a mistake, not against a broken disk. For that, let Tsukai put a copy into Drive once a week, which is a choice under Settings: the last four stay in the folder `Tsukai backups`, and older ones go to Drive's trash. You can also download a copy there, or back up the `data` volume to another machine.
+
+To go back to a copy, stop the containers, put it in place of `tsukai.db`, delete `tsukai.db-wal` and `tsukai.db-shm`, and start them again. A copy from Drive or from Settings has no password in it: Tsukai then writes a new setup code to its log, as after the installation. The Proton session is in no copy, so on a new machine you sign in to Proton once more.
 
 `downloads` and `engine` can be lost: Tsukai downloads again what had not reached Drive.
 

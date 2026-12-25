@@ -12,7 +12,7 @@ use tsukai_core::pack::Season;
 use tsukai_core::plan::{self, Library, Pick, Plan, TorrentFile};
 use tsukai_core::release::{Item, Kind, Release, version};
 use tsukai_core::store::{Decision, EventKind, FileState, Follow, JobFile, Meta, Series};
-use tsukai_engine::{FeedEntry, TorrentInfo};
+use tsukai_engine::{FeedEntry, TorrentInfo, Within};
 
 use crate::app::{App, now};
 use crate::{pipeline, propose, upcoming};
@@ -737,6 +737,48 @@ pub async fn decide(app: &App, id: i64, answer: &str) -> Result<()> {
     }
     app.store.answer(id, answer)?;
     Ok(())
+}
+
+/// What a volume holds, as far as its page names tell.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Covers {
+    /// Empty when it does not say.
+    pub chapters: Vec<Item>,
+    /// Those of them that are in the library by themselves.
+    pub here: Vec<Item>,
+}
+
+/// Look into a volume a question is about before anything is downloaded.
+pub async fn covers(app: &App, id: i64, volume: &Item) -> Result<Covers> {
+    let decision = app
+        .store
+        .decision(id)?
+        .context("this has been answered already")?;
+    let (_, file) = volumes_of(&decision.question)
+        .into_iter()
+        .find(|(own, _)| own == volume)
+        .context("the question is not about this volume")?;
+    let source = decision.question["source"]
+        .as_str()
+        .context("the question does not say where it is")?
+        .to_owned();
+    let info_hash = app.engine.inspect(&source).await?.info_hash;
+    let within = Within {
+        source,
+        info_hash,
+        file,
+    };
+    let book = app.engine.peek(&within).await?;
+    let mut numbers: Vec<String> = book.chapters.into_keys().collect();
+    numbers.sort_by(|a, b| tsukai_core::chapters::natural(a, b));
+    let chapters: Vec<Item> = numbers.into_iter().map(Item::Chapter).collect();
+    let library = app.store.library(decision.series_id)?;
+    let here = chapters
+        .iter()
+        .filter(|chapter| library.contains_key(chapter))
+        .cloned()
+        .collect();
+    Ok(Covers { chapters, here })
 }
 
 /// One line of a rule tried out against its feeds.

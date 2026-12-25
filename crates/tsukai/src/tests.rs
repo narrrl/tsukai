@@ -6,16 +6,19 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use parking_lot::Mutex;
+use tsukai_core::chapters::Book;
 use tsukai_core::edition::Codec;
 use tsukai_core::follow::{Rule, VolumePolicy};
 use tsukai_core::plan::TorrentFile;
-use tsukai_core::release::Kind;
+use tsukai_core::release::{Item, Kind};
 use tsukai_core::seeding::SeedPolicy;
 use tsukai_core::store::{EventKind, JobState, Store};
 use tsukai_core::waiting::{Preset, Waiting};
 use tsukai_drive::Drive;
 use tsukai_drive::fake::FakeDrive;
-use tsukai_engine::{AddTorrent, Engine, EngineStatus, FeedEntry, TorrentInfo, TorrentStatus};
+use tsukai_engine::{
+    AddTorrent, Engine, EngineStatus, FeedEntry, TorrentInfo, TorrentStatus, Within,
+};
 
 use crate::app::{App, now};
 use crate::config::Settings;
@@ -185,6 +188,13 @@ impl Engine for FakeEngine {
                 })
                 .collect(),
         })
+    }
+
+    async fn peek(&self, within: &Within) -> Result<Book> {
+        let state = self.enter()?;
+        let (_, files) = &state.torrents[&within.info_hash];
+        let body = files[within.file].1.clone();
+        Ok(tsukai_core::chapters::inspect_end(body.len() as u64, body)?)
     }
 
     /// Everything asked for is there at once.
@@ -1250,6 +1260,19 @@ async fn a_volume_waits_for_an_answer_and_then_replaces_its_chapters() {
     case.run().await;
     let open = case.app.store.open_decisions().unwrap();
     assert_eq!(open.len(), 1);
+    assert_eq!(case.drive.uploads(), 3);
+
+    // What it covers can be known before anything is downloaded.
+    let covers = watch::covers(&case.app, open[0].id, &Item::Volume(1));
+    let chapters = ["1", "2"].map(|number| Item::Chapter(number.into()));
+    let covers = covers.await.unwrap();
+    assert_eq!(
+        (&covers.chapters[..], &covers.here[..]),
+        (&chapters[..], &chapters[..])
+    );
+    let other = watch::covers(&case.app, open[0].id, &Item::Volume(2)).await;
+    assert!(other.is_err());
+    case.work().await;
     assert_eq!(case.drive.uploads(), 3);
 
     watch::decide(&case.app, open[0].id, "replace")

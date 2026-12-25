@@ -9,6 +9,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::sync::LazyLock;
 
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 
 static CHAPTER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -126,7 +127,7 @@ pub fn is_book_file(name: &str) -> bool {
 }
 
 /// What is inside a comic archive.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Book {
     /// Pages in a format the reader shows.
     pub pages: usize,

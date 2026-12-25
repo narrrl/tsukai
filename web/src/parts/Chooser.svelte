@@ -40,6 +40,8 @@
   let batch = $state<string>()
   /** Whether a release for it is being looked into. Nothing is added yet. */
   let looks = $state(false)
+  /** Whether the suggestion was taken as it is. */
+  let straight = $state(false)
   const looking = new Task()
   const following = new Task()
 
@@ -111,6 +113,7 @@
     }
     groups = found
     if (found.length) pick(suggest(found))
+    suggested = certain
   })
   function sift() {
     if (!fitting.length) picked = undefined
@@ -121,6 +124,19 @@
     one.items.length && ranges(one.items),
     one.batches.length === 1 ? `1 batch${one.batches[0].size ? ` of ${bytes(one.batches[0].size)}` : ''}` : one.batches.length && `${one.batches.length} batches`,
   ].filter(Boolean).join(', ')
+  /** Whether what is chosen from the start can be taken without a look at the
+      others: it is this one beyond doubt, and people share it. How much of a
+      manga a batch has, only its files tell. */
+  const certain = $derived.by(() => {
+    if (!version || kind !== 'anime') return false
+    if (start === 'whole') return !!release && right(release) && (sure || !release.seasons.length || release.seasons.includes(1)) && (release.seeders ?? 0) > 2
+    return (version.seeders ?? 0) > 2 && (!over || covers(version)) && (seasons.length < 2 || !!season)
+  })
+  let suggested = $state(false)
+  const getIt = () => {
+    straight = true
+    follow()
+  }
   const follow = () => following.run(async () => {
     if (start === 'whole') {
       looks = true
@@ -135,7 +151,7 @@
   })
 </script>
 
-<button class="link" onclick={() => (looks ? (looks = false) : close())}>{looks || head ? 'Back' : 'Close'}</button>
+<button class="link" onclick={() => (looks ? (looks = straight = false) : close())}>{looks || head ? 'Back' : 'Close'}</button>
 {#if head}
 <div class="head">
   {#if meta?.cover}<img src={meta.cover} alt="" />{/if}
@@ -149,7 +165,15 @@
 {#if looks && release}
   <h2>What should be downloaded?</h2>
   <p class="soft small name">{release.title}</p>
-  <TakeForm series={{ root_id: root, title: folder, meta }} {release} wanted={place?.wanted} taken={async (id) => go(`/series/${id}`)} />
+  <TakeForm series={{ root_id: root, title: folder, meta }} {release} straight={straight ? { season: place?.season ?? null, after: place?.before ?? 0, count: meta?.count ?? 1 } : undefined} wanted={place?.wanted} taken={async (id) => go(`/series/${id}`)} />
+{:else}
+{#if suggested && group && version}
+  <section class="best">
+    <h2>Best match</h2>
+    <p class="name"><strong>{group.name}</strong>, {edition(version.edition, version.height)}<span class="soft small block">{start === 'whole' && release ? release.title : group.example}</span></p>
+    <p class="soft small">{start === 'whole' && release ? `One batch${release.size ? ` of ${bytes(release.size)}` : ''}, ${plural(release.seeders ?? 0, 'seeder')}` : `${ranges(items)}${over ? '' : ', and what comes after'}, ${plural(version.seeders, 'seeder')}`}. {start === 'whole' && (meta?.count ?? 1) > 1 ? `Only the ${meta!.count} episodes are taken, not what else is in it. ` : ''}Goes to the folder “{folder}”{roots.length > 1 ? ` in ${roots.find((one) => one.id === root)?.name}` : ''}.</p>
+    <div class="row"><button class="main" disabled={following.busy} onclick={getIt}>{following.busy ? 'Setting it up…' : 'Get it'}</button><button disabled={following.busy} onclick={() => (suggested = false)}>Choose another</button><Say task={following} /></div>
+  </section>
 {:else}
 <details class="own">
   <summary>Use your own link or .torrent file</summary>
@@ -226,6 +250,7 @@
       </div>
     </form>
   {/if}
+{/if}
 {/if}
 {/if}
 

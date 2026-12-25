@@ -5,7 +5,7 @@
 name: tsukai
 
 x-hardened: &hardened
-  image: ${TSUKAI_IMAGE:-tsukai:latest}
+  image: ${TSUKAI_IMAGE:-ghcr.io/narrrl/tsukai:latest}
   restart: unless-stopped
   read_only: true
   cap_drop: [ALL]

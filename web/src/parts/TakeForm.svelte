@@ -57,6 +57,8 @@
   const picked = $derived((looked?.files ?? []).filter((file) => chosen.includes(file.index)))
   const total = $derived(picked.reduce((sum, file) => sum + file.size, 0))
   const unknown = $derived(parts.filter((part) => part.sort === 'season' && seasons[part.at] == null && part.files.some((file) => chosen.includes(file.index))))
+  /** The folders the files of a part go to, where that is another than the one it is for. */
+  const folders = (files: File[]) => [...new Set(files.map((file) => file.folder).filter((folder) => folder !== null))]
   /** Two files cannot both be one episode. */
   const twice = $derived.by(() => {
     const items = picked.map(read)
@@ -124,7 +126,8 @@
           />
           <span class="name">
             <strong>{part.name || names[part.sort]}</strong>
-            <span class="soft small">{own.length} of {part.files.length} {part.files.length === 1 ? 'file' : 'files'}, {bytes(own.reduce((sum, file) => sum + file.size, 0))}{part.sort === 'extras' ? ', kept in the folder Extras' : ''}</span>
+            <span class="soft small">{own.length} of {part.files.length} {part.files.length === 1 ? 'file' : 'files'}, {bytes(own.reduce((sum, file) => sum + file.size, 0))}{part.sort === 'extras' && part.files.some((file) => !file.folder) ? ', kept in the folder Extras' : ''}</span>
+            {#if folders(part.files).length}<br /><span class="soft small">Goes to {folders(part.files).join(', ')}</span>{/if}
           </span>
         </label>
         {#if part.sort === 'season'}

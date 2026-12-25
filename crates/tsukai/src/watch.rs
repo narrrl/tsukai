@@ -590,6 +590,34 @@ pub fn queue(
     picks: &[Pick],
     replace_chapters: bool,
 ) -> Result<(i64, bool)> {
+    let files = wanted(series_id, follow_id, rule, info, picks, replace_chapters)?;
+    enqueue(app, source, title, info, &files)
+}
+
+/// Queue files of a torrent, which may be for several series.
+pub fn enqueue(
+    app: &App,
+    source: &str,
+    title: &str,
+    info: &TorrentInfo,
+    files: &[JobFile],
+) -> Result<(i64, bool)> {
+    let queued = app
+        .store
+        .queue(&info.info_hash, source, title, files, now())?;
+    app.nudge.notify_one();
+    Ok(queued)
+}
+
+/// The chosen files with their subtitles, as they are queued.
+pub fn wanted(
+    series_id: i64,
+    follow_id: Option<i64>,
+    rule: &Rule,
+    info: &TorrentInfo,
+    picks: &[Pick],
+    replace_chapters: bool,
+) -> Result<Vec<JobFile>> {
     let find = |index: usize| -> Result<&TorrentFile> {
         info.files
             .iter()
@@ -623,11 +651,7 @@ pub fn queue(
             files.push(row(find(index)?, true));
         }
     }
-    let queued = app
-        .store
-        .queue(&info.info_hash, source, title, &files, now())?;
-    app.nudge.notify_one();
-    Ok(queued)
+    Ok(files)
 }
 
 /// Take chapters from the one that was named, or volumes only.

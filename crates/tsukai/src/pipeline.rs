@@ -353,8 +353,8 @@ async fn given_up(app: &App, id: i64) -> Result<()> {
 
 /// One line for each series, however many files arrived.
 fn announce(app: &App, job: &Job, filed: &[(Series, Item)]) {
-    let mut ids: Vec<i64> = filed.iter().map(|(series, _)| series.id).collect();
-    ids.dedup();
+    // The files of a release may be for several series in turn.
+    let ids: BTreeSet<i64> = filed.iter().map(|(series, _)| series.id).collect();
     for id in ids {
         let mut items = filed.iter().filter(|(series, _)| series.id == id);
         let Some((series, first)) = items.next() else {

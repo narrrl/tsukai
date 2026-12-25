@@ -14,7 +14,11 @@ use tsukai_core::release::Kind;
 use tsukai_core::store::Meta;
 use tsukai_core::story::{Entry, Link, Relation, count_seasons, is_season};
 
-const ENDPOINT: &str = "https://graphql.anilist.co";
+const ENDPOINT: &str = match cfg!(test) {
+    // No test asks the real one.
+    true => "http://127.0.0.1:9",
+    false => "https://graphql.anilist.co",
+};
 /// AniList allows ninety requests a minute, and thirty when it is struggling.
 const SPACING: Duration = Duration::from_millis(2100);
 /// The longest wait after a refusal that is worth another try.

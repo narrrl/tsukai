@@ -122,6 +122,16 @@ pub fn season_named<'a>(name: &str, seasons: &'a [Season]) -> Option<&'a Season>
         .iter()
         .find(|season| known(season, 2))
         .or_else(|| seasons.iter().find(|season| known(season, usize::MAX)))
+        // `Harbor: Night Train (TV)` is only told from its film that way.
+        .or_else(|| {
+            seasons.iter().find(|season| {
+                let mut plain = season
+                    .titles
+                    .iter()
+                    .filter_map(|title| title.strip_suffix("(TV)"));
+                plain.any(|title| layout::same_series(title, name))
+            })
+        })
 }
 
 /// A video on its way to a part.
@@ -495,6 +505,31 @@ mod tests {
                 ("Harbor New", Some(2)),
                 ("Harbor Dawn", Some(3)),
                 ("", None)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_season_is_told_from_the_film_of_the_same_name() {
+        let known = [
+            season(1, 0, &["Harbor"]),
+            season(
+                2,
+                0,
+                &["Harbor Night Train Arc", "Harbor: Yakou Ressha (TV)"],
+            ),
+        ];
+        let paths = [
+            "Harbor/[Oak]Harbor_-_01_(BD1080p).mkv",
+            "Harbor Movie Yakou Ressha/[Oak]Harbor Movie Yakou Ressha_-_(BD1080p).mkv",
+            "Harbor Yakou Ressha/[Oak]Harbor Yakou Ressha_-_01_(BD1080p).mkv",
+        ];
+        assert_eq!(
+            items(&paths, "[Oak] Harbor (Season 1+2+Movie)", &known),
+            [
+                "s01e01",
+                "x[Oak]Harbor Movie Yakou Ressha_-_(BD1080p)",
+                "s02e01"
             ]
         );
     }

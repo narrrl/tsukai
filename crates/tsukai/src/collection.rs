@@ -50,10 +50,109 @@ impl Choices {
     }
 }
 
-/// Whether every season gets a series folder of its own.
+/// Whether every season gets a series folder of its own. So it is for what is
+/// new until something else is chosen; what is there is left alone until then.
 pub fn is_by_entry(app: &App) -> Result<bool> {
     let choices: Choices = app.store.setting(Choices::KEY)?.unwrap_or_default();
-    Ok(choices.layout == Some(Layout::Entries))
+    Ok(choices
+        .layout
+        .is_none_or(|layout| layout == Layout::Entries))
+}
+
+/// Where a file of a release goes in a library with a folder for each entry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Home {
+    pub into: Into,
+    /// What it is there, which may be numbered another way.
+    pub item: Item,
+}
+
+/// Where the chosen files of a release for `series` belong, by their index. It
+/// is where laying the show out would move them once they were filed. Those
+/// that are not named here stay with `series`, which need not be stored yet.
+pub async fn homes(
+    app: &App,
+    series: &Series,
+    files: &[(usize, String, Item)],
+) -> Result<HashMap<usize, Home>> {
+    let mut homes = HashMap::new();
+    let choices: Choices = app.store.setting(Choices::KEY)?.unwrap_or_default();
+    let by_entry = is_by_entry(app)?;
+    let Some(entry) = anilist_id(series).filter(|_| {
+        let ever = by_entry || choices.own.values().any(|own| *own == Layout::Entries);
+        ever && series.kind == Kind::Anime
+    }) else {
+        return Ok(homes);
+    };
+    if !app.settings()?.anilist {
+        return Ok(homes);
+    }
+    if let Err(e) = gather(app, BTreeSet::from([entry])).await {
+        // They can still be moved later.
+        tracing::warn!("the seasons around {:?} are not known: {e:#}", series.title);
+    }
+    let (_, mut shelves) = tell(app)?;
+    let at = shelves.iter().position(|own| own.series.id == series.id);
+    let at = at.unwrap_or_else(|| {
+        shelves.push(Shelf {
+            series: series.clone(),
+            files: Vec::new(),
+        });
+        shelves.len() - 1
+    });
+    let uid = |index: usize| format!("coming:{index}");
+    for (index, name, item) in files {
+        // As in one folder for the show, which keeps the seasons apart.
+        let rule = Rule {
+            season: Some(1),
+            group: Release::parse(name, series.kind).group,
+            ..Rule::default()
+        };
+        let Some(place) = layout::place(&rule, &series.title, item, name) else {
+            continue;
+        };
+        shelves[at].files.push(LibraryFile {
+            uid: uid(*index),
+            parent_uid: String::new(),
+            folder: match place.shelf {
+                layout::Shelf::Season(season) => layout::season_folder(season),
+                layout::Shelf::Extras => layout::EXTRAS.to_owned(),
+                layout::Shelf::Within(folder) => folder,
+                layout::Shelf::Series => String::new(),
+            },
+            name: place.name,
+            size: 0,
+            item: Some(item.clone()),
+            group: rule.group,
+            height: None,
+            version: 1,
+            leftover: false,
+        });
+    }
+    let stories = story::stories(&entries(app)?, &shelves).into_iter();
+    let Some(story) = stories
+        .filter(|story| story.series.contains(&series.id))
+        .max_by_key(|story| story.parts.len())
+    else {
+        return Ok(homes);
+    };
+    let own = choices.own.get(&story.key);
+    if !own.map_or(by_entry, |own| *own == Layout::Entries) {
+        return Ok(homes);
+    }
+    let mut plan = arrange::plan(&story, &shelves, &[], Layout::Entries);
+    for (index, ..) in files {
+        let Some(at) = plan.moves.iter().position(|step| step.uid == uid(*index)) else {
+            continue;
+        };
+        let step = plan.moves.swap_remove(at);
+        let name = step.rename.as_ref().unwrap_or(&step.name);
+        if let Some(item) = layout::reads_as(Kind::Anime, None, name) {
+            let into = step.into;
+            homes.insert(*index, Home { into, item });
+        }
+    }
+    Ok(homes)
 }
 
 /// Look up what is known of the library. The entries come first: a page waits
@@ -1049,35 +1148,33 @@ async fn carry_out(app: &App, work: &Work) -> Result<Vec<String>> {
     Ok(stayed)
 }
 
-/// The series files go to, and its folder in Drive, both made if need be.
-async fn place(app: &App, root: &tsukai_core::store::Root, into: &Into) -> Result<(i64, String)> {
-    let (series, title) = match into {
-        Into::Series(id) => {
-            let series = app.store.series(*id)?.context("a series is gone")?;
-            let title = series.title.clone();
-            (series, title)
-        }
-        Into::New { entry, title } => {
-            let known = app.store.all_series()?.into_iter().find(|series| {
-                let own = series.meta.as_ref().and_then(|meta| meta.anilist_id);
-                series.root_id == root.id && own == Some(*entry)
-            });
-            let series = match known {
-                Some(series) => series,
-                None => {
-                    let title = layout::clean_name(title).context("an entry has no usable name")?;
-                    let meta = app.store.entries()?.remove(entry);
-                    let meta = meta.map(|known| known.entry.meta);
-                    let id = app
-                        .store
-                        .add_series(root.id, &title, meta.as_ref(), now())?;
-                    app.store.series(id)?.context("a series is gone")?
-                }
-            };
-            let title = series.title.clone();
-            (series, title)
-        }
+/// The series files go to, which is added if need be.
+pub fn settle(app: &App, root_id: i64, into: &Into) -> Result<Series> {
+    let (entry, title) = match into {
+        Into::Series(id) => return app.store.series(*id)?.context("a series is gone"),
+        Into::New { entry, title } => (entry, title),
     };
+    let known = app
+        .store
+        .all_series()?
+        .into_iter()
+        .find(|series| series.root_id == root_id && anilist_id(series) == Some(*entry));
+    if let Some(series) = known {
+        return Ok(series);
+    }
+    let title = layout::clean_name(title).context("an entry has no usable name")?;
+    let meta = app.store.entries()?.remove(entry);
+    let meta = meta.map(|known| known.entry.meta);
+    let id = app
+        .store
+        .add_series(root_id, &title, meta.as_ref(), now())?;
+    app.store.series(id)?.context("a series is gone")
+}
+
+/// The same with its folder in Drive, which is made if need be.
+async fn place(app: &App, root: &tsukai_core::store::Root, into: &Into) -> Result<(i64, String)> {
+    let series = settle(app, root.id, into)?;
+    let title = series.title.clone();
     if let Some(folder) = series.folder_uid {
         return Ok((series.id, folder));
     }

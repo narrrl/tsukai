@@ -700,6 +700,34 @@ fn a_special_and_films_that_came_with_their_season() {
     assert!(plan(&story, &shelves, &[], Layout::Seasons).is_empty());
 }
 
+/// A film that was made into a season as well, under the same name.
+#[test]
+fn a_film_that_calls_itself_a_movie_is_found_without_the_word() {
+    const FILM: &str = "[Oak]Harbor Movie Yakou Ressha_-_(Dual Audio_10bit_BD1080p_x265).mkv";
+    let entries = linked(
+        vec![
+            entry(1, "TV", &["Harbor"], 13, 2018),
+            entry(2, "MOVIE", &["Harbor: Yakou Ressha"], 1, 2020),
+            entry(
+                3,
+                "TV",
+                &["Harbor Arc", "Harbor: Yakou Ressha (TV)"],
+                7,
+                2021,
+            ),
+        ],
+        vec![],
+    );
+    let mut files = run("Season 01", "[Oak]Harbor_-_{}.mkv", 1..=13);
+    files.push(("Extras".into(), FILM.into()));
+    let shelves = [shelf(1, "Harbor", Some(1), &borrowed(&files))];
+    let story = one(&entries, &shelves);
+    let moves = plan(&story, &shelves, &[], Layout::Entries).moves;
+    let title = "Harbor: Yakou Ressha".to_owned();
+    assert_eq!(moves.len(), 1);
+    assert_eq!(moves[0].into, Into::New { entry: 2, title });
+}
+
 /// The disc of a film brings its menu, and both were filed as extras.
 #[test]
 fn the_menu_beside_a_film_is_not_the_film() {

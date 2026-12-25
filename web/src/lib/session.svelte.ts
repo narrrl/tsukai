@@ -1,1 +1,1 @@
-export const session = $state({ known: false, setup: false, signedIn: false })
+export const session = $state({ known: false, setup: false, signedIn: false, updated: false })

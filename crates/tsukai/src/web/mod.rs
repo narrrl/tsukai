@@ -92,6 +92,7 @@ pub fn router(web: Arc<Web>) -> Router {
         .merge(explore::routes())
         .merge(upcoming::routes())
         .merge(errands::routes())
+        .layer(middleware::map_response(say_version))
         .route_layer(middleware::from_fn_with_state(web.clone(), auth::signed_in))
         .merge(auth::routes())
         .layer(middleware::from_fn(auth::same_origin));
@@ -103,6 +104,13 @@ pub fn router(web: Arc<Web>) -> Router {
         // Lists are asked for every few seconds and shrink to a third or less.
         .layer(CompressionLayer::new())
         .with_state(web)
+}
+
+/// Lets a page that was opened before an update notice it.
+async fn say_version(mut response: Response) -> Response {
+    let version = HeaderValue::from_static(env!("CARGO_PKG_VERSION"));
+    response.headers_mut().insert("x-tsukai-version", version);
+    response
 }
 
 async fn harden(mut response: Response) -> Response {

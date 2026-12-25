@@ -75,6 +75,9 @@
     <button class="link small" onclick={leave}>Sign out</button>
   </header>
   {#if searching}<Search close={() => (searching = false)} />{/if}
+  {#if session.updated}
+    <p class="updated" role="status">Tsukai was updated. This page is still the old one. <button class="main" onclick={() => location.reload()}>Reload</button></p>
+  {/if}
   <main>
     {#if series}
       {#key series}<Series id={Number(series)} />{/key}
@@ -108,6 +111,7 @@
   .icon { display: none; }
   .find { display: flex; gap: 0.4rem; align-items: center; color: var(--soft); padding: 0.3rem 0.6rem; }
   kbd { font: inherit; font-size: 0.75rem; border: 1px solid var(--line); border-radius: 4px; padding: 0 0.35rem; }
+  .updated { position: sticky; top: 0; z-index: 25; display: flex; flex-wrap: wrap; gap: 0.5rem 1rem; align-items: center; justify-content: center; margin: 0; padding: 0.6rem 1.2rem; background: var(--card); border-bottom: 1px solid var(--accent); }
   main { max-width: 68rem; margin: 0 auto; padding: 1.6rem 1.2rem calc(4rem + var(--below)); }
   @media (max-width: 44rem) {
     header { justify-content: space-between; }

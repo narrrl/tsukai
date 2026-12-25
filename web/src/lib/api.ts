@@ -1,5 +1,8 @@
 import { session } from './session.svelte'
 
+/** The version of the server this page was opened with. */
+let version: string | null = null
+
 export async function call<T = null>(method: string, path: string, body?: unknown): Promise<T> {
   let response: Response
   try {
@@ -11,6 +14,9 @@ export async function call<T = null>(method: string, path: string, body?: unknow
   } catch {
     throw new Error('Tsukai does not answer. Is it running?')
   }
+  const now = response.headers.get('X-Tsukai-Version')
+  version ??= now
+  if (now && now !== version) session.updated = true
   if (response.status === 401) session.signedIn = false
   const answer = await response.json().catch(() => null)
   if (!response.ok) throw new Error(answer?.error ?? `The server answered ${response.status}.`)

@@ -190,6 +190,8 @@ pub struct Settings {
     pub late_days: u32,
     /// `YYYY-MM-DD`, to be reminded before the VPN's key runs out.
     pub vpn_key_expires: Option<String>,
+    /// Put a copy of the database into Drive once a week.
+    pub drive_backup: bool,
 }
 
 impl Default for Settings {
@@ -207,6 +209,7 @@ impl Default for Settings {
             min_free_bytes: 5 << 30,
             late_days: 10,
             vpn_key_expires: None,
+            drive_backup: false,
         }
     }
 }

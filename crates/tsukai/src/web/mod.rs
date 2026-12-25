@@ -1,7 +1,7 @@
 //! The web interface: its pages, its login and its API.
 
 mod api;
-mod auth;
+pub mod auth;
 mod errands;
 mod explore;
 mod pages;

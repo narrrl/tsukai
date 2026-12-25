@@ -91,6 +91,10 @@ pub async fn run(config: Config, embedded_engine: bool) -> Result<()> {
         }
         made
     }));
+    // Apart from the copies here, which do not wait for an upload.
+    tasks.spawn(every(3600, app.clone(), |app| async move {
+        backup::weekly(&app, chrono::Utc::now().date_naive()).await
+    }));
     tasks.spawn(every(60, app.clone(), move |app| {
         let mailer = mailer.clone();
         async move {

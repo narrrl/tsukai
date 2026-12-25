@@ -302,6 +302,8 @@ export interface Settings {
   min_free_bytes: number
   late_days: number
   vpn_key_expires: string | null
+  /** Put a copy of the database into Drive once a week. */
+  drive_backup: boolean
 }
 
 export interface Root {

@@ -1654,6 +1654,7 @@ async fn settings(State(web): Shared) -> Answer<Value> {
         "settings": web.app.settings()?,
         "mail": web.mailer.is_some(),
         "version": env!("CARGO_PKG_VERSION"),
+        "in_drive": crate::backup::InDrive::read(&web.app)?.last,
     })))
 }
 
@@ -1662,12 +1663,22 @@ async fn save_settings(State(web): Shared, Json(settings): Json<Settings>) -> An
     let before = web.app.settings()?;
     let asks_more =
         settings.anilist && (!before.anilist || settings.numbering && !before.numbering);
+    let copies = settings.drive_backup && !before.drive_backup;
     web.app.change_settings(|own| {
         *own = settings;
         Ok(())
     })?;
     if asks_more {
         describe(&web);
+    }
+    if copies {
+        let app = web.app.clone();
+        tokio::spawn(async move {
+            let today = chrono::Utc::now().date_naive();
+            if let Err(e) = crate::backup::weekly(&app, today).await {
+                tracing::warn!("no copy could be put into Drive: {e:#}");
+            }
+        });
     }
     Ok(Json(()))
 }

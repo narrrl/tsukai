@@ -302,6 +302,8 @@ async fn add_root(State(web): Shared, Json(body): Json<NewRoot>) -> Answer<i64> 
     tokio::spawn(async move {
         if let Err(e) = upkeep::scan(&app, &root, true).await {
             tracing::warn!("could not scan {}: {e:#}", root.name);
+        } else if let Err(e) = collection::describe(&app).await {
+            tracing::warn!("the library could not be looked up: {e:#}");
         }
     });
     Ok(Json(id))
@@ -1255,10 +1257,16 @@ pub(super) fn known(web: &Web, kind: Kind, found: Vec<Found>) -> Fallible<Vec<Kn
         .filter(|one| one.kind == kind)
         .filter_map(|one| one.found.meta.anilist_id)
         .collect();
+    // A later season often lies in the folder of the first.
+    let held = match kind {
+        Kind::Anime => collection::held(&web.app)?,
+        _ => HashMap::new(),
+    };
+    let within = |meta: &Meta| held.get(&meta.anilist_id?).copied();
     Ok(found
         .into_iter()
         .map(|found| Known {
-            series: find_series(&own, kind, &found.meta),
+            series: find_series(&own, kind, &found.meta).or_else(|| within(&found.meta)),
             saved: found.meta.anilist_id.is_some_and(|id| saved.contains(&id)),
             found,
         })
@@ -1353,7 +1361,18 @@ async fn use_anilist(State(web): Shared) -> Answer<()> {
         settings.anilist = true;
         Ok(())
     })?;
+    describe(&web);
     Ok(Json(()))
+}
+
+/// Look up the library now rather than after the next scan.
+fn describe(web: &Web) {
+    let app = web.app.clone();
+    tokio::spawn(async move {
+        if let Err(e) = collection::describe(&app).await {
+            tracing::warn!("the library could not be looked up: {e:#}");
+        }
+    });
 }
 
 async fn review(State(web): Shared) -> Json<Review> {
@@ -1575,10 +1594,16 @@ async fn settings(State(web): Shared) -> Answer<Value> {
 
 async fn save_settings(State(web): Shared, Json(settings): Json<Settings>) -> Answer<()> {
     settings.check()?;
+    let before = web.app.settings()?;
+    let asks_more =
+        settings.anilist && (!before.anilist || settings.numbering && !before.numbering);
     web.app.change_settings(|own| {
         *own = settings;
         Ok(())
     })?;
+    if asks_more {
+        describe(&web);
+    }
     Ok(Json(()))
 }
 

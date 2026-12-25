@@ -188,9 +188,11 @@ pub fn missing(series: &Series, items: &[Item]) -> Vec<Item> {
         }
         Kind::Manga => {
             // A volume covers chapters nobody can name, so with volumes around
-            // a gap between chapters means nothing.
-            if items.iter().any(|item| matches!(item, Item::Volume(_))) {
-                return Vec::new();
+            // a gap between chapters means nothing. One between volumes does.
+            let volumes: Vec<u32> = items.iter().filter_map(Item::volume).collect();
+            if !volumes.is_empty() {
+                let gaps = plan::gaps(volumes, None).into_iter();
+                return gaps.map(Item::Volume).collect();
             }
             let have = items.iter().filter_map(|item| match item {
                 Item::Chapter(number) => number.split('.').next()?.parse().ok(),
@@ -721,5 +723,22 @@ mod tests {
         assert!(is_season_alone(&[], &one, true));
         assert!(!is_season_alone(&[], &one, false));
         assert!(!is_season_alone(&[], &two, true));
+    }
+
+    #[test]
+    fn a_volume_missing_in_between_is_reported() {
+        let manga = Series {
+            kind: Kind::Manga,
+            ..series()
+        };
+        let have = [1, 2, 4].map(Item::Volume);
+        assert_eq!(missing(&manga, &have), [Item::Volume(3)]);
+        // Between chapters a gap means nothing then: a volume may hold them.
+        let loose = [
+            Item::Volume(1),
+            Item::Chapter("9".into()),
+            Item::Chapter("12".into()),
+        ];
+        assert!(missing(&manga, &loose).is_empty());
     }
 }

@@ -540,6 +540,22 @@ pub fn titles_of(app: &App, id: u64) -> Result<Vec<String>> {
     Ok(entry.map(|entry| entry.meta.titles).unwrap_or_default())
 }
 
+/// Where the library has something of each entry, or waits for it.
+pub fn held(app: &App) -> Result<HashMap<u64, i64>> {
+    let mut held = HashMap::new();
+    for part in tell(app)?.0.into_iter().flat_map(|story| story.parts) {
+        if let Some(series) = part.series {
+            held.insert(part.id, series);
+        }
+    }
+    for follow in app.store.follows()? {
+        if let Some(waiting) = &follow.rule.waits {
+            held.entry(waiting.entry).or_insert(follow.series_id);
+        }
+    }
+    Ok(held)
+}
+
 /// The story a series is part of. None when AniList knows nothing of it.
 pub fn story_of(app: &App, series: i64) -> Result<Option<Story>> {
     let stories = tell(app)?.0.into_iter();

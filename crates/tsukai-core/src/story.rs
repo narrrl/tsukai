@@ -12,7 +12,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::release::{Item, Kind, Release};
+use crate::release::{Item, Kind, Release, fold};
 use crate::store::{LibraryFile, Meta, Series};
 use crate::{layout, naming, pack};
 
@@ -501,6 +501,7 @@ fn tell(
     fill_breaks(&mut slots, &mut lost);
     place_specials(&mut slots, &mut lost);
     finish_run(&mut slots, &mut lost);
+    set_strangers_apart(&mut slots, &mut lost, shelves);
 
     // Only what continues something the library has is part of the run.
     let matched: HashSet<u64> = shelves.iter().filter_map(|shelf| shelf.entry()).collect();
@@ -925,6 +926,55 @@ fn settle_ties<'a>(slots: &mut [Slot<'a>], lost: &mut Vec<Spot<'a>>) {
             }
         }
     }
+}
+
+/// Another show may lie in a folder of its own below this one. Where its
+/// episodes land on those of the show, they are no second copies of them.
+fn set_strangers_apart<'a>(slots: &mut [Slot<'a>], lost: &mut Vec<Spot<'a>>, shelves: &[&Shelf]) {
+    let mut known: HashSet<String> = HashSet::new();
+    let titles = slots.iter().flat_map(|slot| &slot.entry.meta.titles);
+    for title in titles.chain(shelves.iter().map(|shelf| &shelf.series.title)) {
+        known.insert(fold(title));
+        known.insert(fold(&naming::parse(title).title));
+    }
+    let stranger =
+        |spot: &Spot| {
+            let title = fold(&naming::parse(&spot.file.name).title);
+            (!title.is_empty() && !spot.file.folder.is_empty() && !known.contains(&title))
+                .then_some((spot.series, spot.file.folder.clone(), title))
+        };
+    let mut apart = HashSet::new();
+    for spots in slots.iter().flat_map(|slot| slot.held.values()) {
+        for spot in spots {
+            let own = |other: &Spot| other.file.folder != spot.file.folder;
+            if let Some(stranger) = stranger(spot)
+                && spots
+                    .iter()
+                    .any(|other| own(other) && is_known(&known, other))
+            {
+                apart.insert(stranger);
+            }
+        }
+    }
+    if apart.is_empty() {
+        return;
+    }
+    for slot in slots {
+        slot.held.retain(|_, spots| {
+            spots.retain(|spot| {
+                let goes = stranger(spot).is_some_and(|own| apart.contains(&own));
+                if goes && !lost.iter().any(|other| other.file.uid == spot.file.uid) {
+                    lost.push(*spot);
+                }
+                !goes
+            });
+            !spots.is_empty()
+        });
+    }
+}
+
+fn is_known(known: &HashSet<String>, spot: &Spot) -> bool {
+    known.contains(&fold(&naming::parse(&spot.file.name).title))
 }
 
 fn episode(spot: &Spot) -> u32 {

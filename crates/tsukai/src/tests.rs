@@ -6,6 +6,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use parking_lot::Mutex;
+use tsukai_core::edition::Codec;
 use tsukai_core::follow::{Rule, VolumePolicy};
 use tsukai_core::plan::TorrentFile;
 use tsukai_core::release::Kind;
@@ -313,6 +314,7 @@ impl Case {
                 preset: Preset {
                     groups: vec!["Oak".into(), "Elm".into()],
                     wait_hours: waiting.preset.wait_hours,
+                    codecs: vec![Codec::Hevc, Codec::Av1],
                     ..Preset::default()
                 },
                 ..waiting
@@ -874,6 +876,48 @@ async fn an_upload_keeps_nothing_else_waiting() {
     assert_eq!(case.drive.uploads(), 2);
     assert_eq!(case.app.store.files(case.series).unwrap().len(), 2);
     assert!(case.events(EventKind::Held).is_empty());
+}
+
+/// An episode does not wait for the whole show before it.
+#[tokio::test]
+async fn a_small_download_goes_up_between_the_files_of_a_large_one() {
+    let case = Case::new(Kind::Anime);
+    case.follow(season_three());
+    let name = |number: u8| format!("[Oak] Harbor - S03E{number:02}.mkv");
+    let names = [1, 2, 3, 4].map(name);
+    let long = vec![b'x'; 4000];
+    let files: Vec<(&str, &[u8])> = names
+        .iter()
+        .map(|n| (n.as_str(), long.as_slice()))
+        .collect();
+    let engine = &case.engine;
+    engine.release(1, "[Oak] Harbor - S03 [Batch]", &files);
+    watch::poll(&case.app).await.unwrap();
+    for _ in 0..2 {
+        pipeline::advance(&case.app).await.unwrap();
+    }
+    case.drive.stall_uploads(true);
+    let app = case.app.clone();
+    let upload = tokio::spawn(async move { pipeline::upload_finished(&app).await });
+    case.drive.stalled().await;
+    engine.release(2, "[Oak] Harbor - S03E09", &[(&name(9), b"short")]);
+    case.app.feeds.wake();
+    watch::poll(&case.app).await.unwrap();
+    for _ in 0..2 {
+        pipeline::advance(&case.app).await.unwrap();
+    }
+    case.drive.stall_uploads(false);
+    upload.await.unwrap().unwrap();
+
+    let filed: Vec<String> = case.events(EventKind::Filed);
+    assert_eq!(filed.len(), 3, "{filed:?}");
+    assert!(
+        filed.iter().any(|text| text.ends_with("3 new files")),
+        "{filed:?}"
+    );
+    assert_eq!(case.drive.uploads(), 5);
+    case.run().await;
+    assert_eq!(case.states(), [JobState::Cleaned, JobState::Cleaned]);
 }
 
 /// Without its library a download has nowhere to go, wherever it stands.
@@ -1616,12 +1660,38 @@ async fn nothing_is_asked_before_a_show_begins_and_one_mail_says_nobody_has_it()
     }
     let told = case.events(EventKind::Late);
     assert_eq!(told.len(), 1, "{told:?}");
+    assert!(!told[0].contains("names no codec"));
     assert!(told[0].contains("Birch (1080p HEVC), Oak (1080p H.264)"));
     assert!(case.states().is_empty());
     // It is taken when it comes in the end.
     case.episode(3, "[Oak] Harbor - S01E01 [1080p][HEVC]", 0);
     case.run().await;
     assert_eq!(case.videos().len(), 1);
+}
+
+/// Many groups name no codec in their titles.
+#[tokio::test]
+async fn a_release_without_a_codec_is_taken_unless_one_was_asked_for() {
+    let title = "[Oak] Harbor - S01E01 [1080p]";
+    let case = Case::new(Kind::Anime);
+    let id = case.wait(began(30));
+    let mut rule = case.app.store.follow(id).unwrap().unwrap().rule;
+    rule.waits.as_mut().unwrap().preset.codecs = Vec::new();
+    case.app.store.update_follow(id, &rule, true).unwrap();
+    case.episode(1, title, 20);
+    case.run().await;
+    assert_eq!(case.videos().len(), 1);
+
+    let case = Case::new(Kind::Anime);
+    case.wait(began(30));
+    case.episode(1, title, 20);
+    case.run().await;
+    assert!(case.videos().is_empty());
+    let told = case.events(EventKind::Late);
+    assert!(
+        told[0].contains("Oak is on your list, but names no codec"),
+        "{told:?}"
+    );
 }
 
 /// A second season that shares the folder of its show.
@@ -2177,6 +2247,43 @@ mod site {
         assert_eq!(again["followed"], 0);
         watch::poll(&site.case.app).await.unwrap();
         assert_eq!(site.case.states().len(), 3);
+    }
+
+    /// Twelve were announced once, and a whole show came.
+    #[tokio::test]
+    async fn following_the_library_takes_only_what_it_announced() {
+        let mut site = Site::new();
+        with_source(&mut site).await;
+        with_library(&site, &[5, 7]).await;
+        episodes(&site, "Oak", 1, 6..=8);
+        let names: Vec<String> = (1..=8)
+            .map(|number| format!("[Oak] Harbor - S01E{number:02} [1080p].mkv"))
+            .collect();
+        let files: Vec<(&str, &[u8])> = names
+            .iter()
+            .map(|name| (name.as_str(), b"video".as_slice()))
+            .collect();
+        site.case
+            .engine
+            .release(90, "[Oak] Harbor S01 [1080p] (Batch)", &files);
+        let review = reviewed(&mut site).await;
+        let found = &review["found"][0];
+        assert_eq!(found["gaps"], json!(["s01e06"]), "{review}");
+        let body = json!({ "series": [found["series"]], "gaps": true });
+        site.ask("POST", "/api/follow-all", body).await;
+        watch::poll(&site.case.app).await.unwrap();
+        let mut queued: Vec<String> = site
+            .case
+            .app
+            .store
+            .open_jobs()
+            .unwrap()
+            .iter()
+            .flat_map(|job| job.files.iter().map(|file| file.item.to_string()))
+            .collect();
+        queued.sort();
+        queued.dedup();
+        assert_eq!(queued, ["s01e06", "s01e08"]);
     }
 
     #[tokio::test]

@@ -25,7 +25,8 @@ impl Default for Preset {
     fn default() -> Self {
         Self {
             groups: Vec::new(),
-            codecs: vec![Codec::Hevc, Codec::Av1],
+            // Many groups name none in their titles.
+            codecs: Vec::new(),
             min_height: Some(1080),
             wait_hours: 0,
         }
@@ -204,6 +205,7 @@ mod tests {
     fn preset() -> Preset {
         Preset {
             groups: vec!["Oak".into(), "Elm".into()],
+            codecs: vec![Codec::Hevc, Codec::Av1],
             ..Preset::default()
         }
     }

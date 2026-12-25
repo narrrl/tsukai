@@ -1,7 +1,7 @@
 //! Finding something to follow or take: what the sources offer, and which
 //! series of the library could go on.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use parking_lot::Mutex;
 use serde::Serialize;
 use tsukai_core::edition::Edition;
-use tsukai_core::follow::{Match, Rule};
+use tsukai_core::follow::{Match, Rule, Unit};
 use tsukai_core::numbers::Numbers;
 use tsukai_core::release::{Item, Kind, Release, fold, stated_seasons};
 use tsukai_core::store::Series;
@@ -640,6 +640,8 @@ pub struct Suggestion {
     pub new: Vec<Item>,
     /// Out, and missing in between.
     pub gaps: Vec<Item>,
+    /// How large each of these is, as far as its source says.
+    pub sizes: BTreeMap<Item, u64>,
     pub rule: Rule,
 }
 
@@ -734,12 +736,27 @@ async fn suggest(
             .collect();
         found.into_iter().collect()
     };
+    let mut sizes = BTreeMap::new();
+    let mut measure = |rule: &Rule, items: &[Item]| {
+        for verdict in watch::verdicts(rule, &entries, &library) {
+            if let (Some(item), Some(size)) = (verdict.item, verdict.size)
+                && items.contains(&item)
+            {
+                sizes.entry(item).or_insert(size);
+            }
+        }
+    };
     let mut new = wanted(&rule);
     let mut gaps = wanted(&Rule {
         from: None,
         ..rule.clone()
     });
     gaps.retain(|item| !new.contains(item));
+    let any = Rule {
+        from: None,
+        ..rule.clone()
+    };
+    measure(&any, &[new.as_slice(), gaps.as_slice()].concat());
     if new.is_empty() && rule.kind == Kind::Anime {
         // The group may be on with the next season already.
         let mut next = Rule {
@@ -750,6 +767,7 @@ async fn suggest(
         watch::learn(app, Some(series.id), &mut next, &entries).await?;
         let found = wanted(&next);
         if !found.is_empty() {
+            measure(&next, &found);
             (new, rule) = (found, next);
             gaps.clear();
         }
@@ -766,6 +784,7 @@ async fn suggest(
         airing,
         new,
         gaps,
+        sizes,
         rule,
     }))
 }
@@ -784,11 +803,12 @@ pub async fn follow_all(app: &App, ids: &[i64], gaps: bool) -> Result<(usize, Ve
             continue;
         };
         let checked = review.found.iter().find(|found| found.series == *id);
+        let files = app.store.files(*id)?;
+        let own: Vec<Item> = files.iter().filter_map(|file| file.item.clone()).collect();
         let mut rule = match checked {
             Some(found) => found.rule.clone(),
             None => {
-                let mut rule =
-                    propose::follow(&series, &app.store.files(*id)?, &sources(app, series.kind)?);
+                let mut rule = propose::follow(&series, &files, &sources(app, series.kind)?);
                 if rule.group.is_some() {
                     settle_feeds(app, &mut rule).await?;
                 }
@@ -800,7 +820,22 @@ pub async fn follow_all(app: &App, ids: &[i64], gaps: bool) -> Result<(usize, Ve
             continue;
         }
         if gaps {
-            rule.from = None;
+            // Only what was announced. Without a first one, a batch would
+            // bring everything the group ever made of it.
+            let lacks = match checked {
+                Some(found) => found.gaps.clone(),
+                None => propose::missing(&series, &own),
+            };
+            rule.also = lacks
+                .iter()
+                .filter_map(|item| match item {
+                    Item::Episode { season, number } => {
+                        (*season == rule.season.unwrap_or(1)).then_some(*number)
+                    }
+                    Item::Volume(number) => (rule.unit == Unit::Volumes).then_some(*number),
+                    _ => item.chapter(),
+                })
+                .collect();
         }
         app.store.add_follow(*id, &rule, now())?;
         done += 1;

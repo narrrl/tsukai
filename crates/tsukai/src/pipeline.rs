@@ -30,20 +30,53 @@ const UNSHARED: i64 = 3600;
 
 /// Bring what has been downloaded to Drive, one file after the other.
 pub async fn upload_finished(app: &App) -> Result<()> {
-    for job in app.store.open_jobs()? {
-        // As it is now: the ones before may have taken hours.
-        let Some(job) = app.store.job(job.id)? else {
-            continue;
-        };
-        // Without files it has no library any more, and is given up elsewhere.
-        if job.state != JobState::Uploading || job.files.is_empty() || job.retry_at > now() {
-            continue;
-        }
-        if let Err(e) = upload(app, &job).await {
-            failed(app, &job, &e)?;
+    let mut done = BTreeSet::new();
+    while let Some(job) = next_upload(app, &done)? {
+        match upload(app, &job).await {
+            Ok(true) => {
+                done.insert(job.id);
+            }
+            // It goes on once the smaller one is through.
+            Ok(false) => {}
+            Err(e) => {
+                done.insert(job.id);
+                failed(app, &job, &e)?;
+            }
         }
     }
     Ok(())
+}
+
+/// The bytes of a download that are not in Drive yet.
+fn left_to_upload(job: &Job) -> u64 {
+    let left = job.files.iter();
+    left.filter(|file| file.state == FileState::Wanted)
+        .map(|file| file.size)
+        .sum()
+}
+
+/// What is uploaded next: the one with the least left to do, so that an episode
+/// never waits for hours behind a whole show.
+fn next_upload(app: &App, done: &BTreeSet<i64>) -> Result<Option<Job>> {
+    let open = app.store.open_jobs()?.into_iter();
+    // Without files it has no library any more, and is given up elsewhere.
+    let ready = open.filter(|job| {
+        job.state == JobState::Uploading
+            && !job.files.is_empty()
+            && job.retry_at <= now()
+            && !done.contains(&job.id)
+    });
+    Ok(ready.min_by_key(|job| (left_to_upload(job), job.id)))
+}
+
+/// Whether another download is to go up before the rest of this one.
+fn makes_way(app: &App, id: i64) -> Result<bool> {
+    let Some(own) = app.store.job(id)? else {
+        return Ok(false);
+    };
+    let left = left_to_upload(&own);
+    let next = next_upload(app, &BTreeSet::from([id]))?;
+    Ok(left > 0 && next.is_some_and(|other| left_to_upload(&other) < left / 2))
 }
 
 /// Move every open job on as far as it goes, but for the uploads.
@@ -285,11 +318,13 @@ async fn check(app: &App, job: &Job, status: Option<&TorrentStatus>) -> Result<(
     Ok(())
 }
 
-async fn upload(app: &App, job: &Job) -> Result<()> {
+/// Put a download into Drive. Tells whether it is through: it stops between two
+/// files when a much smaller one is ready.
+async fn upload(app: &App, job: &Job) -> Result<bool> {
     let links = links(app, job).await?;
     if fetch_linked(app, job, &links).await? {
         // It comes back here with them.
-        return Ok(());
+        return Ok(true);
     }
     let mut filed = Vec::new();
     let mut left_out = Vec::new();
@@ -320,6 +355,10 @@ async fn upload(app: &App, job: &Job) -> Result<()> {
                 if !file.companion || openings::is_asked_for(file) {
                     filed.push((series.clone(), file.item.clone()));
                 }
+                if makes_way(app, job.id)? {
+                    announce(app, job, &filed);
+                    return Ok(false);
+                }
             }
             Err(e) if e.is::<Conflict>() || e.is::<Unusable>() => {
                 app.store.file_held(job.id, file.index, &format!("{e:#}"))?;
@@ -348,7 +387,7 @@ async fn upload(app: &App, job: &Job) -> Result<()> {
     let job = app.store.job(job.id)?.context("the job is gone")?;
     if job.state != JobState::Uploading {
         // Cancelled, or asked for more, while the last file went up.
-        return Ok(());
+        return Ok(true);
     }
     if job.files.iter().any(|file| file.state == FileState::Held) {
         app.store
@@ -357,7 +396,7 @@ async fn upload(app: &App, job: &Job) -> Result<()> {
         app.store
             .step_job(job.id, job.state, JobState::Seeding, now())?;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// What the chapters of an episode link to, by its place in the torrent.

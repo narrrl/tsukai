@@ -137,7 +137,9 @@ pub fn place(rule: &Rule, series: &str, item: &Item, release_name: &str) -> Opti
         None => original,
     };
     let shelf = season.map_or(Shelf::Series, Shelf::Season);
-    if reads_as(rule.kind, season, &name) == Some(item.clone()) {
+    // The reader would show `Volume 01` as a chapter.
+    let misread = matches!(item, Item::Volume(_)) && chapters::chapter_number(&name).is_some();
+    if !misread && reads_as(rule.kind, season, &name) == Some(item.clone()) {
         return Some(Place { shelf, name });
     }
     let group = rule
@@ -203,9 +205,13 @@ pub fn reads_as(kind: Kind, folder_season: Option<u32>, name: &str) -> Option<It
             if !chapters::is_book_file(name) {
                 return None;
             }
+            let volume = || chapters::volume_number(name).map(Item::Volume);
+            if chapters::is_volume(name) {
+                return volume();
+            }
             chapters::chapter_number(name)
                 .map(Item::Chapter)
-                .or_else(|| chapters::volume_number(name).map(Item::Volume))
+                .or_else(volume)
         }
         Kind::Other => Some(Item::File(name.to_owned())),
     }
@@ -460,5 +466,26 @@ mod tests {
         }
         assert_eq!(season_of("Extras"), None);
         assert_eq!(season_of(&season_folder(3)), Some(3));
+    }
+
+    #[test]
+    fn a_volume_written_out_is_no_chapter() {
+        let read = |name: &str| reads_as(Kind::Manga, None, name);
+        for name in ["Harbor - Volume 01.cbz", "Harbor Vol. 1 (2026) (Oak).cbz"] {
+            assert_eq!(read(name), Some(Item::Volume(1)), "{name}");
+        }
+        assert_eq!(
+            read("Harbor Volume 01 Chapter 3.cbz"),
+            Some(Item::Chapter("3".into()))
+        );
+        assert_eq!(read("Harbor v01 012.cbz"), Some(Item::Chapter("12".into())));
+        // Filed under a name the reader takes for the same.
+        let rule = Rule {
+            kind: Kind::Manga,
+            ..Rule::default()
+        };
+        let place = place(&rule, "Harbor", &Item::Volume(1), "Harbor - Volume 01.cbz").unwrap();
+        assert_eq!(place.name, "Harbor v01.cbz");
+        assert_eq!(chapters::chapter_number(&place.name), None);
     }
 }

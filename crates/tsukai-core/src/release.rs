@@ -60,6 +60,18 @@ impl Item {
             _ => None,
         }
     }
+
+    /// The whole number of a chapter: 12 for `12.5`.
+    pub fn chapter(&self) -> Option<u32> {
+        match self {
+            Self::Chapter(number) => number
+                .split(|c: char| !c.is_ascii_digit())
+                .next()?
+                .parse()
+                .ok(),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for Item {
@@ -279,7 +291,7 @@ impl Release {
     }
 
     fn anime(title: &str) -> Self {
-        let title = &mend_brackets(title);
+        let title = &mend_number(&mend_brackets(title));
         let group = LEADING_GROUP
             .captures(title)
             .or_else(|| {
@@ -557,6 +569,45 @@ fn height(title: &str) -> Option<u32> {
             (.., lines) => lines.filter(|lines| [480, 576, 720, 1080, 2160].contains(lines)),
         }
     })
+}
+
+/// `第02話`.
+static COUNTED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\s*第\s?(\d{1,4})\s?[話话集]").unwrap());
+/// `Harbor_01_(1080p)`: a number with a zero before it, last of all words.
+static PADDED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(.*[^\s_-])[\s_]+(0\d{1,2}(?:v\d)?)([\s_]*[(\[].*|\.\w{2,4})$").unwrap()
+});
+/// `Harbor_12_(1080p)_[36C868C3].mkv`: a file with its checksum is one episode.
+static CHECKED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(.*[^\s_-])[\s_]+(\d{2}(?:v\d)?)([\s_]*[(\[].*[(\[][0-9A-Fa-f]{8}[)\]]\.\w{2,4})$",
+    )
+    .unwrap()
+});
+/// What a number belongs to that is no episode.
+static NO_EPISODE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:^|[^a-z])(?:seasons?|parts?|cours?|vol(?:ume)?s?|movies?|films?|ovas?|oads?|sp|specials?|disc|nc(?:op|ed)|op|ed)$")
+        .unwrap()
+});
+
+/// Set an episode number apart that nothing but its place gives away. A show
+/// may end in a number, as `Area 88`, so only one that cannot be part of a name
+/// counts.
+fn mend_number(title: &str) -> String {
+    if naming::parse(title).episode.is_some() {
+        return title.to_owned();
+    }
+    if COUNTED.is_match(title) {
+        return COUNTED.replace(title, " - $1 ").trim_end().to_owned();
+    }
+    let found = PADDED.captures(title).or_else(|| CHECKED.captures(title));
+    match found {
+        Some(found) if !NO_EPISODE.is_match(&found[1]) => {
+            format!("{} - {}{}", &found[1], &found[2], &found[3])
+        }
+        _ => title.to_owned(),
+    }
 }
 
 /// Close what was opened and open what was closed: `[AAC] BD][x265]`.
@@ -1166,5 +1217,42 @@ mod tests {
             let release = Release::parse(title, Kind::Anime);
             assert_eq!(stated_seasons(title, &release), seasons, "{title}");
         }
+    }
+
+    #[test]
+    fn a_number_is_found_where_only_its_place_tells() {
+        let read = |title: &str| {
+            let release = Release::parse(title, Kind::Anime);
+            (release.aliases[0].title.clone(), release.aliases[0].episode)
+        };
+        for (title, name, number) in [
+            (
+                "[Oak]_Harbor_01_(1920x1080_Blu-ray_FLAC)_[36C868C3].mkv",
+                "Harbor",
+                Some(1),
+            ),
+            (
+                "[Oak]_Harbor_12_(1920x1080_Blu-ray_FLAC)_[36C868C3].mkv",
+                "Harbor",
+                Some(12),
+            ),
+            ("[Oak] Harbor 01 (1080p) [36C868C3].mkv", "Harbor", Some(1)),
+            ("[Oak] Harbor 02v2 [1080p]", "Harbor", Some(2)),
+            ("[Elm] Harbor 第02話 [1080p]", "Harbor", Some(2)),
+            // A number that may belong to the name is left alone.
+            ("[Oak] Area 88 [1080p]", "Area 88", None),
+            (
+                "[Oak] Harbor Psycho 100 (BD 1080p)",
+                "Harbor Psycho 100",
+                None,
+            ),
+            ("[Oak] Harbor Movie 01 [1080p]", "Harbor Movie 01", None),
+        ] {
+            assert_eq!(read(title), (name.to_owned(), number), "{title}");
+        }
+        assert_eq!(
+            Release::parse("[Oak] Harbor Season 01 [1080p]", Kind::Anime).aliases[0].episode,
+            None
+        );
     }
 }

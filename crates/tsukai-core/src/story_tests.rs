@@ -857,3 +857,32 @@ fn an_episode_counted_from_a_later_season_is_found() {
     assert_eq!(called("Harbor", None, 26), None);
     assert_eq!(called("Lanterns", None, 1), None);
 }
+
+#[test]
+fn another_show_in_a_folder_below_is_no_second_copy() {
+    let entries = linked(
+        vec![entry(1, "TV", &["Harbor", "Minato"], 12, 2020)],
+        vec![],
+    );
+    let own = run("Harbor", "[Oak] Harbor - {} [1080p].mkv", 1..=12);
+    let mut files = own.clone();
+    files.extend(run(
+        "Lanterns",
+        "[Elm] Paper Lanterns - {} [1080p].mkv",
+        1..=3,
+    ));
+    let story = one(&entries, &[shelf(1, "Harbor", Some(1), &borrowed(&files))]);
+    assert!(story.twice.is_empty(), "{:?}", story.twice);
+    assert_eq!((story.parts[0].held.len(), story.lost.len()), (12, 3));
+
+    // Its other name is no stranger, and neither is a file beside the first.
+    for (folder, name) in [
+        ("Elm", "[Elm] Minato - {} [720p].mkv"),
+        ("Harbor", "[Elm] Hrbr - {} [720p].mkv"),
+    ] {
+        let mut files = own.clone();
+        files.extend(run(folder, name, 1..=3));
+        let story = one(&entries, &[shelf(1, "Harbor", Some(1), &borrowed(&files))]);
+        assert_eq!((story.twice.len(), story.lost.len()), (3, 0), "{name}");
+    }
+}

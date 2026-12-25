@@ -62,6 +62,9 @@ pub struct Rule {
     pub offset: Option<u32>,
     /// Nothing before this episode or chapter is taken.
     pub from: Option<u32>,
+    /// What is taken although it is before that: numbers the library lacked
+    /// when somebody asked for them.
+    pub also: BTreeSet<u32>,
     pub unit: Unit,
     pub volumes: VolumePolicy,
     /// Words in the title of a pack holding many series, such as a weekly
@@ -100,6 +103,7 @@ impl Default for Rule {
             flat: false,
             offset: None,
             from: None,
+            also: BTreeSet::new(),
             unit: Unit::Chapters,
             volumes: VolumePolicy::Ask,
             packs: Vec::new(),
@@ -112,6 +116,8 @@ impl Default for Rule {
         }
     }
 }
+
+const EARLY: &str = "before the first one wanted";
 
 /// What a title promises, before its files are known.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,6 +187,14 @@ impl Rule {
         if release.unreadable {
             return Match::No("pages in a format the reader cannot open");
         }
+        if !pack
+            && !release.batch
+            && self.kind == Kind::Manga
+            && layout::reads_as(self.kind, None, &format!("{title}.cbz"))
+                .is_some_and(|item| self.is_early(&item))
+        {
+            return Match::No(EARLY);
+        }
         if pack || release.batch || self.kind == Kind::Manga {
             return Match::Look;
         }
@@ -229,10 +243,25 @@ impl Rule {
         let Some(number) = self.numbers.settle(number) else {
             return Match::No("a number this season does not have");
         };
-        if self.from.is_some_and(|from| number < from) {
-            return Match::No("before the first one wanted");
+        let item = Item::Episode { season, number };
+        match self.is_early(&item) {
+            true => Match::No(EARLY),
+            false => Match::One(item),
         }
-        Match::One(Item::Episode { season, number })
+    }
+
+    /// Whether something comes before the first one wanted.
+    fn is_early(&self, item: &Item) -> bool {
+        let number = match item {
+            Item::Episode { number, .. } => Some(*number),
+            Item::Chapter(_) => item.chapter(),
+            Item::Volume(number) if self.unit == Unit::Volumes => Some(*number),
+            Item::Volume(_) | Item::Film | Item::Extra(_) | Item::File(_) => None,
+        };
+        matches!(
+            (self.from, number),
+            (Some(from), Some(number)) if number < from && !self.also.contains(&number)
+        )
     }
 
     /// The number a title states for this follow's season, right or wrong.
@@ -287,21 +316,7 @@ impl Rule {
             // An errand decides about those, not a follow.
             Kind::Other => return None,
         };
-        let number = match &item {
-            Item::Episode { number, .. } => Some(*number),
-            Item::Chapter(number) => number
-                .split(|c: char| !c.is_ascii_digit())
-                .next()
-                .and_then(|whole| whole.parse().ok()),
-            Item::Volume(number) if self.unit == Unit::Volumes => Some(*number),
-            Item::Volume(_) | Item::Film | Item::Extra(_) | Item::File(_) => None,
-        };
-        if let (Some(from), Some(number)) = (self.from, number)
-            && number < from
-        {
-            return None;
-        }
-        Some(item)
+        (!self.is_early(&item)).then_some(item)
     }
 
     fn episode(&self, path: &str, name: &str, title: &str, placed: Option<u32>) -> Option<Item> {
@@ -380,14 +395,7 @@ impl Rule {
         if Release::parse(name, Kind::Manga).unreadable {
             return None;
         }
-        match (
-            chapters::chapter_number(name),
-            chapters::volume_number(name),
-        ) {
-            (Some(chapter), _) => Some(Item::Chapter(chapter)),
-            (None, Some(volume)) => Some(Item::Volume(volume)),
-            (None, None) => None,
-        }
+        layout::reads_as(Kind::Manga, None, name)
     }
 }
 
@@ -580,5 +588,32 @@ mod tests {
         let rule: Rule = serde_json::from_str(r#"{"titles":["Glass Harbor"]}"#).unwrap();
         assert!(rule.corrections);
         assert_eq!(rule.volumes, VolumePolicy::Ask);
+    }
+
+    #[test]
+    fn what_was_missing_is_taken_and_nothing_else_before_the_first() {
+        let rule = Rule {
+            from: Some(13),
+            also: BTreeSet::from([4]),
+            ..anime()
+        };
+        let judge = |number| rule.judge(&format!("[Half-Moon] Kami no Akari - S03E{number:02}"));
+        assert_eq!(judge(4), Match::One(episode(3, 4)));
+        assert_eq!(judge(13), Match::One(episode(3, 13)));
+        assert!(matches!(judge(5), Match::No(_)));
+        let within = |number| {
+            let name = format!("[Half-Moon] Kami no Akari - S03E{number:02}.mkv");
+            rule.identify(&name, "[Half-Moon] Kami no Akari - S03 [Batch]")
+        };
+        assert_eq!(within(4), Some(episode(3, 4)));
+        assert_eq!(within(5), None);
+
+        let manga = Rule {
+            from: Some(20),
+            ..manga()
+        };
+        let title = |number| format!("Glass Harbor {number:03} (2026) (Digital) (Oak)");
+        assert!(matches!(manga.judge(&title(19)), Match::No(_)));
+        assert_eq!(manga.judge(&title(20)), Match::Look);
     }
 }

@@ -3,7 +3,7 @@
   import { bytes, edition, item, onDay, ranges, wanted, when } from '../lib/format'
   import { go } from '../lib/route.svelte'
   import { live, Task } from '../lib/task.svelte'
-  import type { Change, Collection, Follow, Found, Job, LibraryFile, Preset, Rule, Series, Tile, Waiting } from '../lib/types'
+  import type { Change, Collection, Follow, Found, Gap, Job, LibraryFile, Preset, Rule, Series, Tile, Waiting } from '../lib/types'
   import Episodes from '../parts/Episodes.svelte'
   import Folder from './Folder.svelte'
   import Ghosts from '../parts/Ghosts.svelte'
@@ -13,11 +13,12 @@
   import Say from '../parts/Say.svelte'
   import Films from '../parts/Films.svelte'
   import Offers from '../parts/Offers.svelte'
+  import Openings from '../parts/Openings.svelte'
   import Story from '../parts/Story.svelte'
 
   let { id }: { id: number } = $props()
 
-  interface Page { series: Series; files: LibraryFile[]; follows: Follow[]; jobs: Job[]; missing: string[]; cover: boolean }
+  interface Page { series: Series; files: LibraryFile[]; follows: Follow[]; jobs: Job[]; missing: string[]; openings: Gap[]; cover: boolean }
   let page = $state<Page>()
   const load = async () => {
     page = await get<Page>(`/series/${id}`)
@@ -215,6 +216,7 @@
     </section>
   {/if}
 
+  {#if page.openings.length}<Openings series={id} gaps={page.openings} group={follows[0]?.rule.group ?? usual} changed={load} />{/if}
   {#if films}<section class="card"><Films {films} changed={async () => go('/collection')} /></section>{/if}
   {#if story}
     <h2>Episodes</h2>

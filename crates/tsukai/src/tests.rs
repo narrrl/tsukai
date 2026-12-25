@@ -564,6 +564,149 @@ async fn an_opening_that_episodes_link_to_comes_along() {
     }
 }
 
+/// Put a file into the library by hand, folders and all.
+async fn by_hand(case: &Case, path: &str, body: &[u8]) {
+    use tsukai_drive::Drive as _;
+    let mut at = FakeDrive::ROOT.to_owned();
+    let (folders, name) = path.rsplit_once('/').unwrap();
+    for folder in folders.split('/') {
+        let there = case.drive.children(&at).await.unwrap();
+        at = match there.into_iter().find(|entry| entry.name == folder) {
+            Some(entry) => entry.uid,
+            None => case.drive.create_folder(&at, folder).await.unwrap(),
+        };
+    }
+    let from = case.dir.path().join("by-hand");
+    std::fs::write(&from, body).unwrap();
+    case.drive.upload(&at, name, &from).await.unwrap();
+}
+
+/// Episodes that came before Tsukai lack an opening. One lies in another
+/// folder, the other has to be downloaded, and a third fits nothing.
+#[tokio::test]
+async fn openings_the_library_lacks_are_found_moved_and_fetched() {
+    for step in ["entry", "children", "upload", "none"] {
+        let mut case = Case::new(Kind::Anime);
+        by_hand(
+            &case,
+            "Harbor/Season 01/Harbor - S01E01.mkv",
+            &matroska(1, &[7]),
+        )
+        .await;
+        by_hand(
+            &case,
+            "Harbor/Season 01/Harbor - S01E02.mkv",
+            &matroska(2, &[7, 8]),
+        )
+        .await;
+        by_hand(
+            &case,
+            "Harbor/Season 01/Harbor - S01E03.mkv",
+            &matroska(3, &[]),
+        )
+        .await;
+        by_hand(&case, "Harbor/Extras/Harbor - OP.mkv", &matroska(7, &[])).await;
+        crate::upkeep::scan_all(&case.app).await.unwrap();
+        assert!(crate::openings::gaps(&case.app).unwrap().is_empty());
+        assert_eq!(case.app.store.unread_heads().unwrap().len(), 4);
+        // What could not be read is read in the next round.
+        case.drive.fail_next("read");
+        crate::openings::read(&case.app).await.unwrap();
+        assert_eq!(case.app.store.unread_heads().unwrap().len(), 1);
+        crate::openings::read(&case.app).await.unwrap();
+        assert!(case.app.store.unread_heads().unwrap().is_empty());
+
+        let gaps = crate::openings::gaps(&case.app).unwrap();
+        assert_eq!(gaps.len(), 1);
+        let gap = &gaps[0];
+        assert_eq!(
+            (gap.folder.as_str(), gap.episodes, gap.gone),
+            ("Season 01", 2, 1)
+        );
+        assert_eq!(gap.near.len(), 1);
+        let series = case.app.store.series(gap.series).unwrap().unwrap();
+        assert_eq!(crate::openings::bring(&case.app, &series).await.unwrap(), 1);
+        assert_eq!(crate::openings::bring(&case.app, &series).await.unwrap(), 0);
+        let gaps = crate::openings::gaps(&case.app).unwrap();
+        assert_eq!(
+            (gaps[0].episodes, gaps[0].gone, gaps[0].near.len()),
+            (1, 1, 0)
+        );
+
+        case.engine
+            .release(1, "[Oak] Harbor", &[("[Oak] Harbor - 01.mkv", b"video")]);
+        let whole = format!("https://example.org/{}.torrent", "01".repeat(20));
+        let refused = crate::openings::fetch(&case.app, &series, &whole, "").await;
+        assert!(refused.is_err());
+        let (ending, other) = (matroska(8, &[]), matroska(9, &[]));
+        case.engine.release(
+            2,
+            "[Oak] Harbor (Batch)",
+            &[
+                ("[Oak] Harbor - 01.mkv", b"video"),
+                ("Extras/[Oak] Harbor - ED.mkv", &ending),
+                ("Extras/[Oak] Harbor - ED2.mkv", &other),
+            ],
+        );
+        let batch = format!("https://example.org/{}.torrent", "02".repeat(20));
+        let count = crate::openings::fetch(&case.app, &series, &batch, "").await;
+        assert_eq!(count.unwrap(), 2);
+        both_loops(&case.app).await.unwrap();
+        both_loops(&case.app).await.unwrap();
+        case.drive.fail_next(step);
+        both_loops(&case.app).await.unwrap();
+        case.restart();
+        for _ in 0..2 {
+            for job in case.app.store.open_jobs().unwrap() {
+                case.app.store.set_job(job.id, job.state, now()).unwrap();
+            }
+            case.run().await;
+        }
+        assert_eq!(
+            case.videos(),
+            [
+                "Harbor/Season 01/Harbor - OP.mkv",
+                "Harbor/Season 01/Harbor - S01E01.mkv",
+                "Harbor/Season 01/Harbor - S01E02.mkv",
+                "Harbor/Season 01/Harbor - S01E03.mkv",
+                "Harbor/Season 01/[Oak] Harbor - ED.mkv",
+            ],
+            "{step}"
+        );
+        assert_eq!(case.states(), [JobState::Cleaned], "{step}");
+        crate::upkeep::scan_all(&case.app).await.unwrap();
+        crate::openings::read(&case.app).await.unwrap();
+        assert!(crate::openings::gaps(&case.app).unwrap().is_empty());
+        assert_eq!(case.app.store.library(series.id).unwrap().len(), 3);
+    }
+}
+
+/// An opening two folders need stays where it is used, and is not moved to and
+/// fro between them.
+#[tokio::test]
+async fn an_opening_in_use_is_not_moved_away() {
+    let case = Case::new(Kind::Anime);
+    by_hand(
+        &case,
+        "Harbor/Season 01/Harbor - S01E01.mkv",
+        &matroska(1, &[7]),
+    )
+    .await;
+    by_hand(&case, "Harbor/Season 01/Harbor - OP.mkv", &matroska(7, &[])).await;
+    by_hand(
+        &case,
+        "Harbor/Season 02/Harbor - S02E01.mkv",
+        &matroska(2, &[7]),
+    )
+    .await;
+    crate::upkeep::scan_all(&case.app).await.unwrap();
+    crate::openings::read(&case.app).await.unwrap();
+    let gaps = crate::openings::gaps(&case.app).unwrap();
+    assert_eq!(gaps.len(), 1);
+    assert_eq!((gaps[0].folder.as_str(), gaps[0].gone), ("Season 02", 1));
+    assert!(gaps[0].near.is_empty());
+}
+
 /// Without a link, an opening stays where it is.
 #[tokio::test]
 async fn an_opening_nothing_links_to_is_left_out() {

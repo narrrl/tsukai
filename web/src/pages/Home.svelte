@@ -61,6 +61,9 @@
       : [],
   )
 
+  /** Series with episodes that are played with something left out. */
+  const silent = $derived([...new Map((home?.openings ?? []).map((gap) => [gap.series, gap.title]))])
+
   const poll = new Task()
 
   const troubles = $derived.by(() => {
@@ -86,6 +89,7 @@
           read ? `feeds read ${when(read)}` : home.sources ? 'feeds not read yet' : '',
           home.free_bytes != null && `${bytes(home.free_bytes)} free`,
           `${home.followed} followed`,
+          home.unread > 0 && `${home.unread} videos left to check for missing openings`,
         ].filter(Boolean).join(', ')
       : '',
   )
@@ -114,6 +118,12 @@
   {#each home.looked_back as one (one.series)}
     <p class="card row spread"><span><strong>{one.title}</strong>: the look back found {one.count} {one.count === 1 ? 'release' : 'releases'}{one.bytes ? `, ${bytes(one.bytes)}` : ''}</span><a class="button main" href="/series/{one.series}">Choose</a></p>
   {/each}
+  {#if silent.length}
+    <section class="card">
+      <p>Episodes of {silent.length === 1 ? 'one series' : `${silent.length} series`} lack an opening or ending they are played with:</p>
+      <p class="row">{#each silent as [id, title] (id)}<a class="button" href="/series/{id}">{title}</a>{/each}</p>
+    </section>
+  {/if}
   {#each troubles as trouble (trouble)}<p class="card warn">{trouble}</p>{/each}
 
   {#if steps.some(([done]) => !done)}

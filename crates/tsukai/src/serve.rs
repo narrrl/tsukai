@@ -14,7 +14,7 @@ use crate::app::App;
 use crate::config::Config;
 use crate::mail::{self, Mailer};
 use crate::numbering::AniZip;
-use crate::{backup, collection, errands, pipeline, upkeep, watch, web};
+use crate::{backup, collection, errands, openings, pipeline, upkeep, watch, web};
 
 pub fn account(config: &Config) -> Result<Account> {
     let data = &config.paths.data;
@@ -75,6 +75,10 @@ pub async fn run(config: Config, embedded_engine: bool) -> Result<()> {
         upkeep::watch_late(&app).await
     }));
     tasks.spawn(scans(app.clone()));
+    // Apart from the scans, which would wait an hour for the first round.
+    tasks.spawn(every(300, app.clone(), |app| async move {
+        openings::read(&app).await
+    }));
     tasks.spawn(every(3600, app.clone(), |app| async move {
         let today = chrono::Utc::now().date_naive();
         let own = app.clone();

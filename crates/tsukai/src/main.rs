@@ -10,6 +10,7 @@ mod errands;
 mod explore;
 mod mail;
 mod numbering;
+mod openings;
 mod pipeline;
 mod propose;
 mod serve;

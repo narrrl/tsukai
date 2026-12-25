@@ -187,10 +187,10 @@ pub fn reads_as(kind: Kind, folder_season: Option<u32>, name: &str) -> Option<It
             if !naming::is_video_file(name) {
                 return None;
             }
-            let parsed = naming::parse(name);
-            if parsed.is_credits() {
+            if is_credits(name) {
                 return None;
             }
+            let parsed = naming::parse(name);
             Some(match parsed.episode {
                 Some(number) => Item::Episode {
                     season: parsed.season.or(folder_season).unwrap_or(1),
@@ -209,6 +209,50 @@ pub fn reads_as(kind: Kind, folder_season: Option<u32>, name: &str) -> Option<It
         }
         Kind::Other => Some(Item::File(name.to_owned())),
     }
+}
+
+/// `NCOP`, `NCED2`, wherever it stands in a name.
+static CREDITLESS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:^|[^a-z0-9])(?:nc[ ._-]?(?:op|ed)|creditless)\s?\d*[a-z]?(?:v\d)?(?:[^a-z0-9]|$)",
+    )
+    .unwrap()
+});
+/// `OP`, `ED 02`, `Ending 1a`, when that is all a name says at its end.
+static CREDITS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(?:op|ed|opening|ending)\s?(\d{0,2})[a-z]?(?:v\d)?$").unwrap()
+});
+
+/// Whether a video is an opening or an ending on its own, rather than something
+/// to watch. Episodes may play theirs from such a file; see [`crate::matroska`].
+pub fn is_credits(name: &str) -> bool {
+    if !naming::is_video_file(name) {
+        return false;
+    }
+    let parsed = naming::parse(name);
+    if parsed.is_credits() || CREDITLESS.is_match(name) {
+        return true;
+    }
+    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    let mut deep = 0u32;
+    let mut plain = String::new();
+    for c in stem.chars() {
+        match c {
+            '[' | '(' => deep += 1,
+            ']' | ')' => deep = deep.saturating_sub(1),
+            '_' if deep == 0 => plain.push(' '),
+            _ if deep == 0 => plain.push(c),
+            _ => {}
+        }
+    }
+    let last = plain.trim().trim_end_matches(['-', ' ']);
+    let last = last.rsplit(" - ").next().unwrap_or(last).trim();
+    CREDITS.captures(last).is_some_and(|found| {
+        // `S01E12 - Ending` is an episode that is called so.
+        parsed
+            .episode
+            .is_none_or(|number| found[1].parse() == Ok(number))
+    })
 }
 
 /// Whether a file in a library is left over from an interrupted copy.
@@ -373,6 +417,32 @@ mod tests {
         let long = clean_name(&format!("{}.mkv", "ü".repeat(400))).unwrap();
         assert_eq!(long.chars().count(), MAX_NAME);
         assert!(long.ends_with(".mkv"));
+    }
+
+    #[test]
+    fn openings_and_endings_are_known_by_their_names() {
+        for name in [
+            "OP.mkv",
+            "ED 02.mkv",
+            "Harbor - OP2.mkv",
+            "(Hi10)_Harbor_-_ED3_(DVD_480p)_(Oak)_(173C8572).mkv",
+            "[Oak] Harbor - Ending 01.mkv",
+            "[Oak] Harbor - NCOP1a [1080p].mkv",
+            "[Oak]Harbor_-_NCED_(BD).mkv",
+        ] {
+            assert!(is_credits(name), "{name}");
+            assert_eq!(reads_as(Kind::Anime, None, name), None, "{name}");
+        }
+        for name in [
+            "Harbor - 01.mkv",
+            "Harbor - S01E12 - Ending.mkv",
+            "Harbor The Ending.mkv",
+            "Edgewater - 02.mkv",
+            "Harbor - OVA.mkv",
+            "OP.ass",
+        ] {
+            assert!(!is_credits(name), "{name}");
+        }
     }
 
     #[test]

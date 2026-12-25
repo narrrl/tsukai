@@ -29,7 +29,7 @@ use super::explore::Saved;
 use super::{Failure, Web, errands};
 use crate::anilist::Found;
 use crate::app::{free_space, now};
-use crate::collection::{self, Choice, Collection, Home, Step};
+use crate::collection::{self, Choice, Collection, Coming, Home, Step};
 use crate::config::{Settings, Source};
 use crate::discover::{self, FoundSource, Latest, Offer, Review};
 use crate::propose::{self, Change, Group};
@@ -847,6 +847,11 @@ struct LookedFile {
     size: u64,
     /// The folder it goes to, when that is not the one of the series.
     folder: Option<String>,
+    /// Whether it is in that folder already.
+    here: bool,
+    /// The AniList entry it is of, when that is of another show. Then nobody
+    /// has to say which season it is.
+    of: Option<u64>,
     #[serde(flatten)]
     entry: pack::Entry,
 }
@@ -901,55 +906,52 @@ async fn look(State(web): Shared, Json(body): Json<Look>) -> Answer<Looked> {
     let series = body.goal.series(&web)?;
     let info = web.app.engine.inspect(&body.source).await?;
     let title = body.title.unwrap_or_else(|| info.name.clone());
-    let pack = match series.kind {
+    let mut pack = match series.kind {
         Kind::Other => whole(errands::listed(&web, &series, &info)?),
         _ => read_pack(&web, &series, &title, &info.files).await?,
     };
-    let find = |index: usize| info.files.iter().find(|file| file.index == index);
-    let items: Vec<(usize, Item)> = pack
+    let of = collection::tell_apart(&web.app, &series, &mut pack, &info.files).await?;
+    let items: Vec<Wanted> = pack
         .entries
         .iter()
-        .filter_map(|entry| Some((entry.index, entry.item.clone()?)))
+        .filter_map(|entry| {
+            Some(Wanted {
+                index: entry.index,
+                item: entry.item.clone()?,
+                of: of.get(&entry.index).copied(),
+            })
+        })
         .collect();
     let homes = homes(&web, &series, &info, &items).await?;
-    let mut owned: Vec<Item> = web.app.store.library(series.id)?.into_keys().collect();
-    let mut folders: HashMap<usize, String> = HashMap::new();
-    for (index, item) in &items {
-        let Some(home) = homes.get(index) else {
+    let mut files = Vec::new();
+    for entry in pack.entries {
+        let Some(file) = info.files.iter().find(|file| file.index == entry.index) else {
             continue;
         };
-        match &home.into {
-            Into::Series(id) if *id == series.id => {}
-            Into::Series(id) => {
-                let there = web.app.store.series(*id)?;
-                folders.extend(there.map(|there| (*index, there.title)));
-                if web.app.store.library(*id)?.contains_key(&home.item) && !owned.contains(item) {
-                    owned.push(item.clone());
-                }
-            }
-            Into::New { title, .. } => {
-                folders.insert(*index, title.clone());
-            }
-        }
+        let home = homes.get(&entry.index);
+        let (folder, here) = match home.map(|home| (&home.into, &home.item)) {
+            Some((Into::Series(id), item)) if *id != series.id => (
+                web.app.store.series(*id)?.map(|there| there.title),
+                web.app.store.library(*id)?.contains_key(item),
+            ),
+            Some((Into::New { title, .. }, _)) => (Some(title.clone()), false),
+            _ => (None, false),
+        };
+        files.push(LookedFile {
+            path: file.path.clone(),
+            size: file.size,
+            folder,
+            here,
+            of: of.get(&entry.index).copied(),
+            entry,
+        });
     }
     Ok(Json(Looked {
         title,
         info_hash: info.info_hash,
-        files: pack
-            .entries
-            .into_iter()
-            .filter_map(|entry| {
-                let file = find(entry.index)?;
-                Some(LookedFile {
-                    path: file.path.clone(),
-                    size: file.size,
-                    folder: folders.remove(&entry.index),
-                    entry,
-                })
-            })
-            .collect(),
+        files,
         parts: pack.parts,
-        owned,
+        owned: web.app.store.library(series.id)?.into_keys().collect(),
     }))
 }
 
@@ -958,13 +960,18 @@ async fn homes(
     web: &Web,
     series: &Series,
     info: &TorrentInfo,
-    items: &[(usize, Item)],
+    items: &[Wanted],
 ) -> Result<HashMap<usize, Home>, Failure> {
-    let files: Vec<(usize, String, Item)> = items
+    let files: Vec<Coming> = items
         .iter()
-        .filter_map(|(index, item)| {
-            let file = info.files.iter().find(|file| file.index == *index)?;
-            Some((*index, file.name().to_owned(), item.clone()))
+        .filter_map(|chosen| {
+            let file = info.files.iter().find(|file| file.index == chosen.index)?;
+            Some(Coming {
+                index: chosen.index,
+                name: file.name().to_owned(),
+                item: chosen.item.clone(),
+                entry: chosen.of,
+            })
         })
         .collect();
     Ok(collection::homes(&web.app, series, &files).await?)
@@ -976,13 +983,16 @@ struct Take {
     goal: Goal,
     source: String,
     title: String,
-    files: Vec<Taken>,
+    files: Vec<Wanted>,
 }
 
+/// A file of a release, and what it is.
 #[derive(Deserialize)]
-struct Taken {
+struct Wanted {
     index: usize,
     item: Item,
+    /// The AniList entry it is of, when that is of another show.
+    of: Option<u64>,
 }
 
 /// Queue the chosen files and tell which series they are for.
@@ -992,14 +1002,15 @@ async fn take(State(web): Shared, Json(body): Json<Take>) -> Answer<i64> {
         return Err(anyhow::anyhow!("files are added to this folder as they are").into());
     }
     let info = web.app.engine.inspect(&body.source).await?;
-    let mut picks = Vec::new();
-    for taken in &body.files {
+    let mut picks: Vec<Pick> = Vec::new();
+    for (at, taken) in body.files.iter().enumerate() {
         let file = info
             .files
             .iter()
             .find(|file| file.index == taken.index)
             .context("the torrent has no such file")?;
-        if picks.iter().any(|pick: &Pick| pick.item == taken.item) {
+        let mut before = body.files[..at].iter();
+        if before.any(|own| (own.of, &own.item) == (taken.of, &taken.item)) {
             let what = crate::pipeline::spoken(&taken.item);
             return Err(anyhow::anyhow!("two files are chosen as {what}").into());
         }
@@ -1013,11 +1024,7 @@ async fn take(State(web): Shared, Json(body): Json<Take>) -> Answer<i64> {
     if picks.is_empty() {
         return Err(anyhow::anyhow!("choose at least one file").into());
     }
-    let items: Vec<(usize, Item)> = picks
-        .iter()
-        .map(|pick| (pick.index, pick.item.clone()))
-        .collect();
-    let mut homes = homes(&web, &series, &info, &items).await?;
+    let mut homes = homes(&web, &series, &info, &body.files).await?;
     let new = body.goal.new.filter(|_| body.goal.series_id.is_none());
     // Not added when all of it turns out to be of something else.
     let stays = picks.iter().any(|pick| {
@@ -1136,6 +1143,7 @@ async fn grab(State(web): Shared, Json(body): Json<Grab>) -> Answer<usize> {
     let info = web.app.engine.inspect(&body.source).await?;
     let library = web.app.store.library(series.id)?;
     let mut pack = read_pack(&web, &series, &body.title, &info.files).await?;
+    let of = collection::tell_apart(&web.app, &series, &mut pack, &info.files).await?;
     // The offer may have put a wrong number right.
     if let ([entry], Some(_)) = (&mut pack.entries[..], &body.item) {
         entry.item.clone_from(&body.item);
@@ -1144,14 +1152,22 @@ async fn grab(State(web): Shared, Json(body): Json<Grab>) -> Answer<usize> {
         return Err(anyhow::anyhow!("no file in it is an episode, chapter or volume").into());
     }
     let mut picks: Vec<Pick> = Vec::new();
+    let mut items: Vec<Wanted> = Vec::new();
     for entry in pack.entries {
         let Some(item) = entry.item else {
             let name = &pack.parts[entry.part].name;
             return Err(anyhow::anyhow!("which season {name} is has to be said first").into());
         };
-        if library.contains_key(&item) || picks.iter().any(|pick| pick.item == item) {
+        let other = of.get(&entry.index).copied();
+        let twice = |own: &Wanted| (own.of, &own.item) == (other, &item);
+        if (other.is_none() && library.contains_key(&item)) || items.iter().any(twice) {
             continue;
         }
+        items.push(Wanted {
+            index: entry.index,
+            item: item.clone(),
+            of: other,
+        });
         let file = info.files.iter().find(|file| file.index == entry.index);
         picks.push(Pick {
             index: entry.index,
@@ -1162,10 +1178,6 @@ async fn grab(State(web): Shared, Json(body): Json<Grab>) -> Answer<usize> {
             corrects: false,
         });
     }
-    let items: Vec<(usize, Item)> = picks
-        .iter()
-        .map(|pick| (pick.index, pick.item.clone()))
-        .collect();
     let homes = homes(&web, &series, &info, &items).await?;
     for (index, home) in &homes {
         if let Into::Series(id) = home.into

@@ -43,13 +43,18 @@
 
   const two = (number: number) => String(number).padStart(2, '0')
   function read(file: File): string | null {
-    if (looked?.parts[file.part].sort !== 'season') return file.item
+    if (file.of || looked?.parts[file.part].sort !== 'season') return file.item
     const season = seasons[file.part]
     return season == null || file.number == null ? null : `s${two(season)}e${two(file.number)}`
   }
   const owned = (file: File) => {
     const one = read(file)
-    return !!one && !!looked?.owned.includes(one)
+    return file.here || (!file.of && !!one && !!looked?.owned.includes(one))
+  }
+  /** What a file is, and of which show: two shows both have a first episode. */
+  function place(file: File): string | null {
+    const one = read(file)
+    return one && `${file.of ?? ''} ${one}`
   }
   const parts = $derived(
     (looked?.parts ?? []).map((part, at) => ({ ...part, at, files: looked!.files.filter((file) => file.part === at) })),
@@ -61,15 +66,16 @@
   const folders = (files: File[]) => [...new Set(files.map((file) => file.folder).filter((folder) => folder !== null))]
   /** Two files cannot both be one episode. */
   const twice = $derived.by(() => {
-    const items = picked.map(read)
-    return items.find((one, at) => one && items.indexOf(one) !== at)
+    const places = picked.map(place)
+    const again = picked.find((_, at) => places[at] && places.indexOf(places[at]) !== at)
+    return again && read(again)
   })
 
   /** Everything the library lacks, once each. */
   function fresh(files: File[]): number[] {
     const seen = new Set<string | null>()
     return files.filter((file) => {
-      const one = read(file)
+      const one = place(file)
       if (owned(file) || (one && seen.has(one))) return false
       seen.add(one)
       return true
@@ -81,13 +87,13 @@
       const found = await post<Looked>('/look', { ...goal, source, title: release?.title })
       seasons = found.parts.map((part) => part.season)
       looked = found
-      const about = found.files.filter((file) => wanted.includes(read(file) ?? ''))
+      const about = found.files.filter((file) => !file.of && wanted.includes(read(file) ?? ''))
       chosen = fresh(about.length ? about : found.files)
     })
   const take = () =>
     task.run(async () => {
       if (!looked) return
-      const into = await post<number>('/take', { ...goal, source, title: looked.title, files: picked.map((file) => ({ index: file.index, item: read(file) })) })
+      const into = await post<number>('/take', { ...goal, source, title: looked.title, files: picked.map((file) => ({ index: file.index, item: read(file), of: file.of })) })
       looked = undefined
       pasted = file = ''
       await taken(into)
@@ -130,7 +136,7 @@
             {#if folders(part.files).length}<br /><span class="soft small">Goes to {folders(part.files).join(', ')}</span>{/if}
           </span>
         </label>
-        {#if part.sort === 'season'}
+        {#if part.sort === 'season' && !part.files.every((file) => file.of)}
           <label class="season">Season <input type="number" min="0" max="99" value={seasons[part.at] ?? ''} class={{ asked: seasons[part.at] == null }} oninput={(event) => { const { value, valueAsNumber } = event.currentTarget; seasons[part.at] = value === '' ? null : valueAsNumber }} /></label>
         {/if}
       </div>

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { get, picture } from '../lib/api'
+  import { begins, called } from '../lib/names'
   import { go } from '../lib/route.svelte'
   import type { Tile } from '../lib/types'
 
@@ -14,17 +15,18 @@
   $effect(() => dialog.showModal())
 
   const pages: [string, string][] = [['Home', '/'], ['Library', '/library'], ['Seasons and gaps', '/collection'], ['Other', '/other'], ['Follow your library', '/review'], ['Discover', '/discover'], ['Calendar', '/discover?view=calendar'], ['Saved', '/discover?view=saved'], ['Queue', '/queue'], ['Settings', '/settings']]
-  const fold = (text: string) => text.toLowerCase().normalize('NFD').replace(/\p{M}/gu, '')
   const hits = $derived.by(() => {
-    const own = fold(words.trim())
-    const fits = (text: string) => own.split(/\s+/).every((word) => fold(text).includes(word))
-    const first = (text: string) => Number(!fold(text).startsWith(own))
-    const series = own ? tiles.filter((one) => fits(one.title)).sort((a, b) => first(a.title) - first(b.title) || a.title.localeCompare(b.title)).slice(0, 7) : []
+    const own = words.trim()
+    const first = (text: string) => Number(!begins(text, own))
+    const series = own
+      ? tiles.flatMap((one) => { const name = called(one, own); return name ? [{ one, name }] : [] })
+          .sort((a, b) => Number(a.name !== a.one.title) - Number(b.name !== b.one.title) || first(a.name) - first(b.name) || a.one.title.localeCompare(b.one.title)).slice(0, 7)
+      : []
     const kinds = new Set(tiles.map((one) => one.kind))
     return [
-      ...series.map((one) => ({ name: one.title, about: { anime: 'Anime', manga: 'Manga', other: 'Other' }[one.kind], href: `/series/${one.id}`, cover: one.cover ? picture(one.id) : '' })),
-      ...pages.filter(([name]) => fits(name)).slice(0, own ? 3 : 9).map(([name, href]) => ({ name, about: 'Page', href, cover: '' })),
-      ...(own ? (['anime', 'manga'] as const).filter((kind) => !kinds.size || kinds.has(kind)).map((kind) => ({ name: `Look for “${words.trim()}”`, about: `New ${kind}`, href: `/discover?kind=${kind}&query=${encodeURIComponent(words.trim())}`, cover: '' })) : []),
+      ...series.map(({ one, name }) => ({ name: one.title, about: name !== one.title ? name : { anime: 'Anime', manga: 'Manga', other: 'Other' }[one.kind], href: `/series/${one.id}`, cover: one.cover ? picture(one.id) : '' })),
+      ...pages.filter(([title]) => called({ title }, own)).slice(0, own ? 3 : 9).map(([name, href]) => ({ name, about: 'Page', href, cover: '' })),
+      ...(own ? (['anime', 'manga'] as const).filter((kind) => !kinds.size || kinds.has(kind)).map((kind) => ({ name: `Look for “${own}”`, about: `New ${kind}`, href: `/discover?kind=${kind}&query=${encodeURIComponent(own)}`, cover: '' })) : []),
     ]
   })
   $effect(() => {

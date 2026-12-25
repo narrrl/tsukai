@@ -1,6 +1,6 @@
 <script lang="ts">
   import { post } from '../lib/api'
-  import { bytes, item } from '../lib/format'
+  import { bytes, item, plural } from '../lib/format'
   import { Task } from '../lib/task.svelte'
   import type { Looked, NewSeries } from '../lib/types'
   import Say from './Say.svelte'
@@ -99,6 +99,17 @@
       await taken(into)
       return 'In the queue.'
     })
+  /** Episodes that are here, for who has found better ones. */
+  const again = $derived((looked?.files ?? []).filter((file) => looked!.parts[file.part].sort === 'season' && read(file) && owned(file)))
+  const doubled = $derived(again.filter((file) => chosen.includes(file.index)).length)
+  function replace() {
+    const places = new Set(picked.map(place))
+    for (const file of again) {
+      if (places.has(place(file))) continue
+      places.add(place(file))
+      chosen = [...chosen, file.index]
+    }
+  }
   function toggle(files: File[], on: boolean) {
     const own = files.map((file) => file.index)
     chosen = chosen.filter((index) => !own.includes(index))
@@ -155,6 +166,8 @@
       </details>
     </div>
   {:else}<p class="soft">No file here is an episode, chapter or volume.</p>{/each}
+  {#if doubled}<p class="soft">{plural(doubled, 'episode')} of these {doubled === 1 ? 'is' : 'are'} here already. Nothing is overwritten: both stay until you put one in the trash, on the page of the series.</p>
+  {:else if again.length}<p><button class="link" onclick={replace}>Take the {plural(again.length, 'episode')} you have as well</button> <span class="soft small">to replace them with these</span></p>{/if}
   {#if unknown.length}<p class="warn">Which season is {unknown.map((part) => part.name || 'this').join(', and which ')}? Fill in its number, or leave it out.</p>
   {:else if twice}<p class="warn">Two of these files would be {item(twice)}. Check the season numbers.</p>{/if}
   {#if parts.length}

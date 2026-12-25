@@ -209,6 +209,11 @@ async fn scans(app: Arc<App>) -> Result<()> {
             tracing::warn!("{e:#}");
         }
         let minutes = app.settings().map_or(30, |settings| settings.scan_minutes);
-        tokio::time::sleep(Duration::from_secs(u64::from(minutes) * 60)).await;
+        for _ in 0..minutes.max(1) {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            if let Err(e) = upkeep::scan_failed(&app).await {
+                tracing::warn!("{e:#}");
+            }
+        }
     }
 }

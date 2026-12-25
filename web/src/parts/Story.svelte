@@ -103,6 +103,17 @@
     }
     return { entry: 0, text: '' }
   }
+  /** Who the double files are from, with what would go if theirs were kept. A
+      number none of theirs has is left alone, so nothing is lost by it. */
+  const sides = $derived.by(() => {
+    const from = (uid: string) => story.files[uid].group || story.files[uid].folder || 'No group'
+    const all = [...new Set(story.twice.flatMap((files) => files.map(from)))]
+    return all.map((name) => {
+      const met = story.twice.filter((files) => files.some((uid) => from(uid) === name))
+      const rest = met.flatMap((files) => files.filter((uid) => from(uid) !== name))
+      return { name, rest, freed: rest.reduce((sum, uid) => sum + story.files[uid].size, 0) }
+    }).filter((one) => one.rest.length)
+  })
   const about = (file: Listed) => [file.folder, file.group, file.height && `${file.height}p`, bytes(file.size)].filter(Boolean).join(', ')
   const layouts: [Layout | '', string][] = [['', 'Like the others'], ['seasons', 'One folder for the show'], ['entries', 'A folder for each season'], ['as_is', 'Leave as it is']]
 </script>
@@ -137,6 +148,16 @@
         {/if}
       </li>
     {/each}
+    {#if story.twice.length > 1 && sides.length > 1}
+      <li>
+        <p>{story.twice.length} episodes are here more than once. Keep those of one group and tick the others:</p>
+        <div class="row">
+          {#each sides as one (one.name)}
+            <button aria-pressed={ticked.length === one.rest.length && one.rest.every((uid) => ticked.includes(uid))} onclick={() => (ticked = one.rest)}>Keep {one.name} <span class="soft small">{plural(one.rest.length, 'other')}, {bytes(one.freed)}</span></button>
+          {/each}
+        </div>
+      </li>
+    {/if}
     {#each story.twice as files (files[0])}
       {const own = $derived(shared(files))}
       <li>
@@ -155,7 +176,7 @@
       </li>
     {/if}
     {#if ticked.length}
-      <li class="row"><button class="main" disabled={task.busy} onclick={trash}>Move {ticked.length} to Drive’s trash</button><button onclick={() => (ticked = [])}>Clear</button></li>
+      <li class="row"><button class="main" disabled={task.busy} onclick={trash}>Move {plural(ticked.length, 'file')} to Drive’s trash, {bytes(ticked.reduce((sum, uid) => sum + (story.files[uid]?.size ?? 0), 0))}</button><button onclick={() => (ticked = [])}>Clear</button></li>
     {/if}
     {#if story.moves}
       <li>

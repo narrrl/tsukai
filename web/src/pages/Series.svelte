@@ -1,6 +1,6 @@
 <script lang="ts">
   import { get, picture, post, put, remove } from '../lib/api'
-  import { bytes, edition, item, onDay, plural, ranges, wanted, when } from '../lib/format'
+  import { bytes, edition, formats, item, onDay, plural, ranges, wanted, when } from '../lib/format'
   import { go } from '../lib/route.svelte'
   import { live, Task } from '../lib/task.svelte'
   import type { Change, Collection, Follow, Found, Gap, Job, LibraryFile, Preset, Rule, Series, Tile, Waiting } from '../lib/types'
@@ -132,7 +132,15 @@
     await load()
   })
   const search = () => task.run(async () => {
-    found = await get<Found[]>(`/titles?kind=${page!.series.kind}&query=${encodeURIComponent(page!.series.title)}`)
+    const all = await get<Found[]>(`/titles?kind=${page!.series.kind}&query=${encodeURIComponent(page!.series.title)}`)
+    // AniList goes by the name alone, and shorts are often called like a film.
+    const files = new Set(page!.files.map((file) => file.item).filter((one) => one && !one.startsWith('x')))
+    const fits = (one: Found) => {
+      if (page!.series.kind !== 'anime' || !files.size) return true
+      if (files.has('film')) return one.format === 'MOVIE'
+      return one.format !== 'MOVIE' && one.format !== 'MUSIC' && (files.size < 2 || (one.meta.count ?? 2) > 1)
+    }
+    found = [...all.filter(fits), ...all.filter((one) => !fits(one))]
   })
   const choose = (anilist_id: number | null) => task.run(async () => {
     await post(`/series/${id}/match`, { anilist_id })
@@ -148,6 +156,12 @@
   })
   /** The releases are asked for when somebody wants them. */
   let finding = $state(false)
+  /** What there is of a manga, which has no row of episodes to look at. */
+  const stock = $derived.by(() => {
+    if (page?.series.kind !== 'manga') return ''
+    const all = [...new Set(page.files.map((file) => file.item).filter((one) => one !== null))].sort((a, b) => b.charCodeAt(0) - a.charCodeAt(0) || a.localeCompare(b, 'en', { numeric: true }))
+    return ranges(all.filter((one) => /^[vc]\d/.test(one)))
+  })
   let menu = $state<HTMLDetailsElement>()
   const pick = (work: () => void) => () => {
     if (menu) {
@@ -168,7 +182,7 @@
 {:else if page}
   {const { series, follows, jobs, missing } = $derived(page)}
   <div class="head">
-    {#if page.cover}<img src={picture(id)} alt="" />{/if}
+    {#if page.cover}<img src={picture(id, page.series.meta?.anilist_id)} alt="" />{/if}
     <div>
       {#if renaming === undefined}
         <h1>{series.title}</h1>
@@ -183,6 +197,7 @@
       </p>
       {#if series.meta?.description}<p class="about">{series.meta.description}</p>{/if}
       {#if series.meta?.next}<p>Episode {series.meta.next[0]}: {onDay(series.meta.next[1])}</p>{/if}
+      {#if stock}<p>You have {stock}</p>{/if}
       {#if missing.length && !story}<p class="warn">Missing: {ranges(missing)}</p>{/if}
       <div class="row actions">
         {#if !follows.length}<button class="main" disabled={task.busy} onclick={async () => { await propose(); show('following') }}>{task.busy ? 'Working…' : 'Follow'}</button>
@@ -213,7 +228,7 @@
       <h2>Which one is it?</h2>
       <ul class="list">
         {#each found as one (one.meta.anilist_id)}
-          <li class="row spread"><span>{one.title} <span class="soft small">{one.meta.year ?? ''} {one.format ?? ''}</span></span><button onclick={() => choose(one.meta.anilist_id)}>This one</button></li>
+          <li class="row spread"><span>{one.title} <span class="soft small">{[one.format && (formats[one.format] ?? one.format), one.meta.year, (one.meta.count ?? 0) > 1 && plural(one.meta.count!, page.series.kind === 'manga' ? 'chapter' : 'episode')].filter(Boolean).join(', ')}</span></span><button onclick={() => choose(one.meta.anilist_id)}>This one</button></li>
         {/each}
       </ul>
       <div class="row"><button onclick={() => choose(null)}>None of these</button><button onclick={() => (found = undefined)}>Close</button></div>

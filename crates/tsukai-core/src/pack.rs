@@ -71,6 +71,10 @@ static ASIDE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:^|[^a-z0-9])(?:ova|oav|oad|sp|specials?)\s?\d{0,2}$").unwrap()
 });
 
+/// One of the films of a show, which are counted: `Harbor Movie 2 - The Pier`.
+static COUNTED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)[^a-z0-9](?:movie|film|gekij[oō]u?-?ban)$").unwrap());
+
 /// What a disc holds beside its film: `Harbor the Movie (BD Menu)`.
 static BONUS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:^|[^a-z0-9])(?:menus?|trailers?|teasers?|previews?|pv|cm|interviews?|making[ ._-]of)\s?\d{0,2}(?:[^a-z0-9]|$)")
@@ -220,6 +224,15 @@ fn video(
             Some(release.aliases.into_iter().next()?.title)
         })
         .unwrap_or_default();
+    let mut called = called.trim().to_owned();
+    if let Some(number) = parsed.episode
+        && stated.is_none()
+        && COUNTED.is_match(&called)
+        && !is_any(&called, own)
+    {
+        called = format!("{called} {number}");
+        parsed.episode = None;
+    }
     let aside = folders
         .iter()
         .any(|folder| matches!(folder, FolderRole::Container))
@@ -229,7 +242,7 @@ fn video(
     Some(Video {
         index: file.index,
         name: name.to_owned(),
-        title: called.trim().to_owned(),
+        title: called,
         stated,
         episode: parsed.episode,
         aside,
@@ -565,6 +578,30 @@ mod tests {
             items(&paths, "[Oak] Harbor [Batch]", &[]),
             ["s01e01", "xHarbor The Movie"]
         );
+    }
+
+    /// The number of a film is not that of an episode, and no season has it.
+    #[test]
+    fn counted_films_keep_their_names() {
+        let paths = [
+            "[Oak] Harbor - S01E01.mkv",
+            "[Oak] Harbor Movie 1 - Low Tide [1080p].mkv",
+            "[Oak] Harbor Movie 2 - High Tide [1080p].mkv",
+        ];
+        let own = "[Oak] Harbor (Season 1 + Movies) [1080p]";
+        assert_eq!(
+            items(&paths, own, &[]),
+            [
+                "s01e01",
+                "x[Oak] Harbor Movie 1 - Low Tide [1080p]",
+                "x[Oak] Harbor Movie 2 - High Tide [1080p]"
+            ]
+        );
+        // A show that is called so has episodes like any other.
+        let own = ["Night Movie".to_owned()];
+        let files = files(&["[Oak] Night Movie - 01.mkv", "[Oak] Night Movie - 02.mkv"]);
+        let pack = read(Kind::Anime, &files, "[Oak] Night Movie", &own, &[]);
+        assert!(pack.entries.iter().all(|entry| entry.number.is_some()));
     }
 
     /// The menu is called like the film, which made two films and so none.

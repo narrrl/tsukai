@@ -32,6 +32,21 @@ pub async fn scan_all(app: &App) -> Result<()> {
     Ok(())
 }
 
+/// Try the libraries again that could not be read, so that nobody is told of a
+/// trouble that is over.
+pub async fn scan_failed(app: &App) -> Result<()> {
+    let failed: Vec<i64> = app.health.lock().scan_errors.keys().copied().collect();
+    for id in failed {
+        let Some(root) = app.store.root(id)? else {
+            continue;
+        };
+        if let Err(e) = scan(app, &root, false).await {
+            tracing::debug!("{} still cannot be read: {e:#}", root.name);
+        }
+    }
+    Ok(())
+}
+
 /// Read a library again if anything in it changed, or in any case with `force`,
 /// and keep in mind whether that worked.
 pub async fn scan(app: &App, root: &Root, force: bool) -> Result<()> {

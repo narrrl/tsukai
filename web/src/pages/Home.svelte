@@ -42,7 +42,7 @@
   const arrived = $derived.by(() => {
     const all = new Map<number, { id: number; at: number; count: number; text: string }>()
     for (const event of home?.events ?? []) {
-      if (event.kind !== 'filed' || event.series_id == null) continue
+      if (event.kind !== 'filed' || event.series_id == null || home?.dropped.includes(event.series_id)) continue
       const own = all.get(event.series_id)
       if (own) own.count += 1
       else all.set(event.series_id, { id: event.series_id, at: event.at, count: 1, text: event.text })
@@ -85,7 +85,7 @@
   const summary = $derived.by(() => {
     if (!home || !home.followed || troubles.length) return ''
     const day = Date.now() / 1000 - 86_400
-    const fresh = home.events.filter((event) => event.kind === 'filed' && event.at > day).length
+    const fresh = arrived.some((one) => one.at > day)
     const asked = home.decisions.length + home.looked_back.length
     const next = home.upcoming[0]
     return [

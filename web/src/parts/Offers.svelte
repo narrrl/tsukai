@@ -5,6 +5,7 @@
   import { Task } from '../lib/task.svelte'
   import type { Offer } from '../lib/types'
   import Say from './Say.svelte'
+  import Sieve, { any, passes } from './Sieve.svelte'
   import TakeForm from './TakeForm.svelte'
 
   /** Releases of one series, each a click from the queue. */
@@ -27,6 +28,7 @@
   let all = $state(false)
   /** Whether releases that say they are of another season are listed too. */
   let wide = $state(false)
+  let wish = $state(any())
   const task = new Task()
 
   const search = () => task.run(async () => {
@@ -48,18 +50,19 @@
   const lacking = $derived(new Set(missing.map((item) => Number(item.match(/^s(\d+)e/)?.[1]))))
   const fits = (offer: Offer) => !offer.seasons.length || offer.seasons.some((season) => lacking.has(season))
   const aside = $derived(only && !wide ? (offers ?? []).filter((offer) => offer.batch && !fits(offer)).length : 0)
-  const shown = $derived(
+  const listed = $derived(
     (offers ?? [])
       .filter((offer) => all || !offer.owned)
       .filter((offer) => !only || (offer.batch ? wide || fits(offer) : missing.includes(offer.item ?? '')))
       .sort((a, b) => Number(same(b)) - Number(same(a)) || (only ? Number(b.seasons.length > 0) - Number(a.seasons.length > 0) || (b.seeders ?? 0) - (a.seeders ?? 0) : 0) || (b.published ?? 0) - (a.published ?? 0)),
   )
+  const shown = $derived(listed.filter((offer) => passes(offer, wish)))
   const version = (offer: Offer) => edition(offer.edition, offer.height)
   /** One release for each missing item, from the group the library has, and of
       one version as far as that goes. */
   const fill = $derived.by(() => {
     const best = new Map<string, Offer>()
-    const open = (offers ?? []).filter((offer) => offer.item && !offer.owned && same(offer) && (!only || missing.includes(offer.item)) && !got.includes(offer.source))
+    const open = (offers ?? []).filter((offer) => offer.item && !offer.owned && same(offer) && passes(offer, wish) && (!only || missing.includes(offer.item)) && !got.includes(offer.source))
     const counts = new Map<string, Set<string>>()
     for (const offer of open) counts.set(version(offer), (counts.get(version(offer)) ?? new Set()).add(offer.item!))
     const rank = (offer: Offer) => [counts.get(version(offer))!.size, offer.height ?? 0]
@@ -105,6 +108,7 @@
     <p><button class="main" disabled={task.busy} onclick={every}>Get {fill.size} from {group}</button> <span class="soft small">{ranges([...fill.keys()].sort((a, b) => a.localeCompare(b, 'en', { numeric: true })))}</span></p>
   {/if}
   {#if !only}<label class="tick small"><input type="checkbox" bind:checked={all} /><span>Show what the library has too</span></label>{/if}
+  {#if listed.length > 5}<Sieve ways={listed} bind:wish />{/if}
   <ul class="list">
     {#each shown.slice(0, 60) as offer (offer.source)}
       <li class="row spread">
@@ -122,7 +126,7 @@
           <div class="inside"><TakeForm {series} release={offer} taken={async () => { got = [...got, offer.source]; opened = undefined; await taken() }} /></div>
         {/if}
       </li>
-    {:else}<li class="soft">{offers.length && !only ? 'The library has all of it.' : 'Nothing was found. Try other words.'}</li>{/each}
+    {:else}<li class="soft">{listed.length ? 'Nothing here is of that kind.' : offers.length && !only ? 'The library has all of it.' : 'Nothing was found. Try other words.'}</li>{/each}
   </ul>
   {#if aside}<p class="small"><button class="link" onclick={() => (wide = true)}>Show {aside} {aside === 1 ? 'release' : 'releases'} that {aside === 1 ? 'says it is' : 'say they are'} of another season</button> <span class="soft">Groups do not always count seasons like AniList.</span></p>{/if}
 {/if}

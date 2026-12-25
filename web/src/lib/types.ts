@@ -133,6 +133,8 @@ export interface Tile {
   root_id: number
   kind: Kind
   title: string
+  /** What else it goes by. */
+  names: string[]
   count: number
   last: string | null
   missing: number
@@ -345,6 +347,8 @@ export interface Gap {
 
 export interface Home {
   events: { id: number; at: number; kind: string; series_id: number | null; text: string }[]
+  /** Series whose downloads are all in the trash again. */
+  dropped: number[]
   decisions: Decision[]
   open_jobs: number
   reading: boolean

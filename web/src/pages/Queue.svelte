@@ -39,6 +39,8 @@
     const run = items.filter((one) => !one.startsWith('x')).sort((a, b) => a.localeCompare(b, 'en', { numeric: true }))
     return [run.length && ranges(run), extras && `${extras} ${extras === 1 ? 'extra' : 'extras'}`].filter(Boolean).join(', ')
   }
+  /** Whether what went wrong still keeps it. While it is tried again, that is over. */
+  const troubled = (job: Job) => !!job.error && (job.state === 'held' || job.retry_at * 1000 > Date.now())
   const over = (job: Job) => job.state === 'cleaned' || job.state === 'cancelled'
   const open = $derived((jobs ?? []).filter((job) => !over(job)))
   const past = $derived((jobs ?? []).filter(over))
@@ -134,10 +136,10 @@
       <p class="small soft">{bytes(now.uploaded)} given back, {bytes(now.up_speed)}/s</p>
     {/if}
     <p class="small soft">{summary(job)}</p>
-    {#if job.error}<p class="warn name">{job.error}{job.retry_at * 1000 > Date.now() ? `, trying again ${when(job.retry_at)}` : ''}</p>{/if}
+    {#if troubled(job)}<p class="warn name">{job.error}{job.state === 'held' ? '' : `, trying again ${when(job.retry_at)}`}</p>{/if}
     {#each job.files.filter((file) => file.error) as file (file.index)}<p class="warn small name">{file.path}: {file.error}</p>{/each}
     <div class="row">
-      {#if job.error}<button disabled={task.busy} onclick={() => task.run(async () => { await post(`/jobs/${job.id}/retry`); await load() })}>Try again</button>{/if}
+      {#if troubled(job)}<button disabled={task.busy} onclick={() => task.run(async () => { await post(`/jobs/${job.id}/retry`); await load() })}>Try again</button>{/if}
       <button
         disabled={task.busy}
         title="Stops the torrent and deletes its local copy. What is in Drive stays."

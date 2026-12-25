@@ -93,6 +93,7 @@ pub fn routes() -> Router<Arc<Web>> {
         .route("/jobs/{id}/retry", post(retry))
         .route("/jobs/{id}/cancel", post(cancel))
         .route("/decisions/{id}", post(decide))
+        .route("/decisions/{id}/covers", post(covers))
         .route("/poll", post(poll))
         .route("/settings", get(settings).put(save_settings))
         .route("/settings/mail", post(try_mail))
@@ -213,6 +214,19 @@ struct Decided {
 async fn decide(State(web): Shared, Path(id): Path<i64>, Json(body): Json<Decided>) -> Answer<()> {
     watch::decide(&web.app, id, &body.answer).await?;
     Ok(Json(()))
+}
+
+#[derive(Deserialize)]
+struct Asked {
+    volume: Item,
+}
+
+async fn covers(
+    State(web): Shared,
+    Path(id): Path<i64>,
+    Json(body): Json<Asked>,
+) -> Answer<watch::Covers> {
+    Ok(Json(watch::covers(&web.app, id, &body.volume).await?))
 }
 
 // Proton

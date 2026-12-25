@@ -13,11 +13,13 @@ use axum::{Json, Router};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
+use tsukai_core::chapters::Book;
 
 use crate::fetch::{Fetcher, Refused, torrent_on};
 use crate::torrents::{Source, Torrents};
 use crate::{
-    AddTorrent, EngineConfig, EngineStatus, FeedEntry, TorrentInfo, TorrentStatus, feed, listing,
+    AddTorrent, EngineConfig, EngineStatus, FeedEntry, TorrentInfo, TorrentStatus, Within, feed,
+    listing,
 };
 
 /// How long the VPN's device may be missing before the process gives up. In a
@@ -222,6 +224,7 @@ fn router(running: Arc<Running>) -> Router {
         .route("/feed", post(read_feed))
         .route("/listing", post(read_listing))
         .route("/inspect", post(inspect))
+        .route("/peek", post(peek))
         .route("/torrents", get(list).post(add))
         .route("/torrents/{info_hash}", delete(remove))
         .with_state(running)
@@ -322,8 +325,18 @@ async fn inspect(
     Ok(Json(running.session().await?.inspect(source).await?))
 }
 
+async fn peek(State(running): State<Arc<Running>>, Json(within): Json<Within>) -> Answer<Book> {
+    let source = match running.session().await?.kept(&within.info_hash) {
+        Some(bytes) => Source::File(bytes),
+        None => running.source(&within.source).await?,
+    };
+    let torrents = running.session().await?;
+    Ok(Json(torrents.peek(&within, source).await?))
+}
+
 async fn add(State(running): State<Arc<Running>>, Json(torrent): Json<AddTorrent>) -> Answer<()> {
     let torrents = running.session().await?;
+    torrents.end_peek(&torrent.info_hash).await;
     if torrents.has(&torrent.info_hash) {
         torrents.add(&torrent, None).await?;
         return Ok(Json(()));

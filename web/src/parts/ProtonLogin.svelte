@@ -8,7 +8,7 @@
   let { changed }: { changed: () => void } = $props()
 
   interface Proton { username: string | null; quota: { used: number; total: number } | null; disclosure: string }
-  type Ask = { ask: 'captcha'; url: string } | { ask: 'code' } | { ask: 'mailbox_password' }
+  type Ask = { ask: 'captcha'; url: string } | { ask: 'code'; again: boolean } | { ask: 'mailbox_password' }
   type Step = 'done' | { asks: Ask }
 
   const VERIFY = 'https://verify.proton.me'
@@ -80,6 +80,7 @@
 {:else if ask}
   <form class="fields" onsubmit={(event) => { event.preventDefault(); send(answer) }}>
     {#if ask.ask === 'code'}
+      {#if ask.again}<p class="warn wide">That code was wrong. Wait until your app shows the next one.</p>{/if}
       <label><span>Code from your authenticator app</span><input bind:value={answer} {@attach focus} inputmode="numeric" autocomplete="one-time-code" required /></label>
     {:else}
       <label><span>Mailbox password</span><input {@attach focus} type="password" bind:value={answer} autocomplete="off" required /></label>
@@ -88,8 +89,8 @@
   </form>
 {:else if proton}
   <p><strong>{proton.disclosure}</strong></p>
-  <p class="soft small">Your password is used once to sign in and is not stored. The session is kept encrypted on this server.</p>
-  {#if again}<p class="warn">Proton starts over after a wrong answer, so it asks for the password again.</p>{/if}
+  <p class="soft small">Your password is only used to sign in and is not stored. The session is kept encrypted on this server.</p>
+  {#if again}<p class="warn">This sign-in is over, so Proton asks for the password again.</p>{/if}
   <form class="fields" onsubmit={(event) => { event.preventDefault(); signIn() }}>
     <label><span>Proton address</span><input bind:value={username} autocomplete="off" required /></label>
     <label><span>Password</span><input type="password" bind:value={password} autocomplete="off" required /></label>

@@ -11,7 +11,7 @@ It runs headless on a small server with Docker, and fills the libraries that Pro
 ## What it does
 
 - **Follows the library you have.** It looks up which of your series go on, with the group your files come from, and follows them in one go.
-- **Finds new ones.** Browse what is talked about, this season and the next, or filter by genre, year and score. Each title has a page with its trailer, its seasons and what is like it. Choose who it should come from, and it is set up.
+- **Finds new ones.** Browse what is talked about, this season and the next, or filter by genre, year and score. Each title has a page with its trailer, its seasons and what is like it. Take the best match with one button, or choose who it should come from.
 - **Keeps track of what is coming.** A calendar shows what airs each day with your own shows marked, and a title can be saved for later.
 - **Follows a show before it is out.** Name the groups you like, best first, with the codecs and the resolution you want. When the first episode is due, Tsukai looks closely, and the first good release decides which group and version it follows from then on. If a day passes without one, a mail says who else has it.
 - **Shows what is missing.** The library is set beside AniList: every season, film and special of each show, which episodes you have, and which files are double. Of doubles you keep those of one group with a click. What is missing is a click away, from the group you have the rest from.
@@ -24,7 +24,7 @@ It runs headless on a small server with Docker, and fills the libraries that Pro
 - **Keeps your library in order.** It shows what you have and what is missing, starts new series, takes single releases by hand, and tidies up, renames and merges. A show you are done with is given up in one step: no longer followed, its downloads ended, its folder in Drive’s trash.
 - **Takes anything else as well.** A third library holds folders you name. Add magnets and torrents by hand, or paste the address of a site and watch it by words, a pattern or an uploader, from now on or back in time. See [docs/watches.md](docs/watches.md).
 - **Never deletes from Drive.** The most that happens to a file is Drive's trash. A corrected release becomes a new revision of the same file.
-- **Asks when it matters.** When a volume covers chapters you have, you decide whether it replaces them.
+- **Asks when it matters.** When a volume covers chapters you have, you decide whether it replaces them. It can look up which ones they are before anything is downloaded.
 - **Seeds as you like:** to a ratio or for a time, while there is disk space, or not at all.
 
 ## How it stays apart

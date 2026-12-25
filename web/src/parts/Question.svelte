@@ -16,6 +16,20 @@
       : [['replace', 'Replace chapters'], ['keep', 'Keep both'], ['ignore', many ? 'Ignore volumes' : 'Ignore volume']],
   )
   let first = $state('')
+  /** What each volume holds, once somebody asked for it. */
+  let inside = $state<Record<string, { chapters: string[]; here: string[] } | string>>({})
+  const looking = new Task()
+  const lookInside = () => looking.run(async () => {
+    for (const volume of volumes) {
+      if (typeof inside[volume] === 'object') continue
+      try {
+        inside[volume] = await post(`/decisions/${decision.id}/covers`, { volume })
+      } catch (error) {
+        inside[volume] = error instanceof Error ? error.message : String(error)
+      }
+    }
+  })
+  const listed = (items: string[]) => ranges(items).toLowerCase()
   const task = new Task()
   const decide = (answer: string) => task.run(async () => {
     await post(`/decisions/${decision.id}`, { answer })
@@ -40,6 +54,17 @@
     {:else}
       <p class="name"><strong>{question.title}</strong> is out.</p>
       <p>{many ? `It has ${ranges(volumes).toLowerCase()}. ` : ''}Replacing moves the chapters {many ? 'they cover' : `${item(volumes[0]).toLowerCase()} covers`} to Drive’s trash, once {many ? 'each volume' : 'the volume'} is in Drive.</p>
+      {#each volumes.filter((volume) => inside[volume]) as volume (volume)}
+        {const one = $derived(inside[volume])}
+        <p class="small">
+          {#if typeof one === 'string'}<span class="warn">{item(volume)} could not be read: {one}</span>
+          {:else if !one.chapters.length}{item(volume)} does not say which chapters it has, so replacing would move none.
+          {:else}{item(volume)} has {listed(one.chapters)}. {one.here.length ? `Of these you have ${listed(one.here)}.` : 'You have none of these by themselves.'}{/if}
+        </p>
+      {/each}
+      {#if volumes.some((volume) => typeof inside[volume] !== 'object')}
+        <p class="small"><button class="link" disabled={looking.busy} onclick={lookInside}>{looking.busy ? 'Looking inside, which can take a minute…' : 'Which chapters are these?'}</button></p>
+      {/if}
     {/if}
     <div class="row">
       {#each answers as [answer, name] (answer)}<button disabled={task.busy} onclick={() => decide(answer)}>{name}</button>{/each}

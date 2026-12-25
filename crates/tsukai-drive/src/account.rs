@@ -24,6 +24,9 @@ use crate::session::{SessionStore, StoredSession};
 pub const DISCLOSURE: &str =
     "This is a third-party application not officially supported by Proton.";
 
+/// How many codes may be wrong before the password is asked for again. Each
+/// one is a sign-in of its own to Proton, which locks out who tries too often.
+const CODES: u8 = 3;
 /// How long a half-made sign-in, and the password in it, is kept.
 const PENDING_FOR: Duration = Duration::from_secs(5 * 60);
 
@@ -46,8 +49,8 @@ fn configuration() -> ProtonClientConfiguration {
 pub enum Ask {
     /// Proton's human check, on the page at `url`.
     Captcha { url: String },
-    /// A code from the account's authenticator app.
-    Code,
+    /// A code from the account's authenticator app. `again` after a wrong one.
+    Code { again: bool },
     /// The second password, on accounts that have two.
     MailboxPassword,
 }
@@ -63,9 +66,24 @@ enum Waiting {
     Captcha {
         username: String,
         password: Zeroizing<String>,
+        /// See [`Again`].
+        wrong: u8,
     },
-    Code(Pending),
+    Code {
+        pending: Pending,
+        again: Again,
+    },
     MailboxPassword(Pending),
+}
+
+/// What it takes to sign in once more after a wrong code. Proton ends the
+/// attempt with the code, so the password is needed for the next one. It is
+/// only ever kept in memory, for as long as the sign-in waits.
+struct Again {
+    username: String,
+    password: Zeroizing<String>,
+    /// Codes that were wrong so far.
+    wrong: u8,
 }
 
 /// The Proton account this service works for.
@@ -157,7 +175,7 @@ impl Account {
 
     /// Start signing in.
     pub async fn sign_in(&self, username: &str, password: Zeroizing<String>) -> Result<LoginStep> {
-        self.begin(username.to_owned(), password, None).await
+        self.begin(username.to_owned(), password, None, 0).await
     }
 
     async fn begin(
@@ -165,15 +183,31 @@ impl Account {
         username: String,
         password: Zeroizing<String>,
         token: Option<&str>,
+        wrong: u8,
     ) -> Result<LoginStep> {
         let proof = token.map(HumanVerificationCredential::captcha);
         match login::begin(configuration(), &username, &password, proof.as_ref()).await {
+            Ok(Step::SecondFactor(pending)) => {
+                self.wait(Waiting::Code {
+                    pending,
+                    again: Again {
+                        username,
+                        password,
+                        wrong,
+                    },
+                });
+                Ok(LoginStep::Asks(Ask::Code { again: wrong > 0 }))
+            }
             Ok(step) => self.advance(step).await,
             Err(LoginError::HumanVerification(check)) => {
                 let url = check
                     .verification_url_for(&configuration())
                     .context("Proton asks for a human check this page cannot show")?;
-                self.wait(Waiting::Captcha { username, password });
+                self.wait(Waiting::Captcha {
+                    username,
+                    password,
+                    wrong,
+                });
                 Ok(LoginStep::Asks(Ask::Captcha { url }))
             }
             Err(e) => Err(e.into()),
@@ -191,11 +225,21 @@ impl Account {
             bail!("that took too long; start again");
         }
         match waiting {
-            Waiting::Captcha { username, password } => {
-                self.begin(username, password, Some(&answer)).await
-            }
+            Waiting::Captcha {
+                username,
+                password,
+                wrong,
+            } => self.begin(username, password, Some(&answer), wrong).await,
             // Proton does not take a second code on the same attempt.
-            Waiting::Code(pending) => self.advance(pending.second_factor(&answer).await?).await,
+            Waiting::Code { pending, again } => match pending.second_factor(&answer).await {
+                Ok(step) => self.advance(step).await,
+                Err(LoginError::WrongCode(_)) if again.wrong + 1 < CODES => {
+                    let wrong = again.wrong + 1;
+                    self.begin(again.username, again.password, None, wrong)
+                        .await
+                }
+                Err(e) => Err(e.into()),
+            },
             Waiting::MailboxPassword(pending) => match pending.mailbox_password(&answer).await {
                 Ok(unlocked) => self.finish(unlocked).await,
                 Err(e) => {
@@ -212,10 +256,8 @@ impl Account {
 
     async fn advance(&self, step: Step) -> Result<LoginStep> {
         match step {
-            Step::SecondFactor(pending) => {
-                self.wait(Waiting::Code(pending));
-                Ok(LoginStep::Asks(Ask::Code))
-            }
+            // Only the first step asks for a code, which `begin` sees to.
+            Step::SecondFactor(_) => bail!("Proton asks for another code; start again"),
             Step::MailboxPassword(pending) => {
                 self.wait(Waiting::MailboxPassword(pending));
                 Ok(LoginStep::Asks(Ask::MailboxPassword))

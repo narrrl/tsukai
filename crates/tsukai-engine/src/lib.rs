@@ -15,6 +15,7 @@ use std::path::PathBuf;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use tsukai_core::chapters::Book;
 use tsukai_core::plan::TorrentFile;
 
 pub use client::EngineClient;
@@ -108,6 +109,14 @@ pub struct AddTorrent {
     pub files: Vec<usize>,
 }
 
+/// A comic archive in a torrent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Within {
+    pub source: String,
+    pub info_hash: String,
+    pub file: usize,
+}
+
 /// The engine as the application sees it.
 #[async_trait]
 pub trait Engine: Send + Sync {
@@ -119,6 +128,8 @@ pub trait Engine: Send + Sync {
     async fn listing(&self, url: &str, later: bool) -> anyhow::Result<Vec<FeedEntry>>;
     /// List a torrent's files without downloading any.
     async fn inspect(&self, source: &str) -> anyhow::Result<TorrentInfo>;
+    /// Read what a comic archive holds from its end, without the rest of it.
+    async fn peek(&self, within: &Within) -> anyhow::Result<Book>;
     /// Start a torrent, or widen the choice of files of a running one.
     async fn add(&self, torrent: &AddTorrent) -> anyhow::Result<()>;
     async fn torrents(&self) -> anyhow::Result<Vec<TorrentStatus>>;

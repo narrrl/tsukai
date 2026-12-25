@@ -8,8 +8,10 @@ use async_trait::async_trait;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use tsukai_core::chapters::Book;
+
 use crate::server::{Address, Page};
-use crate::{AddTorrent, Engine, EngineStatus, FeedEntry, TorrentInfo, TorrentStatus};
+use crate::{AddTorrent, Engine, EngineStatus, FeedEntry, TorrentInfo, TorrentStatus, Within};
 
 pub struct EngineClient {
     http: reqwest::Client,
@@ -64,6 +66,10 @@ impl Engine for EngineClient {
     async fn inspect(&self, source: &str) -> Result<TorrentInfo> {
         let address = source.to_owned();
         self.post("/inspect", &Address { address }).await
+    }
+
+    async fn peek(&self, within: &Within) -> Result<Book> {
+        self.post("/peek", within).await
     }
 
     async fn add(&self, torrent: &AddTorrent) -> Result<()> {

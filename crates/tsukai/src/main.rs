@@ -124,7 +124,12 @@ async fn login(config: &Config) -> Result<()> {
     loop {
         step = match step {
             LoginStep::Done => break,
-            LoginStep::Asks(Ask::Code) => account.answer(prompt("Two-factor code")?).await?,
+            LoginStep::Asks(Ask::Code { again }) => {
+                if again {
+                    println!("That code was wrong. Wait for the next one.");
+                }
+                account.answer(prompt("Two-factor code")?).await?
+            }
             LoginStep::Asks(Ask::MailboxPassword) => {
                 account.answer(prompt("Mailbox password")?).await?
             }

@@ -6,13 +6,16 @@
   import Say from './Say.svelte'
 
   /** Choose files of one release. Without `release`, its address is asked for. */
-  let { series, release, taken, wanted = [] }: {
+  let { series, release, taken, wanted = [], straight }: {
     /** One there is, or one to add with the first download. */
     series: number | NewSeries
     release?: { source: string; title: string }
     taken: (series: number) => Promise<void>
     /** What it is about, when a release may hold more than that. */
     wanted?: string[]
+    /** Take only this many episodes, after those of the season before them, and
+        ask nothing. Where they are not all there, a person chooses. */
+    straight?: { season: number | null; after: number; count: number }
   } = $props()
   const goal = $derived(typeof series === 'number' ? { series_id: series } : { new: series })
 
@@ -89,16 +92,26 @@
       looked = found
       const about = found.files.filter((file) => !file.of && wanted.includes(read(file) ?? ''))
       chosen = fresh(about.length ? about : found.files)
+      if (!straight) return
+      const { season, after, count } = straight
+      const main = found.files.filter((file) => {
+        const part = found.parts[file.part]
+        if (file.of || !['season', 'film'].includes(part.sort)) return false
+        return !season || (part.season === season && (file.number ?? 0) > after && (file.number ?? 0) <= after + count)
+      })
+      if (main.length < count * 0.9 || main.length > count * 1.1) return
+      chosen = fresh(main)
+      if (chosen.length && !unknown.length && !twice) return download()
     })
-  const take = () =>
-    task.run(async () => {
-      if (!looked) return
-      const into = await post<number>('/take', { ...goal, source, title: looked.title, files: picked.map((file) => ({ index: file.index, item: read(file), of: file.of })) })
-      looked = undefined
-      pasted = file = ''
-      await taken(into)
-      return 'In the queue.'
-    })
+  async function download() {
+    if (!looked) return
+    const into = await post<number>('/take', { ...goal, source, title: looked.title, files: picked.map((file) => ({ index: file.index, item: read(file), of: file.of })) })
+    looked = undefined
+    pasted = file = ''
+    await taken(into)
+    return 'In the queue.'
+  }
+  const take = () => task.run(download)
   /** Episodes that are here, for who has found better ones. */
   const again = $derived((looked?.files ?? []).filter((file) => looked!.parts[file.part].sort === 'season' && read(file) && owned(file)))
   const doubled = $derived(again.filter((file) => chosen.includes(file.index)).length)

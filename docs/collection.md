@@ -82,7 +82,9 @@ Tsukai also reads the chapters of the videos you have, once for each file. The
 first round over a large library takes a while. The start page then
 names every series with episodes that lack an opening or ending. The page of the
 series offers to move the file, when it lies in another folder, or to download
-it. Only the release the episodes came from has the ones that fit; what does not
+it. When other episodes need the file where it lies, it offers to move the
+episodes there instead, with their subtitles. The folder they came from stays.
+Only the release the episodes came from has the ones that fit; what does not
 fit is left out.
 
 ## Moving files

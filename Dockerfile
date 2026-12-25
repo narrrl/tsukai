@@ -27,6 +27,9 @@ COPY --from=build --chown=65532:65532 /volumes/data /data
 COPY --from=build --chown=65532:65532 /volumes/downloads /downloads
 COPY --from=build --chown=65532:65532 /volumes/engine /engine
 COPY --from=build --chown=65532:65532 /volumes/run /run/tsukai
+LABEL org.opencontainers.image.source=https://github.com/narrrl/tsukai \
+      org.opencontainers.image.description="Follows series and files new episodes and chapters into Proton Drive" \
+      org.opencontainers.image.licenses=MIT
 EXPOSE 8486
 ENTRYPOINT ["/usr/local/bin/tsukai"]
 CMD ["serve"]

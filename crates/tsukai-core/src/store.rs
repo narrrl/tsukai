@@ -10,7 +10,7 @@ use std::str::FromStr;
 use parking_lot::Mutex;
 use proton_base_rs::{Schema, Step};
 use rusqlite::types::Type;
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -39,6 +39,14 @@ pub enum Error {
     Schema(#[from] proton_base_rs::Error),
     #[error("stored data does not read back: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("the database is damaged: {0}")]
+    Damaged(String),
+    #[error("{table} had {before} rows and has {after} now")]
+    Lost {
+        table: String,
+        before: i64,
+        after: i64,
+    },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -504,9 +512,68 @@ fn insert_file(conn: &Connection, series_id: i64, file: &LibraryFile) -> rusqlit
     Ok(())
 }
 
+/// What it took to bring a database up to this version.
+#[derive(Debug, PartialEq)]
+pub struct Raised {
+    pub from: u32,
+    pub to: u32,
+    /// Every table and how many rows it holds.
+    pub tables: Vec<(String, i64)>,
+}
+
+fn row_counts(conn: &Connection) -> Result<Vec<(String, i64)>> {
+    let mut statement = conn.prepare(
+        "SELECT name FROM sqlite_master
+         WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+    )?;
+    let names = statement.query_map([], |row| row.get(0))?;
+    names
+        .map(|name| {
+            let name: String = name?;
+            let count = format!("SELECT count(*) FROM \"{name}\"");
+            Ok((name, conn.query_row(&count, [], |row| row.get(0))?))
+        })
+        .collect()
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         Self::with(Connection::open(path)?)
+    }
+
+    /// Bring the database at `path` up to this version, and check that it is
+    /// sound and that no table lost a row on the way.
+    pub fn raise(path: &Path) -> Result<Raised> {
+        // One that is not there is a mistake here, and not a new start.
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let from = SCHEMA.check(&conn)?;
+        let before = row_counts(&conn)?;
+        let store = Self::with(conn)?;
+        let conn = store.conn.lock();
+        let verdict: String = conn.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+        if verdict != "ok" {
+            return Err(Error::Damaged(verdict));
+        }
+        if conn.prepare("PRAGMA foreign_key_check")?.exists([])? {
+            return Err(Error::Damaged("a row points to one that is gone".into()));
+        }
+        let tables = row_counts(&conn)?;
+        for (table, before) in before {
+            let after = tables.iter().find(|(name, _)| *name == table);
+            let after = after.map_or(0, |(_, count)| *count);
+            if after < before {
+                return Err(Error::Lost {
+                    table,
+                    before,
+                    after,
+                });
+            }
+        }
+        Ok(Raised {
+            from,
+            to: SCHEMA.version(),
+            tables,
+        })
     }
 
     pub fn in_memory() -> Result<Self> {
@@ -1765,6 +1832,38 @@ mod tests {
             .execute_batch("CREATE TABLE mine (x)")
             .unwrap();
         assert!(Store::open(&other).is_err());
+    }
+
+    #[test]
+    fn a_database_is_raised_with_everything_in_it() {
+        const FIRST: &[Step] = &[Step::Sql(include_str!("schema.sql"))];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tsukai.db");
+        assert!(Store::raise(&path).is_err());
+        assert!(!path.exists());
+
+        let mut old = Connection::open(&path).unwrap();
+        let first = Schema::new(FIRST).application_id(0x5453_554b);
+        first.migrate(&mut old).unwrap();
+        old.execute("INSERT INTO settings (key, value) VALUES ('a', '1')", [])
+            .unwrap();
+        drop(old);
+
+        let raised = Store::raise(&path).unwrap();
+        assert_eq!((raised.from, raised.to), (1, SCHEMA.version()));
+        assert!(raised.tables.contains(&("settings".into(), 1)));
+        let again = Store::raise(&path).unwrap();
+        assert_eq!((again.from, again.tables), (again.to, raised.tables));
+
+        // A child without its parent, as an interrupted repair by hand leaves it.
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO series (root_id, title, created_at) VALUES (99, 'Harbor', 1)",
+        )
+        .unwrap();
+        drop(conn);
+        assert!(matches!(Store::raise(&path), Err(Error::Damaged(_))));
     }
 
     #[test]

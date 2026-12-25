@@ -5,13 +5,13 @@ You need Docker with Compose, a Proton account with Drive, and, for the VPN, a p
 ## 1. Files
 
 ```sh
-git clone https://github.com/narrrl/tsukai && cd tsukai
-docker build -t tsukai:latest .
-cd deploy
+git clone https://github.com/narrrl/tsukai && cd tsukai/deploy
 mkdir -m 700 secrets
 openssl rand -base64 32 > secrets/session_key
 touch secrets/smtp_password secrets/wireguard_key
 ```
+
+The image comes from `ghcr.io/narrrl/tsukai` and is made for x86-64. On another machine, or to build it yourself, run `docker build -t tsukai:local ..` and put `TSUKAI_IMAGE=tsukai:local` into `deploy/.env`.
 
 `session_key` opens the stored Proton session. Keep it out of backups of the data volume, or whoever finds the backup has both.
 
@@ -67,6 +67,20 @@ Set `allow_no_vpn = true` and remove `device` and `port_file` under `[engine]`, 
 Tsukai copies its database once a day to `backups` in the `data` volume and keeps the last seven copies. They help against a mistake, not against a broken disk: download one now and then under Settings, or back up the `data` volume to another machine. To go back to a copy, stop the containers, put it in place of `tsukai.db`, delete `tsukai.db-wal` and `tsukai.db-shm`, and start them again.
 
 `downloads` and `engine` can be lost: Tsukai downloads again what had not reached Drive.
+
+## Updating
+
+```sh
+cd tsukai/deploy
+git pull
+./update.sh          # or a version: ./update.sh 0.8.2
+```
+
+The script downloads the new image while the old one still runs, and stops there if something is being uploaded. Then it stops the application, copies the `data` volume to `backup`, brings the database up to the new version and checks it, and starts everything. If any of that fails, it goes back to the version and the database from before. Afterwards it keeps the two latest backups, and the image it came from.
+
+The version it runs is in `deploy/.env`. Do not let another tool update the containers by itself: it would neither wait for an upload nor make a copy.
+
+[Releases](https://github.com/narrrl/tsukai/releases) lists what changed.
 
 ## Forgotten password
 

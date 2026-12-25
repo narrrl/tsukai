@@ -62,6 +62,9 @@ enum Command {
     Password,
     /// Show what the service is doing.
     Status,
+    /// Bring the database up to this version and check it. Stop the application
+    /// first.
+    Database,
     /// Exit with 0 when this container's part of the service is well.
     Healthcheck {
         /// Ask the engine rather than the application.
@@ -97,6 +100,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Command::Status => status(&config).await,
+        Command::Database => database(&config),
         Command::Healthcheck { engine } => healthcheck(&config, engine).await,
     }
 }
@@ -156,6 +160,20 @@ async fn status(config: &Config) -> Result<()> {
             .context("a date is out of range")?
             .with_timezone(&chrono::Local);
         println!("{}  {}", at.format("%Y-%m-%d %H:%M"), event.text);
+    }
+    Ok(())
+}
+
+/// `deploy/update.sh` reads the first line.
+fn database(config: &Config) -> Result<()> {
+    let raised = Store::raise(&config.paths.data.join("tsukai.db"))?;
+    if raised.from == raised.to {
+        println!("schema {}, as before", raised.to);
+    } else {
+        println!("schema raised from {} to {}", raised.from, raised.to);
+    }
+    for (table, rows) in raised.tables {
+        println!("{rows:>8} {table}");
     }
     Ok(())
 }

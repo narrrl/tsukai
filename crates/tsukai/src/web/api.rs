@@ -155,6 +155,7 @@ async fn home(State(web): Shared) -> Answer<Value> {
     let health = web.app.health.lock().clone();
     Ok(Json(json!({
         "events": store.events(40)?,
+        "dropped": dropped(&web)?,
         "decisions": store.open_decisions()?,
         "open_jobs": store.open_jobs()?.len(),
         "series": series.len(),
@@ -174,6 +175,27 @@ async fn home(State(web): Shared) -> Answer<Value> {
         "mail_error": health.mail_error,
         "scan_errors": health.scan_errors.values().collect::<Vec<_>>(),
     })))
+}
+
+/// Series whose downloads all went to the trash after they had arrived. That
+/// they came is no news any more.
+fn dropped(web: &Web) -> Fallible<BTreeSet<i64>> {
+    let mut arrived: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+    for job in web.app.store.recent_jobs(100)? {
+        for file in job.files {
+            if let Some(uid) = file.node_uid {
+                arrived.entry(file.series_id).or_default().push(uid);
+            }
+        }
+    }
+    let mut dropped = BTreeSet::new();
+    for (series, uids) in arrived {
+        let files = web.app.store.files(series)?;
+        if !files.iter().any(|file| uids.contains(&file.uid)) {
+            dropped.insert(series);
+        }
+    }
+    Ok(dropped)
 }
 
 /// Read every feed now. A long list takes a while, so nobody waits for it.
@@ -352,6 +374,8 @@ async fn all_series(State(web): Shared) -> Answer<Vec<Value>> {
             "root_id": series.root_id,
             "kind": series.kind,
             "title": series.title,
+            // What else it goes by, for finding it.
+            "names": series.meta.as_ref().map_or(&[][..], |meta| &meta.titles),
             "count": items.len(),
             "last": items.iter().max(),
             "missing": match missing.get(&series.id) {
@@ -1250,7 +1274,7 @@ async fn grab(State(web): Shared, Json(body): Json<Grab>) -> Answer<usize> {
         }
     }
     if picks.is_empty() {
-        return Err(anyhow::anyhow!("the library has all of it already").into());
+        return Err(anyhow::anyhow!("all of it is in the library or on its way already").into());
     }
     queue_picks(
         &web,

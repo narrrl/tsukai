@@ -6,6 +6,7 @@
 //! every file finds its entry and its number in it, one by one, and only then
 //! is anything said about what is missing or lies in an odd place.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
 
@@ -1308,18 +1309,29 @@ fn is_beside(file: &LibraryFile) -> bool {
             || file.folder.rsplit('/').any(layout::is_extras))
 }
 
+/// `Harbor Movie 2 - High Tide` without the place among its films, which would
+/// be read as that of an episode. The name after it says which one it is.
+fn uncounted(name: &str) -> Cow<'_, str> {
+    static PLACE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)([ ._](?:movie|film|gekij[oō]u?-?ban))[ ._-]+\d{1,2}[ ._-]+(\p{L})")
+            .unwrap()
+    });
+    PLACE.replace(name, "$1 $2")
+}
+
 /// The film or single special a file among the extras is. Its name has to be
 /// the whole name of one, or the beginning no other shares, as `Harbor Gaiden`
 /// of `Harbor Gaiden: The Long Night`.
 fn film_called(file: &LibraryFile, slots: &[Slot]) -> Option<usize> {
-    let parsed = naming::parse(&file.name);
+    let called = uncounted(&file.name);
+    let parsed = naming::parse(&called);
     let bonus = slots
         .iter()
         .all(|slot| pack::is_bonus(&file.name, &slot.entry.meta.titles));
     if parsed.is_episode() || layout::is_credits(&file.name) || bonus {
         return None;
     }
-    let name = Release::parse(&file.name, Kind::Anime)
+    let name = Release::parse(&called, Kind::Anime)
         .aliases
         .into_iter()
         .next()?

@@ -959,7 +959,11 @@ async fn a_library_that_works_does_not_hide_one_that_fails() {
     let errors = case.app.health.lock().scan_errors.clone();
     assert_eq!(errors.keys().copied().collect::<Vec<_>>(), [attic]);
     assert!(errors[&attic].starts_with("Attic: "), "{errors:?}");
-    crate::upkeep::scan_all(&case.app).await.unwrap();
+    // It is tried again long before the next round.
+    case.drive.fail_next("scan");
+    crate::upkeep::scan_failed(&case.app).await.unwrap();
+    assert_eq!(case.app.health.lock().scan_errors.len(), 1);
+    crate::upkeep::scan_failed(&case.app).await.unwrap();
     assert!(case.app.health.lock().scan_errors.is_empty());
 }
 
@@ -2154,6 +2158,42 @@ mod site {
         assert!(app.drive.entry(&folder.unwrap()).await.unwrap().is_none());
         crate::upkeep::scan_all(app).await.unwrap();
         assert!(app.store.all_series().unwrap().is_empty());
+    }
+
+    /// A better release may be taken for episodes that are here. Neither copy is
+    /// touched until a person has chosen, and one that went to the trash again is
+    /// no longer told as news.
+    #[tokio::test]
+    async fn an_episode_that_is_here_can_be_taken_again() {
+        let mut site = Site::new();
+        site.set_up().await;
+        with_library(&site, &[1]).await;
+        let id = site.case.series;
+        let before = site.case.app.store.files(id).unwrap();
+        assert_eq!(before.len(), 1);
+        site.case.engine.release(
+            8,
+            "[Birch] Harbor - S01E01 [BD 1080p].mkv",
+            &[("[Birch] Harbor - S01E01 [BD 1080p].mkv", b"better")],
+        );
+        let source = format!("https://example.org/{}.torrent", "08".repeat(20));
+        let goal = json!({ "series_id": id });
+        let (looked, _) = take_all(&mut site, &goal, &source).await;
+        assert_eq!(looked["owned"], json!(["s01e01"]));
+        site.case.work().await;
+
+        let files = site.case.app.store.files(id).unwrap();
+        assert_eq!(files.len(), 2, "{files:?}");
+        assert!(files.contains(&before[0]));
+        let (_, home) = site.ask("GET", "/api/home", Value::Null).await;
+        assert_eq!(home["dropped"], json!([]));
+
+        let new = files.iter().find(|file| file.uid != before[0].uid).unwrap();
+        let change = json!([{ "do": "trash", "uid": new.uid, "name": new.name }]);
+        let changes = format!("/api/series/{id}/changes");
+        assert_eq!(site.ask("POST", &changes, change).await.0, StatusCode::OK);
+        let (_, home) = site.ask("GET", "/api/home", Value::Null).await;
+        assert_eq!(home["dropped"], json!([id]));
     }
 
     #[tokio::test]

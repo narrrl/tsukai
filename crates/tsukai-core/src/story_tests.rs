@@ -923,3 +923,40 @@ fn a_second_copy_of_a_film_among_the_extras_stays_a_copy() {
     assert!(story.lost.is_empty(), "{:?}", story.lost);
     assert_eq!(story.twice.len(), 1);
 }
+
+/// The number is the place among the films. Without a name after it, nobody can
+/// say which one it is.
+#[test]
+fn counted_films_among_the_extras_are_known_by_name() {
+    let film = |id, name: &str, native: &str| entry(id, "MOVIE", &[name, native], 1, 2019);
+    let entries = linked(
+        vec![entry(1, "TV", &["Harbor"], 2, 2017)],
+        vec![
+            film(2, "Harbor: Low Tide", "Harbor: Hikishio no Yoru"),
+            film(3, "Harbor: The Keeper's Lamp", "Harbor: Akari"),
+        ],
+    );
+    let held = |names: [&str; 2]| {
+        let mut files = run("", "[Oak] Harbor - {}.mkv", 1..=2);
+        files.extend(names.map(|name| ("Extras".to_owned(), name.to_owned())));
+        let story = one(&entries, &[shelf(1, "Harbor", Some(1), &borrowed(&files))]);
+        let parts = sum(&story).into_iter();
+        parts.map(|part| (part.0, part.1)).collect::<Vec<_>>()
+    };
+    let all = [(1, 2), (2, 1), (3, 1)];
+    let names = [
+        "[Oak] Harbor Movie 01 - Low Tide.mkv",
+        "[Oak] Harbor Movie 02 - The Keeper's Lamp.mkv",
+    ];
+    assert_eq!(held(names), all);
+    let names = [
+        "[Elm]Harbor Movie - 01 - Hikishio no Yoru_-_(Dual Audio_10bit_BD1080p_x265).mkv",
+        "Harbor.Movie.02-The.Keeper's.Lamp.1080p.Dual.Audio.BDRip.x265-ELM.mkv",
+    ];
+    assert_eq!(held(names), all);
+    let names = [
+        "[Oak] Harbor Movie 1.mkv",
+        "[Oak] Harbor Movie 2 [1080p].mkv",
+    ];
+    assert_eq!(held(names), [(1, 2), (2, 0), (3, 0)]);
+}

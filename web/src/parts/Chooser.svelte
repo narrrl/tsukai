@@ -6,6 +6,7 @@
   import type { Batch, Group, Kind, Meta, Place, Root, Version } from '../lib/types'
   import Ghosts from './Ghosts.svelte'
   import Say from './Say.svelte'
+  import Sieve, { any, passes } from './Sieve.svelte'
   import TakeForm from './TakeForm.svelte'
 
   /** From a title to a followed group, on one screen. */
@@ -31,6 +32,9 @@
   /** Place in the group's versions. */
   let chosen = $state(0)
   let season = $state<number | null>(null)
+  let wish = $state(any())
+  /** Groups that have it that way, with only what they have of it. */
+  const fitting = $derived((groups ?? []).filter((one) => one.versions.some((way) => passes(way, wish))))
   /** `whole` takes one finished release instead of following. */
   let start = $state<'all' | 'next' | 'whole'>('all')
   let batch = $state<string>()
@@ -75,7 +79,8 @@
   }
   function pick(one: Group) {
     picked = one.name
-    choose(one.versions, over ? Math.max(0, whole(one.versions)) : 0)
+    const own = one.versions.filter((way) => passes(way, wish))
+    choose(one.versions, one.versions.indexOf(own[over ? Math.max(0, whole(own)) : 0] ?? one.versions[0]))
   }
   /** One that has ended is wanted whole, unless nobody shares that and its episodes are there. */
   function suggest(all: Group[]): Group {
@@ -107,6 +112,10 @@
     groups = found
     if (found.length) pick(suggest(found))
   })
+  function sift() {
+    if (!fitting.length) picked = undefined
+    else if (!version || !fitting.some((one) => one.name === picked) || !passes(version, wish)) pick(suggest(fitting.map((one) => ({ ...one, batches: one.versions.filter((way) => passes(way, wish)).flatMap((way) => way.batches) }))))
+  }
   const release = $derived(version?.batches.find((one) => one.source === batch))
   const holds = (one: { items: string[]; batches: { size: number | null }[] }) => [
     one.items.length && ranges(one.items),
@@ -152,8 +161,10 @@
 {#if groups && !groups.length}
   <p>Nobody has released this under a name your sources know.</p>
 {:else if groups}
+  {#if groups.length > 3}<Sieve ways={groups.flatMap((one) => one.versions)} bind:wish={() => wish, (next) => { wish = next; sift() }} />{/if}
+  {#if !fitting.length}<p>Nobody has it that way.</p>{/if}
   <ul class="list groups">
-    {#each groups as one (one.name)}
+    {#each fitting as one (one.name)}
       <li>
         <label class="tick">
           <input type="radio" name="group" checked={picked === one.name} onchange={() => pick(one)} />

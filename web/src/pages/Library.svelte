@@ -1,6 +1,7 @@
 <script lang="ts">
   import { get, picture, post } from '../lib/api'
   import { bytes, item, when } from '../lib/format'
+  import { called } from '../lib/names'
   import { route, settle } from '../lib/route.svelte'
   import { live, Task } from '../lib/task.svelte'
   import type { Tile } from '../lib/types'
@@ -45,7 +46,7 @@
     size: (a, b) => b.bytes - a.bytes,
   }
   const own = $derived((series ?? []).filter((one) => kind === 'all' || one.kind === kind))
-  const shown = $derived(own.filter((one) => one.title.toLowerCase().includes(words.trim().toLowerCase()) && tests[show](one)).sort(orders[order]))
+  const shown = $derived(own.filter((one) => called(one, words) && tests[show](one)).sort(orders[order]))
   const filters = $derived(
     (['all', 'following', 'loose', 'running', 'missing', 'untidy'] as const)
       .map((key) => [key, { all: 'All', following: 'Followed', loose: 'Not followed', running: 'Running', missing: 'With gaps', untidy: 'With leftovers' }[key], own.filter(tests[key]).length] as const)

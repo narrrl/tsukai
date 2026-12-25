@@ -1,5 +1,6 @@
 <script lang="ts">
   import { get, picture, post, put } from '../lib/api'
+  import { called } from '../lib/names'
   import { live, Task } from '../lib/task.svelte'
   import type { Collection, Layout, Settings, Story as Told, Tile } from '../lib/types'
   import Choices from './Choices.svelte'
@@ -34,7 +35,8 @@
   $effect(() => {
     if (page?.anilist) todo = count('todo')
   })
-  const shown = $derived(stories.filter(tests[show]).filter((one) => one.title.toLowerCase().includes(words.trim().toLowerCase())))
+  const names = (one: Told) => [...one.parts.map((part) => part.title), ...tiles.filter((tile) => one.series.includes(tile.id)).flatMap((tile) => [tile.title, ...tile.names])]
+  const shown = $derived(stories.filter(tests[show]).filter((one) => called({ title: one.title, names: names(one) }, words)))
   const filters = $derived(
     ([['todo', 'To do'], ['missing', 'Episodes missing'], ['double', 'Double files'], ['folders', 'Folders'], ['all', 'All']] as [string, string][])
       .map(([key, name]): [string, string] => [key, `${name} ${count(key)}`]),

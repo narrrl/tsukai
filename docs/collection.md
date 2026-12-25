@@ -33,6 +33,9 @@ only when that is turned on.
 
 - **Several films in one folder.** Each is matched by its name with the films
   around the show, even when the folder itself is matched with nothing.
+- **Films with a number**, as `Extras/Harbor Movie 2 - High Tide`. The number is
+  the place among the films and says nothing about a season. The name after it
+  says which film it is; without one, the file stays among the extras.
 - **Another show in a folder below**, or a season with a name of its own. Where
   its episodes have the same numbers as those of the first, its files go to the
   entry they are named after, and to none when the show has no such entry. They

@@ -1,6 +1,6 @@
 //! What the interface can ask for. Every route here needs a login.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use anyhow::{Context, Result as Fallible, bail};
@@ -13,6 +13,7 @@ use chrono::Datelike as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
+use tsukai_core::arrange::Into;
 use tsukai_core::edition::Edition;
 use tsukai_core::follow::Rule;
 use tsukai_core::layout;
@@ -28,7 +29,7 @@ use super::explore::Saved;
 use super::{Failure, Web, errands};
 use crate::anilist::Found;
 use crate::app::{free_space, now};
-use crate::collection::{self, Choice, Collection, Step};
+use crate::collection::{self, Choice, Collection, Home, Step};
 use crate::config::{Settings, Source};
 use crate::discover::{self, FoundSource, Latest, Offer, Review};
 use crate::propose::{self, Change, Group};
@@ -844,6 +845,8 @@ struct Looked {
 struct LookedFile {
     path: String,
     size: u64,
+    /// The folder it goes to, when that is not the one of the series.
+    folder: Option<String>,
     #[serde(flatten)]
     entry: pack::Entry,
 }
@@ -859,9 +862,17 @@ async fn read_pack(
     let mut own = vec![series.title.clone()];
     own.extend(series.meta.iter().flat_map(|meta| meta.titles.clone()));
     let read = |seasons: &[Season]| pack::read(series.kind, files, title, &own, seasons);
+    let is_clear = |pack: &Pack| pack.entries.iter().all(|entry| entry.item.is_some());
     let pack = read(&[]);
-    if pack.entries.iter().all(|entry| entry.item.is_some()) {
+    if is_clear(&pack) {
         return Ok(pack);
+    }
+    // Most shows of the library were looked up before.
+    if let Some(id) = series.meta.as_ref().and_then(|meta| meta.anilist_id) {
+        let pack = read(&collection::seasons(&web.app, id)?);
+        if is_clear(&pack) {
+            return Ok(pack);
+        }
     }
     Ok(read(&watch::seasons(&web.app, series.meta.as_ref()).await?))
 }
@@ -895,6 +906,32 @@ async fn look(State(web): Shared, Json(body): Json<Look>) -> Answer<Looked> {
         _ => read_pack(&web, &series, &title, &info.files).await?,
     };
     let find = |index: usize| info.files.iter().find(|file| file.index == index);
+    let items: Vec<(usize, Item)> = pack
+        .entries
+        .iter()
+        .filter_map(|entry| Some((entry.index, entry.item.clone()?)))
+        .collect();
+    let homes = homes(&web, &series, &info, &items).await?;
+    let mut owned: Vec<Item> = web.app.store.library(series.id)?.into_keys().collect();
+    let mut folders: HashMap<usize, String> = HashMap::new();
+    for (index, item) in &items {
+        let Some(home) = homes.get(index) else {
+            continue;
+        };
+        match &home.into {
+            Into::Series(id) if *id == series.id => {}
+            Into::Series(id) => {
+                let there = web.app.store.series(*id)?;
+                folders.extend(there.map(|there| (*index, there.title)));
+                if web.app.store.library(*id)?.contains_key(&home.item) && !owned.contains(item) {
+                    owned.push(item.clone());
+                }
+            }
+            Into::New { title, .. } => {
+                folders.insert(*index, title.clone());
+            }
+        }
+    }
     Ok(Json(Looked {
         title,
         info_hash: info.info_hash,
@@ -906,13 +943,31 @@ async fn look(State(web): Shared, Json(body): Json<Look>) -> Answer<Looked> {
                 Some(LookedFile {
                     path: file.path.clone(),
                     size: file.size,
+                    folder: folders.remove(&entry.index),
                     entry,
                 })
             })
             .collect(),
         parts: pack.parts,
-        owned: web.app.store.library(series.id)?.into_keys().collect(),
+        owned,
     }))
+}
+
+/// Where files of a torrent go when that is not the series they are for.
+async fn homes(
+    web: &Web,
+    series: &Series,
+    info: &TorrentInfo,
+    items: &[(usize, Item)],
+) -> Result<HashMap<usize, Home>, Failure> {
+    let files: Vec<(usize, String, Item)> = items
+        .iter()
+        .filter_map(|(index, item)| {
+            let file = info.files.iter().find(|file| file.index == *index)?;
+            Some((*index, file.name().to_owned(), item.clone()))
+        })
+        .collect();
+    Ok(collection::homes(&web.app, series, &files).await?)
 }
 
 #[derive(Deserialize)]
@@ -958,18 +1013,48 @@ async fn take(State(web): Shared, Json(body): Json<Take>) -> Answer<i64> {
     if picks.is_empty() {
         return Err(anyhow::anyhow!("choose at least one file").into());
     }
+    let items: Vec<(usize, Item)> = picks
+        .iter()
+        .map(|pick| (pick.index, pick.item.clone()))
+        .collect();
+    let mut homes = homes(&web, &series, &info, &items).await?;
     let new = body.goal.new.filter(|_| body.goal.series_id.is_none());
-    if let Some(new) = &new {
-        series.id = settle_series(&web, new)?;
+    // Not added when all of it turns out to be of something else.
+    let stays = picks.iter().any(|pick| {
+        let home = homes.get(&pick.index).map(|home| &home.into);
+        home.is_none_or(|into| *into == Into::Series(series.id))
+    });
+    if let Some(new) = new.as_ref().filter(|_| stays) {
+        let id = settle_series(&web, new)?;
+        for home in homes.values_mut() {
+            if home.into == Into::Series(series.id) {
+                home.into = Into::Series(id);
+            }
+        }
+        series.id = id;
     }
-    queue_picks(&web, &series, &body.source, &body.title, &info, &picks)?;
-    if let Some(new) = &new {
+    let first = queue_picks(
+        &web,
+        &series,
+        &body.source,
+        &body.title,
+        &info,
+        &picks,
+        &homes,
+    )?;
+    if let Some(new) = &new
+        && stays
+    {
         fetch_cover(&web, series.id, new.meta.as_ref()).await?;
+    }
+    if new.is_some() || !homes.is_empty() {
         look_around(&web);
     }
-    Ok(Json(series.id))
+    Ok(Json(if stays { series.id } else { first }))
 }
 
+/// Queue files for `series`, or for the ones they belong to. Tells which series
+/// the first of them is for.
 fn queue_picks(
     web: &Web,
     series: &Series,
@@ -977,36 +1062,63 @@ fn queue_picks(
     title: &str,
     info: &TorrentInfo,
     picks: &[Pick],
+    homes: &HashMap<usize, Home>,
 ) -> Result<i64, Failure> {
-    let seasons: BTreeSet<u32> = picks
-        .iter()
-        .filter_map(|pick| match pick.item {
-            Item::Episode { season, .. } => Some(season),
-            _ => None,
-        })
-        .collect();
-    let seasonal = seasons.last().copied();
-    let files = web.app.store.files(series.id)?;
-    let foldered = files
-        .iter()
-        .any(|file| layout::season_of(&file.folder).is_some());
+    let store = &web.app.store;
+    let mut parts: Vec<(Series, bool, Vec<Pick>)> = Vec::new();
+    for pick in picks {
+        let mut pick = pick.clone();
+        let (own, apart) = match homes.get(&pick.index) {
+            Some(home) => {
+                pick.item.clone_from(&home.item);
+                (
+                    collection::settle(&web.app, series.root_id, &home.into)?,
+                    true,
+                )
+            }
+            None => (series.clone(), false),
+        };
+        match parts.iter_mut().find(|(known, ..)| known.id == own.id) {
+            Some((_, all, picks)) => {
+                *all &= apart;
+                picks.push(pick);
+            }
+            None => parts.push((own, apart, vec![pick])),
+        }
+    }
     let by_entry = collection::is_by_entry(&web.app)?;
-    let flat = !foldered && propose::is_season_alone(&files, &seasons, by_entry);
-    let rule = Rule {
-        kind: series.kind,
-        titles: vec![series.title.clone()],
-        group: Release::parse(title, series.kind).group,
-        season: seasonal.filter(|season| *season > 1 || foldered),
-        flat,
-        ..Rule::default()
-    };
-    let (id, new) = watch::queue(
-        &web.app, series.id, None, &rule, source, title, info, picks, false,
-    )?;
+    let mut wanted = Vec::new();
+    for (series, apart, picks) in &parts {
+        let seasons: BTreeSet<u32> = picks
+            .iter()
+            .filter_map(|pick| match pick.item {
+                Item::Episode { season, .. } => Some(season),
+                _ => None,
+            })
+            .collect();
+        let files = store.files(series.id)?;
+        let foldered = files
+            .iter()
+            .any(|file| layout::season_of(&file.folder).is_some());
+        let alone = *apart || propose::is_season_alone(&files, &seasons, by_entry);
+        let rule = Rule {
+            kind: series.kind,
+            titles: vec![series.title.clone()],
+            group: Release::parse(title, series.kind).group,
+            season: seasons
+                .last()
+                .copied()
+                .filter(|season| *season > 1 || foldered),
+            flat: !foldered && alone,
+            ..Rule::default()
+        };
+        wanted.extend(watch::wanted(series.id, None, &rule, info, picks, false)?);
+    }
+    let (_, new) = watch::enqueue(&web.app, source, title, info, &wanted)?;
     if !new {
         return Err(anyhow::anyhow!("these files are in the queue already").into());
     }
-    Ok(id)
+    Ok(parts.first().map_or(series.id, |(series, ..)| series.id))
 }
 
 #[derive(Deserialize)]
@@ -1050,10 +1162,34 @@ async fn grab(State(web): Shared, Json(body): Json<Grab>) -> Answer<usize> {
             corrects: false,
         });
     }
+    let items: Vec<(usize, Item)> = picks
+        .iter()
+        .map(|pick| (pick.index, pick.item.clone()))
+        .collect();
+    let homes = homes(&web, &series, &info, &items).await?;
+    for (index, home) in &homes {
+        if let Into::Series(id) = home.into
+            && id != series.id
+            && web.app.store.library(id)?.contains_key(&home.item)
+        {
+            picks.retain(|pick| pick.index != *index);
+        }
+    }
     if picks.is_empty() {
         return Err(anyhow::anyhow!("the library has all of it already").into());
     }
-    queue_picks(&web, &series, &body.source, &body.title, &info, &picks)?;
+    queue_picks(
+        &web,
+        &series,
+        &body.source,
+        &body.title,
+        &info,
+        &picks,
+        &homes,
+    )?;
+    if !homes.is_empty() {
+        look_around(&web);
+    }
     Ok(Json(picks.len()))
 }
 

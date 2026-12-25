@@ -224,7 +224,7 @@ export interface Part {
 
 export interface Looked {
   title: string
-  files: { index: number; path: string; size: number; part: number; number: number | null; item: string | null }[]
+  files: { index: number; path: string; size: number; part: number; number: number | null; item: string | null; folder: string | null }[]
   parts: Part[]
   owned: string[]
 }

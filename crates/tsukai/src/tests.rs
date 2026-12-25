@@ -1448,6 +1448,8 @@ mod site {
     use axum::http::{Request, StatusCode, header};
     use serde_json::{Value, json};
     use tower::ServiceExt as _;
+    use tsukai_core::store::Meta;
+    use tsukai_core::story::{Entry, Link, Relation};
     use tsukai_drive::{Account, SessionStore};
 
     use super::*;
@@ -2027,6 +2029,205 @@ mod site {
         crate::upkeep::scan_all(&site.case.app).await.unwrap();
         assert_eq!(site.case.app.store.library(id).unwrap(), before);
         assert_eq!(before.len(), 3);
+    }
+
+    /// `Harbor`, its second season and its film, as AniList links them.
+    fn harbor_on_anilist(site: &Site) -> Vec<Meta> {
+        let one = |id: u64, title: &str, format: &str, count: u32, links: Vec<Link>| Entry {
+            id,
+            format: Some(format.into()),
+            start: Some((2000 + id as u32, 1, 1)),
+            meta: Meta {
+                anilist_id: Some(id),
+                titles: vec![title.into()],
+                count: Some(count),
+                status: Some("FINISHED".into()),
+                ..Meta::default()
+            },
+            links,
+            ..Entry::default()
+        };
+        let link = |relation, id| Link { relation, id };
+        let entries = [
+            one(
+                1,
+                "Harbor",
+                "TV",
+                2,
+                vec![link(Relation::Sequel, 2), link(Relation::SideStory, 3)],
+            ),
+            one(2, "Harbor Dawn", "TV", 2, vec![link(Relation::Prequel, 1)]),
+            one(
+                3,
+                "Harbor Gaiden: The Long Night",
+                "MOVIE",
+                1,
+                vec![link(Relation::Parent, 1)],
+            ),
+        ];
+        let store = &site.case.app.store;
+        for entry in &entries {
+            store.put_entry(entry, now()).unwrap();
+        }
+        let settings = Settings {
+            anilist: true,
+            ..site.case.app.settings().unwrap()
+        };
+        store.set_setting(Settings::KEY, &settings).unwrap();
+        entries.into_iter().map(|entry| entry.meta).collect()
+    }
+
+    fn all_of_harbor(site: &Site) -> String {
+        site.case.engine.release(
+            8,
+            "[Oak] Harbor (Season 1+2+Movie) [BD 1080p]",
+            &[
+                ("Harbor Dawn/[Oak] Harbor Dawn - 01.mkv", b"three"),
+                ("Harbor Dawn/[Oak] Harbor Dawn - 01.ass", b"text"),
+                ("Harbor Dawn/[Oak] Harbor Dawn - 02.mkv", b"four"),
+                ("Harbor/[Oak] Harbor - 01.mkv", b"one"),
+                ("Harbor/[Oak] Harbor - 02.mkv", b"two"),
+                ("Movie/[Oak] Harbor Gaiden.mkv", b"film"),
+            ],
+        );
+        format!("https://example.org/{}.torrent", "08".repeat(20))
+    }
+
+    async fn take_all(site: &mut Site, goal: &Value, source: &str) -> (Value, Value) {
+        let mut ask = goal.clone();
+        ask["source"] = json!(source);
+        let (status, looked) = site.ask("POST", "/api/look", ask.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{looked}");
+        ask["title"] = looked["title"].clone();
+        let files = looked["files"].as_array().unwrap().iter();
+        ask["files"] = files
+            .map(|file| json!({ "index": file["index"], "item": file["item"] }))
+            .collect();
+        let (status, id) = site.ask("POST", "/api/take", ask).await;
+        assert_eq!(status, StatusCode::OK, "{id}");
+        (looked, id)
+    }
+
+    const EACH_ON_ITS_OWN: [&str; 9] = [
+        "Harbor Dawn/",
+        "Harbor Dawn/Harbor Dawn - S02E01 [Oak].ass",
+        "Harbor Dawn/Harbor Dawn - S02E01 [Oak].mkv",
+        "Harbor Dawn/Harbor Dawn - S02E02 [Oak].mkv",
+        "Harbor Gaiden: The Long Night/",
+        "Harbor Gaiden: The Long Night/[Oak] Harbor Gaiden.mkv",
+        "Harbor/",
+        "Harbor/[Oak] Harbor - 01.mkv",
+        "Harbor/[Oak] Harbor - 02.mkv",
+    ];
+
+    /// Nothing was chosen, so each season and film gets a folder of its own.
+    #[tokio::test]
+    async fn a_whole_show_is_filed_entry_by_entry() {
+        let mut site = Site::new();
+        site.set_up().await;
+        let metas = harbor_on_anilist(&site);
+        let app = site.case.app.clone();
+        app.store
+            .set_meta(site.case.series, Some(&metas[0]))
+            .unwrap();
+        let source = all_of_harbor(&site);
+        let goal = json!({ "series_id": site.case.series });
+        let (looked, id) = take_all(&mut site, &goal, &source).await;
+        assert_eq!(id, json!(site.case.series));
+        let folders: Vec<&Value> = looked["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|file| &file["folder"])
+            .collect();
+        assert!(folders.contains(&&json!("Harbor Dawn")), "{looked}");
+        assert!(folders.contains(&&Value::Null), "{looked}");
+
+        site.case.work().await;
+        assert_eq!(site.case.drive.paths(), EACH_ON_ITS_OWN);
+        // A scan reads the same back, and nothing is left to move.
+        let all = || -> Vec<_> {
+            let all = app.store.all_series().unwrap().into_iter();
+            all.map(|own| {
+                (
+                    own.title,
+                    app.store
+                        .library(own.id)
+                        .unwrap()
+                        .into_keys()
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect()
+        };
+        let before = all();
+        assert_eq!(before.len(), 3, "{before:?}");
+        crate::upkeep::scan_all(&app).await.unwrap();
+        assert_eq!(all(), before);
+        let to = tsukai_core::arrange::Layout::Entries;
+        crate::collection::choose(&app, &crate::collection::Choice::Layout { to }).unwrap();
+        assert!(crate::collection::preview(&app, 1).unwrap().is_empty());
+        // All of it is known to be here when it is looked at again.
+        let (status, again) = site
+            .ask(
+                "POST",
+                "/api/look",
+                json!({ "series_id": id, "source": source }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        for file in again["files"].as_array().unwrap() {
+            let owned = again["owned"].as_array().unwrap();
+            assert!(owned.contains(&file["item"]), "{file} of {again}");
+        }
+    }
+
+    /// A stop between the download and the upload changes nothing about it.
+    #[tokio::test]
+    async fn files_of_several_series_survive_a_failing_drive() {
+        let mut site = Site::new();
+        site.set_up().await;
+        harbor_on_anilist(&site);
+        let store = &site.case.app.store;
+        store.remove_series(site.case.series).unwrap();
+        let metas = harbor_on_anilist(&site);
+        let goal = json!({ "new": {
+            "root_id": site.case.root, "title": "Harbor", "meta": metas[0],
+        } });
+        let source = all_of_harbor(&site);
+        take_all(&mut site, &goal, &source).await;
+        site.case.drive.fail_next("create_folder");
+        for _ in 0..3 {
+            site.case.work().await;
+            let app = &site.case.app;
+            for job in app.store.open_jobs().unwrap() {
+                app.store.retry_job(job.id, now()).unwrap();
+            }
+        }
+        assert_eq!(site.case.drive.paths(), EACH_ON_ITS_OWN);
+    }
+
+    /// Who wants one folder for a show gets it.
+    #[tokio::test]
+    async fn a_whole_show_stays_together_when_that_was_chosen() {
+        let mut site = Site::new();
+        site.set_up().await;
+        let metas = harbor_on_anilist(&site);
+        let store = &site.case.app.store;
+        store.set_meta(site.case.series, Some(&metas[0])).unwrap();
+        let to = tsukai_core::arrange::Layout::Seasons;
+        crate::collection::choose(&site.case.app, &crate::collection::Choice::Layout { to })
+            .unwrap();
+        let source = all_of_harbor(&site);
+        let goal = json!({ "series_id": site.case.series });
+        take_all(&mut site, &goal, &source).await;
+        site.case.work().await;
+        let paths = site.case.drive.paths();
+        assert!(
+            paths.iter().all(|path| path.starts_with("Harbor/")),
+            "{paths:?}"
+        );
+        assert!(paths.contains(&"Harbor/Season 02/".to_owned()), "{paths:?}");
     }
 
     /// Looking and leaving adds nothing, and neither does giving up again.

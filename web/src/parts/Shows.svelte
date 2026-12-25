@@ -43,8 +43,8 @@
   const group = (one: Told) => tiles.find((tile) => one.series.includes(tile.id) && tile.group)?.group ?? one.group
 
   const layouts: [Layout, string, string][] = [
-    ['seasons', 'One folder for each show', 'Harbor / Season 01, Season 02'],
     ['entries', 'A folder for each season, as AniList lists them', 'Harbor, Harbor Season 2'],
+    ['seasons', 'One folder for each show', 'Harbor / Season 01, Season 02'],
     ['as_is', 'Leave my folders as they are', ''],
   ]
   const moved = (layout: Layout) => {
@@ -94,7 +94,7 @@
           </li>
         {/each}
       </ul>
-      <p class="soft small">Any show can be an exception. Proton Stream reads both.</p>
+      <p class="soft small">Any show can be an exception. Proton Stream reads both. Until you choose, new downloads get a folder for each season, and nothing you have is moved.</p>
     </section>
   {:else}
     <p class="small">{layouts.find(([key]) => key === page!.choices.layout)?.[1]}. <button class="link" onclick={() => (choosing = true)}>Change</button></p>

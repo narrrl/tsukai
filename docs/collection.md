@@ -54,6 +54,17 @@ only when that is turned on.
 - **Files that fit nowhere.** With more than two of them, nothing is said about
   what is missing.
 
+## New downloads
+
+Files taken by hand are filed where laying the show out would move them, so
+nothing has to be moved afterwards. With a folder for each entry, a release of
+several seasons and a film goes to as many folders, and those that are not there
+yet are made. The form says which. A folder for each entry is what new downloads
+get until another layout is chosen; what is there is left alone until then.
+
+The entries have to be known for that. When AniList is off or cannot be reached,
+the seasons go into season folders of the show, and can be moved later.
+
 ## Moving files
 
 A plan is made for the layout that was chosen, shown file by file, and carried

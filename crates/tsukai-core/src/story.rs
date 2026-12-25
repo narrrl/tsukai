@@ -185,6 +185,19 @@ pub struct Part {
     pub line: usize,
 }
 
+impl Part {
+    /// How releases number an episode of it.
+    pub fn item(&self, number: u32) -> Option<Item> {
+        if let Some(item) = self.numbers.get(&number) {
+            return Some(item.clone());
+        }
+        // One that is not out yet, or that nobody knows to be.
+        let season = self.season?;
+        let number = self.before + number;
+        Some(Item::Episode { season, number })
+    }
+}
+
 /// Everything a library has, or could have, around one show.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Story {
@@ -286,6 +299,56 @@ impl Story {
             .min_by_key(|part| part.season)
             .and_then(|part| part.series)
             .or_else(|| most(&mut own))
+    }
+
+    /// The episode a release means that names a later season by its own title
+    /// and counts from there: `Harbor Low Tide - 26`, or the same as `S01E26`.
+    /// It may count on into the entries after it, or from the first season on.
+    /// Returns the entry and the
+    /// number within it.
+    pub fn episode_called(
+        &self,
+        name: &str,
+        season: Option<u32>,
+        number: u32,
+    ) -> Option<(&Part, u32)> {
+        let seasons = || self.parts.iter().filter(|part| part.role == Role::Season);
+        let called = |title: &String| layout::same_series(title, name);
+        let named = seasons().find(|part| part.titles.iter().any(called))?;
+        let first = seasons().find(|part| part.line == named.line)?;
+        // By the name of the show, a season says which one it is.
+        if first.id == named.id || season.is_some_and(|season| season != 1) || number == 0 {
+            return None;
+        }
+        let end = |part: &Part| part.count.unwrap_or(u32::MAX);
+        if let Some(within) = number.checked_sub(named.before)
+            && number > end(named)
+            && named.before > 0
+            && (1..=end(named)).contains(&within)
+        {
+            return Some((named, within));
+        }
+        let mut left = number;
+        for part in seasons().skip_while(|part| part.id != named.id) {
+            if part.line != named.line || part.season != named.season {
+                break;
+            }
+            if left <= end(part) {
+                return Some((part, left));
+            }
+            left -= end(part);
+        }
+        // Or counted from the very first episode of the show.
+        let mut left = number;
+        let mut begun = false;
+        for part in seasons().filter(|part| part.line == named.line) {
+            begun |= part.id == named.id;
+            if left <= end(part) {
+                return begun.then_some((part, left));
+            }
+            left -= end(part);
+        }
+        None
     }
 }
 

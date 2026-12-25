@@ -261,6 +261,14 @@ pub fn titles_of(app: &App, id: u64) -> Result<Vec<String>> {
     Ok(entry.map(|entry| entry.meta.titles).unwrap_or_default())
 }
 
+/// The story a series is part of. None when AniList knows nothing of it.
+pub fn story_of(app: &App, series: i64) -> Result<Option<Story>> {
+    let stories = tell(app)?.0.into_iter();
+    Ok(stories
+        .filter(|story| story.series.contains(&series))
+        .max_by_key(|story| story.parts.len()))
+}
+
 /// Files that count in a way nobody knows leave it open what is missing.
 fn is_unclear(story: &Story) -> bool {
     story.lost.len() > 2
@@ -333,7 +341,7 @@ pub struct Rename {
 }
 
 /// Where an entry stands in its show, for finding the right releases of it.
-#[derive(Debug, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Place {
     /// The season it is, counted from the first of its show.
     season: Option<u32>,
@@ -359,8 +367,9 @@ pub struct Place {
 
 impl Place {
     /// What to search for besides the entry's own names. Groups mostly write
-    /// the name of the show and the number of the season.
-    pub fn searches(&self) -> Vec<String> {
+    /// the name of the show and the number of the season. Each is a name and
+    /// what goes with it.
+    pub fn searches(&self) -> Vec<(String, String)> {
         let Some(season) = self.season else {
             return Vec::new();
         };
@@ -378,10 +387,8 @@ impl Place {
         let names = names.into_iter().take(2);
         names
             .flat_map(|name| {
-                [
-                    format!("{name} Season {season}"),
-                    format!("{name} S{season:02}"),
-                ]
+                [format!("Season {season}"), format!("S{season:02}")]
+                    .map(|rest| (name.clone(), rest))
             })
             .collect()
     }

@@ -37,6 +37,8 @@ struct State {
     unshared: bool,
     /// The site shows its last page again after the end.
     repeats: bool,
+    /// A feed ends after this many, the newest first.
+    longest: Option<usize>,
     /// Addresses of pages that were read.
     read: Vec<String>,
 }
@@ -66,6 +68,11 @@ impl FakeEngine {
             .map(|(name, body)| ((*name).to_owned(), body.to_vec()))
             .collect();
         state.torrents.insert(hash, (title.into(), files));
+    }
+
+    /// Let a feed give this many releases and no more.
+    pub fn cut_off(&self, longest: usize) {
+        self.state.lock().longest = Some(longest);
     }
 
     /// Put out what was released last at this moment.
@@ -106,6 +113,10 @@ impl Engine for FakeEngine {
             let title = entry.title.to_lowercase();
             words.split('+').all(|word| title.contains(word))
         });
+        if let Some(longest) = self.enter()?.longest {
+            feed.sort_by_key(|entry| std::cmp::Reverse(entry.published));
+            feed.truncate(longest);
+        }
         Ok(feed)
     }
 
@@ -1228,6 +1239,36 @@ async fn a_complete_series_is_done_after_a_while() {
     assert!(done());
     store.set_meta(case.series, Some(&meta(2))).unwrap();
     assert!(!done());
+}
+
+/// Said once, and not of a show that is over or not out yet.
+#[tokio::test]
+async fn a_follow_that_never_finds_anything_is_told() {
+    let case = Case::new(Kind::Anime);
+    let rule = Rule {
+        titles: vec!["Lanterns".into()],
+        ..Rule::default()
+    };
+    let store = &case.app.store;
+    let made = |days: i64| store.add_follow(case.series, &rule, now() - days * 86_400);
+    made(13).unwrap();
+    crate::upkeep::watch_late(&case.app).await.unwrap();
+    assert!(case.events(EventKind::Late).is_empty());
+    made(15).unwrap();
+    for _ in 0..2 {
+        crate::upkeep::watch_late(&case.app).await.unwrap();
+        let told = case.events(EventKind::Late);
+        assert_eq!(told.len(), 1);
+        assert!(told[0].contains("never found anything"), "{told:?}");
+    }
+    let over = tsukai_core::store::Meta {
+        status: Some("FINISHED".into()),
+        ..Default::default()
+    };
+    store.set_meta(case.series, Some(&over)).unwrap();
+    made(15).unwrap();
+    crate::upkeep::watch_late(&case.app).await.unwrap();
+    assert_eq!(case.events(EventKind::Late).len(), 1);
 }
 
 mod site {

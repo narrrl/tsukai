@@ -298,8 +298,14 @@ fn half_a_season_is_found_by_the_name_of_its_show() {
             .map(String::from)
             .into(),
     };
+    let words = |place: &Place| -> Vec<String> {
+        let searches = place.searches().into_iter();
+        searches
+            .map(|(name, rest)| format!("{name} {rest}"))
+            .collect()
+    };
     assert_eq!(
-        place.searches(),
+        words(&place),
         [
             "Harbor Season 2",
             "Harbor S02",
@@ -339,7 +345,8 @@ async fn the_first_season_is_found_behind_a_later_one() {
     // Nothing of the show is in the library.
     let place = place_of(&case.app, 11).unwrap().unwrap();
     assert!(place.is_first());
-    assert_eq!(place.searches(), ["Lanterns Season 1", "Lanterns S01"]);
+    let words = ["Season 1", "S01"].map(|rest| ("Lanterns".to_owned(), rest.to_owned()));
+    assert_eq!(place.searches(), words);
     assert_eq!((place.wanted.len(), place.into), (0, None));
     let later = place_of(&case.app, 12).unwrap().unwrap();
     assert_eq!((later.season, later.is_first()), (Some(2), false));
@@ -368,6 +375,47 @@ async fn the_first_season_is_found_behind_a_later_one() {
     assert_eq!(found(11, "Lanterns").await, titles[3..]);
     // A later one may go by any number, so a person chooses.
     assert_eq!(found(12, "Lanterns").await, titles);
+}
+
+/// A site's newest releases are all of the second season. What the page of the
+/// series shows is looked for by season too, and counted as the library does.
+#[tokio::test]
+async fn a_series_page_finds_what_newer_releases_hide() {
+    let case = harbor().await;
+    let titles = [
+        "[Elm] Harbor - S01E01 [720p]",
+        "[Elm] Harbor (Season 1) [720p] (Batch)",
+        "[Oak] Harbor Season 2 - 03 [720p]",
+        "[Oak] Harbor Season 2 - 02 [720p]",
+    ];
+    for (id, title) in titles.iter().enumerate() {
+        let file = format!("{title}.mkv");
+        case.engine.release(id as u8, title, &[(&file, b"video")]);
+    }
+    case.engine.cut_off(2);
+    case.with_source();
+    let series = case.app.store.series(case.series).unwrap().unwrap();
+    let offers = crate::discover::offers(&case.app, &series, None)
+        .await
+        .unwrap();
+    let mut found: Vec<_> = offers
+        .iter()
+        .map(|offer| {
+            let item = offer.item.as_ref().map(ToString::to_string);
+            (offer.title.as_str(), item, offer.owned)
+        })
+        .collect();
+    found.sort_by_key(|(title, ..)| titles.iter().position(|own| own == title));
+    let episode = |item: &str| Some(item.to_owned());
+    assert_eq!(
+        found,
+        [
+            (titles[0], episode("s01e01"), true),
+            (titles[1], None, false),
+            (titles[2], episode("s02e03"), false),
+            (titles[3], episode("s02e02"), true),
+        ]
+    );
 }
 
 /// Matched is not the same as looked up, and nobody has to do it by hand.

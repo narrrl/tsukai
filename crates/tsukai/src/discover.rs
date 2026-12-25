@@ -13,11 +13,12 @@ use tsukai_core::follow::{Match, Rule};
 use tsukai_core::numbers::Numbers;
 use tsukai_core::release::{Item, Kind, Release, fold, stated_seasons};
 use tsukai_core::store::Series;
+use tsukai_core::story::{Part, Role, Story};
 use tsukai_core::{layout, pack};
 use tsukai_engine::FeedEntry;
 
 use crate::app::{App, now};
-use crate::collection;
+use crate::collection::{self, Place};
 use crate::config::Source;
 use crate::propose::{self, search_address};
 use crate::watch;
@@ -118,6 +119,21 @@ pub async fn search(app: &App, kind: Kind, words: &str) -> Result<Vec<FeedEntry>
     }
 }
 
+/// Search for a name as it stands and other words. Some sites look for every
+/// word by itself and for parts of words too, so that a name of short words
+/// finds nearly everything. Not all of them know phrases.
+async fn search_phrase(app: &App, kind: Kind, name: &str, rest: &str) -> Result<Vec<FeedEntry>> {
+    let name = name.replace('"', " ");
+    let name = name.trim();
+    if name.contains(' ') {
+        let found = search(app, kind, format!("\"{name}\" {rest}").trim()).await?;
+        if !found.is_empty() {
+            return Ok(found);
+        }
+    }
+    search(app, kind, format!("{name} {rest}").trim()).await
+}
+
 /// Everything the sources have of one AniList entry: what goes by its own name,
 /// and what goes by the name of its show and the number of the season.
 ///
@@ -139,8 +155,8 @@ pub async fn search_entry(app: &App, id: u64, names: &[String]) -> Result<Vec<Fe
         }
     }
     if let Some(place) = collection::place_of(app, id)? {
-        for words in place.searches() {
-            for entry in search(app, Kind::Anime, &words).await? {
+        for (name, rest) in place.searches() {
+            for entry in search_phrase(app, Kind::Anime, &name, &rest).await? {
                 let new = !found.iter().any(|own| own.source == entry.source);
                 if new && place.is_in(&entry.title) {
                     found.push(entry);
@@ -299,21 +315,22 @@ pub struct Offer {
 pub async fn offers(app: &App, series: &Series, words: Option<&str>) -> Result<Vec<Offer>> {
     let files = app.store.files(series.id)?;
     let titles = propose::titles(series, &files);
+    let story = match series.kind {
+        Kind::Anime => collection::story_of(app, series.id)?,
+        Kind::Manga | Kind::Other => None,
+    };
     let entries = match words {
         Some(words) => search(app, series.kind, words).await?,
-        None => {
-            let mut found = Vec::new();
-            for title in titles.iter().take(4) {
-                found = search(app, series.kind, title).await?;
-                found.retain(|entry| is_titled(&entry.title, series.kind, &titles));
-                if !found.is_empty() {
-                    break;
-                }
-            }
-            found
-        }
+        None => releases(app, series, &titles, story.as_ref()).await?,
     };
     let library = app.store.library(series.id)?;
+    // Its other seasons may be in folders of their own.
+    let elsewhere: BTreeSet<Item> = story
+        .iter()
+        .flat_map(|story| &story.parts)
+        .filter(|part| part.role == Role::Season)
+        .flat_map(|part| part.held.keys().filter_map(|number| part.item(*number)))
+        .collect();
     let known = numbers(app, series, &titles, &entries).await?;
     let mut offers: Vec<Offer> = entries
         .into_iter()
@@ -322,6 +339,18 @@ pub async fn offers(app: &App, series: &Series, words: Option<&str>) -> Result<V
             if release.unreadable {
                 return None;
             }
+            // Under the name of a season, episode one is the first of that.
+            let called = release
+                .aliases
+                .iter()
+                .filter(|_| !release.batch)
+                .find_map(|alias| {
+                    let story = story.as_ref()?;
+                    story.episode_called(&alias.title, alias.season, alias.episode?)
+                });
+            let placed = called.and_then(|(part, number)| {
+                Some((part.item(number)?, part.held.contains_key(&number)))
+            });
             // `Harbor Dawn - 01` is not episode one of Harbor.
             let sequel = series.kind == Kind::Anime
                 && release
@@ -338,8 +367,15 @@ pub async fn offers(app: &App, series: &Series, words: Option<&str>) -> Result<V
                     }
                     item => Some(item),
                 });
+            let (item, held) = match placed {
+                Some((item, held)) => (Some(item), held),
+                None => (item, false),
+            };
             Some(Offer {
-                owned: item.as_ref().is_some_and(|item| library.contains_key(item)),
+                owned: held
+                    || item
+                        .as_ref()
+                        .is_some_and(|item| library.contains_key(item) || elsewhere.contains(item)),
                 item,
                 seasons: stated_seasons(&entry.title, &release),
                 batch: release.batch,
@@ -356,6 +392,73 @@ pub async fn offers(app: &App, series: &Series, words: Option<&str>) -> Result<V
         .collect();
     offers.sort_by_key(|offer| std::cmp::Reverse(offer.published));
     Ok(offers)
+}
+
+/// An answer this long may have been cut off. Sites give 50 to 100 releases,
+/// the newest first.
+const CUT_OFF: usize = if cfg!(test) { 2 } else { 50 };
+
+/// What the sources have under the names of a series. Where newer releases may
+/// have pushed out its own, it is looked for by season as well.
+async fn releases(
+    app: &App,
+    series: &Series,
+    titles: &[String],
+    story: Option<&Story>,
+) -> Result<Vec<FeedEntry>> {
+    let mut found: Vec<FeedEntry> = Vec::new();
+    let mut cut_off = false;
+    for title in titles.iter().take(4) {
+        found = search(app, series.kind, title).await?;
+        cut_off |= found.len() >= CUT_OFF;
+        found.retain(|entry| is_titled(&entry.title, series.kind, titles));
+        if !found.is_empty() {
+            break;
+        }
+    }
+    if !found.is_empty() && !cut_off {
+        return Ok(found);
+    }
+    let own = series.meta.as_ref().and_then(|meta| meta.anilist_id);
+    let mut parts: Vec<&Part> = story
+        .iter()
+        .flat_map(|story| &story.parts)
+        .filter(|part| part.role == Role::Season)
+        .filter(|part| part.series == Some(series.id) || Some(part.id) == own)
+        .collect();
+    // Those that lack something first; each costs a few searches.
+    parts.sort_by_key(|part| part.wanted.is_empty());
+    let mut searches: Vec<(String, String, Option<Place>)> = Vec::new();
+    if cut_off && let Some(title) = titles.first() {
+        searches.push((title.clone(), String::new(), None));
+    }
+    for part in parts.into_iter().take(2) {
+        let Some(place) = collection::place_of(app, part.id)? else {
+            continue;
+        };
+        for (name, rest) in place.searches() {
+            searches.push((name, rest, Some(place.clone())));
+        }
+    }
+    for (name, rest, place) in searches {
+        let more = match search_phrase(app, series.kind, &name, &rest).await {
+            Ok(more) => more,
+            // What was found is worth showing.
+            Err(e) if !found.is_empty() => {
+                tracing::warn!("a search for {name:?} failed: {e:#}");
+                break;
+            }
+            Err(e) => return Err(e),
+        };
+        for entry in more {
+            let new = !found.iter().any(|own| own.source == entry.source);
+            let named = is_titled(&entry.title, series.kind, titles);
+            if new && (named || place.as_ref().is_some_and(|own| own.is_in(&entry.title))) {
+                found.push(entry);
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// What is known of the numbers of every group's seasons.

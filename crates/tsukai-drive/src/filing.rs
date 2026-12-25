@@ -55,7 +55,11 @@ pub async fn file(drive: &dyn Drive, filing: &Filing<'_>) -> Result<Filed> {
     };
 
     let there = drive.children(&parent).await?;
-    let namesake = there.iter().find(|entry| entry.name == *name);
+    let namesake = match there.into_iter().find(|entry| entry.name == *name) {
+        // Its true size says whether it is this very file.
+        Some(same) if !same.folder => drive.entry(&same.uid).await?,
+        other => other,
+    };
     let entry = match (namesake, filing.corrects) {
         (Some(same), _) if !same.folder && same.size == size => same.clone(),
         (Some(same), Some(old)) if same.uid == old => {

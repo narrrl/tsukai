@@ -34,7 +34,7 @@ use crate::config::{Settings, Source};
 use crate::discover::{self, FoundSource, Latest, Offer, Review};
 use crate::propose::{self, Change, Group};
 use crate::watch::Verdict;
-use crate::{pipeline, upkeep, watch};
+use crate::{openings, pipeline, upkeep, watch};
 
 type Answer<T> = Result<Json<T>, Failure>;
 type Shared = State<Arc<Web>>;
@@ -57,6 +57,8 @@ pub fn routes() -> Router<Arc<Web>> {
         .route("/series/{id}/rename", post(rename_series))
         .route("/series/{id}/merge", post(merge_series))
         .route("/series/{id}/tidy", get(tidy))
+        .route("/series/{id}/openings", post(fetch_openings))
+        .route("/series/{id}/openings/bring", post(bring_openings))
         .route("/series/{id}/changes", post(change))
         .route("/series/{id}/proposal", get(proposal))
         .route("/follows", post(add_follow))
@@ -161,6 +163,8 @@ async fn home(State(web): Shared) -> Answer<Value> {
         "roots": store.roots()?.len(),
         "sources": web.app.settings()?.sources.len(),
         "looked_back": looked_back,
+        "openings": openings::gaps(&web.app)?,
+        "unread": store.unread_heads()?.len(),
         "followed": store.follows()?.iter().filter(|follow| follow.enabled).count(),
         "engine": engine.as_ref().ok(),
         "engine_error": engine.as_ref().err().map(|e| format!("{e:#}")),
@@ -401,6 +405,10 @@ async fn one_series(State(web): Shared, Path(id): Path<i64>) -> Answer<Value> {
             Some(missing) => missing,
             None => propose::missing(&series, &items),
         },
+        "openings": openings::gaps(&web.app)?
+            .into_iter()
+            .filter(|gap| gap.series == id)
+            .collect::<Vec<_>>(),
         "cover": store.cover(id)?.is_some(),
         "series": series,
         "files": files,
@@ -602,6 +610,31 @@ async fn change(
 ) -> Answer<()> {
     propose::apply(&web.app, &series(&web, id)?, &changes).await?;
     Ok(Json(()))
+}
+
+/// A release to take openings and endings from.
+#[derive(Deserialize)]
+struct Origin {
+    source: String,
+    #[serde(default)]
+    title: String,
+}
+
+async fn fetch_openings(
+    State(web): Shared,
+    Path(id): Path<i64>,
+    Json(body): Json<Origin>,
+) -> Answer<usize> {
+    let series = series(&web, id)?;
+    Ok(Json(
+        openings::fetch(&web.app, &series, &body.source, &body.title).await?,
+    ))
+}
+
+/// Move those that lie elsewhere beside their episodes.
+async fn bring_openings(State(web): Shared, Path(id): Path<i64>) -> Answer<usize> {
+    let series = series(&web, id)?;
+    Ok(Json(openings::bring(&web.app, &series).await?))
 }
 
 // The collection as a whole

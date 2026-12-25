@@ -21,7 +21,7 @@ use tsukai_drive::{Conflict, Filing, is_signed_out};
 use tsukai_engine::{AddTorrent, TorrentStatus, torrent_folder};
 
 use crate::app::{App, disk_size, free_space, now};
-use crate::watch;
+use crate::{openings, watch};
 
 /// How often a step is tried before a person is asked to look.
 const ATTEMPTS: u32 = 8;
@@ -292,6 +292,7 @@ async fn upload(app: &App, job: &Job) -> Result<()> {
         return Ok(());
     }
     let mut filed = Vec::new();
+    let mut left_out = Vec::new();
     // Videos before their subtitles, whose names follow.
     let mut files: Vec<&JobFile> = job.files.iter().collect();
     files.sort_by_key(|file| file.companion);
@@ -299,15 +300,24 @@ async fn upload(app: &App, job: &Job) -> Result<()> {
         if file.state != FileState::Wanted {
             continue;
         }
-        let file = &with_its_episode(app, job, file, &links).await?;
+        let (file, beside) = match with_its_episode(app, job, file, &links).await? {
+            Beside::Episode(file) => (file, None),
+            Beside::Library(file, place) => (file, Some(place)),
+            Beside::Nothing => {
+                app.store.file_left_out(job.id, file.index)?;
+                left_out.push(file.series_id);
+                continue;
+            }
+        };
+        let file = &file;
         let series = app
             .store
             .series(file.series_id)?
             .context("the series is gone")?;
-        match put_away(app, job, file, &series).await {
+        match put_away(app, job, file, &series, beside).await {
             Ok(uid) => {
                 app.store.file_filed(job.id, file.index, &uid)?;
-                if !file.companion {
+                if !file.companion || openings::is_asked_for(file) {
                     filed.push((series.clone(), file.item.clone()));
                 }
             }
@@ -326,6 +336,15 @@ async fn upload(app: &App, job: &Job) -> Result<()> {
         }
     }
     announce(app, job, &filed);
+    if let Some(series) = left_out.first() {
+        let text = format!(
+            "{}: {} of its openings and endings are not the ones your episodes are played with, \
+             so they were left out.",
+            job.title,
+            left_out.len()
+        );
+        app.note(EventKind::Info, Some(*series), &text);
+    }
     let job = app.store.job(job.id)?.context("the job is gone")?;
     if job.state != JobState::Uploading {
         // Cancelled, or asked for more, while the last file went up.
@@ -428,11 +447,21 @@ async fn fetch_linked(app: &App, job: &Job, links: &Links) -> Result<bool> {
     Ok(added)
 }
 
+/// What a file goes with.
+enum Beside {
+    /// Its own rule says where it goes, or that of an episode of its job.
+    Episode(JobFile),
+    /// Episodes that were in the library before.
+    Library(JobFile, Place),
+    /// An opening that was asked for and that no episode is played with.
+    Nothing,
+}
+
 /// An opening or ending goes where an episode is that plays it.
-async fn with_its_episode(app: &App, job: &Job, file: &JobFile, links: &Links) -> Result<JobFile> {
+async fn with_its_episode(app: &App, job: &Job, file: &JobFile, links: &Links) -> Result<Beside> {
     let mut file = file.clone();
     if !file.companion || !naming::is_video_file(&file.path) {
-        return Ok(file);
+        return Ok(Beside::Episode(file));
     }
     let uid = head_of(app, job, &file, matroska::uid_of).await?;
     let episode = links
@@ -443,8 +472,21 @@ async fn with_its_episode(app: &App, job: &Job, file: &JobFile, links: &Links) -
         file.series_id = episode.series_id;
         file.item = episode.item.clone();
         file.rule = episode.rule.clone();
+        return Ok(Beside::Episode(file));
     }
-    Ok(file)
+    let name = file.path.rsplit('/').next().unwrap_or(&file.path);
+    let lacking = match uid {
+        Some(uid) => openings::place_for(app, uid, name)?,
+        None => None,
+    };
+    Ok(match lacking {
+        Some((series, place)) => {
+            file.series_id = series;
+            Beside::Library(file, place)
+        }
+        None if openings::is_asked_for(&file) => Beside::Nothing,
+        None => Beside::Episode(file),
+    })
 }
 
 /// Resolves once a job that is being uploaded has been cancelled, or its
@@ -529,7 +571,13 @@ fn locate(downloads: &Path, info_hash: &str, path: &str) -> Result<PathBuf> {
     Ok(found)
 }
 
-async fn put_away(app: &App, job: &Job, file: &JobFile, series: &Series) -> Result<String> {
+async fn put_away(
+    app: &App,
+    job: &Job,
+    file: &JobFile,
+    series: &Series,
+    beside: Option<Place>,
+) -> Result<String> {
     let from = locate(&app.downloads, &job.info_hash, &file.path)?;
     let size = std::fs::metadata(&from)?.len();
     if size != file.size {
@@ -539,8 +587,9 @@ async fn put_away(app: &App, job: &Job, file: &JobFile, series: &Series) -> Resu
         );
     }
     let book = inspect(file, &from).await?;
-    let place =
-        place(job, file, series).ok_or_else(|| Unusable("no name could be found for it".into()))?;
+    let place = beside
+        .or_else(|| place(job, file, series))
+        .ok_or_else(|| Unusable("no name could be found for it".into()))?;
 
     let _folders = app.folders.lock().await;
     let shelf = app.shelf.lock().await;

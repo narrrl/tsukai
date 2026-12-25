@@ -78,6 +78,13 @@ reads its chapters. When they link to other files, the openings and endings of
 the release are downloaded as well and filed beside the episodes that play them.
 Otherwise they are left out. They never count as an episode or a film.
 
+Tsukai also reads the chapters of the videos you have, once for each file. The
+first round over a large library takes a while. The start page then
+names every series with episodes that lack an opening or ending. The page of the
+series offers to move the file, when it lies in another folder, or to download
+it. Only the release the episodes came from has the ones that fit; what does not
+fit is left out.
+
 ## Moving files
 
 A plan is made for the layout that was chosen, shown file by file, and carried

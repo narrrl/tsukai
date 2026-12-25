@@ -322,6 +322,19 @@ export interface Decision {
   }
 }
 
+/** A folder whose episodes are played with files that are not in it. */
+export interface Gap {
+  series: number
+  title: string
+  folder: string
+  episodes: number
+  /** How many of those files are nowhere in the library. */
+  gone: number
+  /** Those that lie in another folder. */
+  near: { uid: string; name: string; series: string; folder: string }[]
+  origins: { source: string; title: string }[]
+}
+
 export interface Home {
   events: { id: number; at: number; kind: string; series_id: number | null; text: string }[]
   decisions: Decision[]
@@ -341,6 +354,9 @@ export interface Home {
   scan_errors: string[]
   /** Look backs whose finds wait for a choice. */
   looked_back: { series: number; title: string; count: number; bytes: number }[]
+  openings: Gap[]
+  /** Videos whose chapters have not been read yet. */
+  unread: number
 }
 
 /** A site to look at, with `{query}`, `{user}` and `{page}` left open. */

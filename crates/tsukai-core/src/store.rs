@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::edition::Edition;
 use crate::errand::{Errand, Place, Progress, Told};
 use crate::follow::Rule;
+use crate::matroska::SegmentUid;
 use crate::plan::{Library, Owned};
 use crate::release::{Item, Kind};
 use crate::story::{Aired, Entry};
@@ -27,6 +28,7 @@ const STEPS: &[Step] = &[
     Step::Sql(include_str!("schema-2.sql")),
     Step::Sql(include_str!("schema-3.sql")),
     Step::Sql(include_str!("schema-4.sql")),
+    Step::Sql(include_str!("schema-5.sql")),
 ];
 /// "TSUK"
 const SCHEMA: Schema = Schema::new(STEPS).application_id(0x5453_554b);
@@ -179,6 +181,13 @@ pub struct KnownEntry {
     pub entry: Entry,
     pub fetched_at: i64,
     pub numbered_at: Option<i64>,
+}
+
+/// Which segment a video is, and which others its chapters are played from.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KnownHead {
+    pub own: Option<SegmentUid>,
+    pub links: Vec<SegmentUid>,
 }
 
 /// A series folder as a scan found it.
@@ -957,6 +966,75 @@ impl Store {
         Ok(())
     }
 
+    /// Videos whose head has not been read, or was before they were changed.
+    /// Only a Matroska file has one worth reading.
+    pub fn unread_heads(&self) -> Result<Vec<LibraryFile>> {
+        self.all(
+            "SELECT f.* FROM files f
+             JOIN series s ON s.id = f.series_id JOIN roots r ON r.id = s.root_id
+             LEFT JOIN heads h ON h.uid = f.uid AND h.size = f.size
+             WHERE r.kind = 'anime' AND f.leftover = 0 AND lower(f.name) LIKE '%.mkv'
+             AND h.uid IS NULL ORDER BY s.title, f.folder, f.name",
+            [],
+            library_file,
+        )
+    }
+
+    pub fn put_head(
+        &self,
+        uid: &str,
+        size: u64,
+        own: Option<SegmentUid>,
+        links: &[SegmentUid],
+    ) -> Result<()> {
+        self.run(
+            "INSERT OR REPLACE INTO heads (uid, size, own, links) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                uid,
+                size as i64,
+                own.map(|own| own.to_vec()),
+                links.concat()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// What is known of the heads of videos, by their id in Drive.
+    pub fn heads(&self) -> Result<HashMap<String, KnownHead>> {
+        let read = |row: &Row<'_>| -> rusqlite::Result<(String, KnownHead)> {
+            let own: Option<Vec<u8>> = row.get("own")?;
+            let links: Vec<u8> = row.get("links")?;
+            let head = KnownHead {
+                own: own.and_then(|own| own.try_into().ok()),
+                links: links.as_chunks().0.to_vec(),
+            };
+            Ok((row.get("uid")?, head))
+        };
+        Ok(self
+            .all("SELECT * FROM heads", [], read)?
+            .into_iter()
+            .collect())
+    }
+
+    /// Drop what was read of files that are gone.
+    pub fn forget_heads(&self) -> Result<()> {
+        self.run(
+            "DELETE FROM heads WHERE uid NOT IN (SELECT uid FROM files)",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// The release a file in Drive came from: its source and its title.
+    pub fn origin(&self, uid: &str) -> Result<Option<(String, String)>> {
+        self.one(
+            "SELECT j.source, j.title FROM job_files f JOIN jobs j ON j.id = f.job_id
+             WHERE f.node_uid = ?1 ORDER BY j.id DESC LIMIT 1",
+            [uid],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+    }
+
     pub fn forget_file(&self, uid: &str) -> Result<()> {
         self.run("DELETE FROM files WHERE uid = ?1", [uid])?;
         Ok(())
@@ -1338,6 +1416,16 @@ impl Store {
             "UPDATE job_files SET state = 'filed', node_uid = ?3, error = NULL
              WHERE job_id = ?1 AND idx = ?2",
             params![job_id, index as i64, node_uid],
+        )?;
+        Ok(())
+    }
+
+    /// Done with a file that turned out to be of no use.
+    pub fn file_left_out(&self, job_id: i64, index: usize) -> Result<()> {
+        self.run(
+            "UPDATE job_files SET state = 'filed', node_uid = NULL, error = NULL
+             WHERE job_id = ?1 AND idx = ?2",
+            params![job_id, index as i64],
         )?;
         Ok(())
     }

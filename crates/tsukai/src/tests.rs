@@ -44,6 +44,8 @@ struct State {
 pub struct FakeEngine {
     state: Mutex<State>,
     downloads: std::path::PathBuf,
+    /// Held by a test, it keeps a torrent from being taken in.
+    gate: tokio::sync::Mutex<()>,
 }
 
 impl FakeEngine {
@@ -151,8 +153,9 @@ impl Engine for FakeEngine {
 
     /// Everything asked for is there at once.
     async fn add(&self, torrent: &AddTorrent) -> Result<()> {
+        self.enter()?.adds += 1;
+        drop(self.gate.lock().await);
         let mut state = self.enter()?;
-        state.adds += 1;
         let (_, files) = &state.torrents[&torrent.info_hash];
         for index in &torrent.files {
             let path = self
@@ -221,6 +224,7 @@ impl Case {
         let engine = Arc::new(FakeEngine {
             state: Mutex::default(),
             downloads: dir.path().join("downloads"),
+            gate: tokio::sync::Mutex::default(),
         });
         std::fs::create_dir(dir.path().join("downloads")).unwrap();
         let app = Self::boot(store, &drive, &engine);
@@ -439,6 +443,107 @@ async fn a_crash_at_any_step_changes_nothing_in_the_end() {
             assert_eq!(case.states(), [JobState::Cleaned], "{step} after {skipped}");
         }
     }
+}
+
+/// Cancelled while its file is on the way to Drive: the file does not arrive,
+/// and nothing brings the job back.
+#[tokio::test]
+async fn a_job_cancelled_during_its_upload_stays_cancelled() {
+    let mut case = Case::new(Kind::Anime);
+    case.follow(season_three());
+    let pack = [
+        ("[Oak] Harbor - S03E12.mkv", b"video" as &[u8]),
+        ("[Oak] Harbor - S03E13.mkv", b"video"),
+    ];
+    case.engine.release(1, "[Oak] Harbor S03 (Batch)", &pack);
+    watch::poll(&case.app).await.unwrap();
+    case.drive.stall_uploads(true);
+    let app = case.app.clone();
+    let work = tokio::spawn(async move {
+        for _ in 0..3 {
+            pipeline::advance(&app).await.unwrap();
+        }
+    });
+    case.drive.stalled().await;
+    assert_eq!(case.states(), [JobState::Uploading]);
+    // One that waits meanwhile is cancelled before its turn.
+    let title = "[Oak] Harbor - S03E14";
+    case.engine
+        .release(2, title, &[("[Oak] Harbor - S03E14.mkv", b"video")]);
+    case.app.feeds.wake();
+    watch::poll(&case.app).await.unwrap();
+    pipeline::cancel(&case.app, 2).await.unwrap();
+
+    pipeline::cancel(&case.app, 1).await.unwrap();
+    let patience = std::time::Duration::from_secs(10);
+    tokio::time::timeout(patience, work).await.unwrap().unwrap();
+    // The library is free again.
+    assert!(case.app.shelf.try_lock().is_ok());
+    assert!(case.app.uploading.lock().is_none());
+
+    case.drive.stall_uploads(false);
+    case.run().await;
+    case.restart();
+    case.run().await;
+    assert_eq!(case.states(), [JobState::Cancelled, JobState::Cancelled]);
+    assert_eq!(case.drive.uploads(), 0);
+    assert_eq!(case.engine.state.lock().adds, 1);
+    assert!(case.events(EventKind::Held).is_empty());
+}
+
+/// Cancelled while the engine still looks for the torrent.
+#[tokio::test]
+async fn a_job_cancelled_before_the_engine_has_it_is_taken_out_again() {
+    let case = Case::new(Kind::Anime);
+    case.follow(season_three());
+    let title = "[Oak] Harbor - S03E12";
+    case.engine
+        .release(1, title, &[("[Oak] Harbor - S03E12.mkv", b"video")]);
+    watch::poll(&case.app).await.unwrap();
+    let gate = case.engine.gate.lock().await;
+    let app = case.app.clone();
+    let work = tokio::spawn(async move { pipeline::advance(&app).await });
+    while case.engine.state.lock().adds == 0 {
+        tokio::task::yield_now().await;
+    }
+    pipeline::cancel(&case.app, 1).await.unwrap();
+    drop(gate);
+    work.await.unwrap().unwrap();
+    assert_eq!(case.states(), [JobState::Cancelled]);
+    assert!(case.engine.state.lock().running.is_empty());
+}
+
+/// Neither a pause nor another rule brings back what the owner cancelled.
+#[tokio::test]
+async fn what_was_cancelled_does_not_come_back_by_itself() {
+    let case = Case::new(Kind::Anime);
+    let id = case.follow(season_three());
+    let title = "[Oak] Harbor - S03E12";
+    case.engine
+        .release(1, title, &[("[Oak] Harbor - S03E12.mkv", b"video")]);
+    watch::poll(&case.app).await.unwrap();
+    pipeline::cancel(&case.app, 1).await.unwrap();
+
+    let rule = case.app.store.follow(id).unwrap().unwrap().rule;
+    for enabled in [false, true] {
+        case.app.store.update_follow(id, &rule, enabled).unwrap();
+        case.run().await;
+    }
+    assert_eq!(case.states(), [JobState::Cancelled]);
+
+    let other = Rule {
+        corrections: !rule.corrections,
+        ..rule
+    };
+    case.app.store.update_follow(id, &other, true).unwrap();
+    case.run().await;
+    assert_eq!(case.states(), [JobState::Cancelled]);
+
+    // A new follow is a new wish.
+    case.app.store.remove_follow(id).unwrap();
+    case.follow(season_three());
+    case.run().await;
+    assert_eq!(case.states(), [JobState::Cleaned]);
 }
 
 #[tokio::test]

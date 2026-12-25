@@ -45,6 +45,10 @@ pub async fn advance(app: &App) -> Result<()> {
         }
     };
     for job in jobs {
+        // As it is now: the ones before may have taken hours.
+        let Some(job) = app.store.job(job.id)? else {
+            continue;
+        };
         if job.retry_at > now() {
             continue;
         }
@@ -114,6 +118,15 @@ fn failed(app: &App, job: &Job, error: &anyhow::Error) -> Result<()> {
         app.tell_signed_out();
         return Ok(());
     }
+    if app
+        .store
+        .job(job.id)?
+        .is_none_or(|own| own.state != job.state)
+    {
+        // Cancelled in the middle of it, which takes its files away.
+        tracing::debug!(job = job.id, "was given up: {error:#}");
+        return Ok(());
+    }
     let text = format!("{error:#}");
     tracing::warn!(job = job.id, "{}: {text}", job.title);
     let attempt = job.attempts + 1;
@@ -170,7 +183,8 @@ async fn start(
         .filter(|file| status.is_some() || file.state != FileState::Filed)
         .collect();
     if files.iter().all(|file| file.state == FileState::Filed) {
-        app.store.set_job(job.id, JobState::Seeding, now())?;
+        app.store
+            .step_job(job.id, job.state, JobState::Seeding, now())?;
         return Ok(());
     }
     let coming: u64 = files
@@ -212,14 +226,22 @@ async fn start(
             files: files.iter().map(|file| file.index).collect(),
         })
         .await?;
-    app.store.set_job(job.id, JobState::Downloading, now())?;
+    let started = app
+        .store
+        .step_job(job.id, job.state, JobState::Downloading, now())?;
+    let state = app.store.job(job.id)?.map(|own| own.state);
+    if !started && state == Some(JobState::Cancelled) {
+        // It was cancelled before the engine had it.
+        app.engine.remove(&job.info_hash).await?;
+    }
     Ok(())
 }
 
 async fn check(app: &App, job: &Job, status: Option<&TorrentStatus>) -> Result<()> {
     let Some(status) = status else {
         // The engine lost its state. Files on disk are found again.
-        app.store.set_job(job.id, JobState::Queued, now())?;
+        app.store
+            .step_job(job.id, job.state, JobState::Queued, now())?;
         return Ok(());
     };
     if let Some(error) = &status.error {
@@ -233,7 +255,8 @@ async fn check(app: &App, job: &Job, status: Option<&TorrentStatus>) -> Result<(
         .map(|file| file.size)
         .sum();
     if status.finished && status.total >= wanted {
-        app.store.set_job(job.id, JobState::Uploading, now())?;
+        app.store
+            .step_job(job.id, job.state, JobState::Uploading, now())?;
         app.nudge.notify_one();
     }
     Ok(())
@@ -275,13 +298,36 @@ async fn upload(app: &App, job: &Job) -> Result<()> {
     }
     announce(app, job, &filed);
     let job = app.store.job(job.id)?.context("the job is gone")?;
+    if job.state != JobState::Uploading {
+        // Cancelled, or asked for more, while the last file went up.
+        return Ok(());
+    }
     if job.files.iter().any(|file| file.state == FileState::Held) {
         app.store
             .hold_job(job.id, "some of its files need a look", now())?;
     } else if job.files.iter().all(|file| file.state == FileState::Filed) {
-        app.store.set_job(job.id, JobState::Seeding, now())?;
+        app.store
+            .step_job(job.id, job.state, JobState::Seeding, now())?;
     }
     Ok(())
+}
+
+/// Resolves once a job that is being uploaded has been cancelled.
+async fn given_up(app: &App, id: i64) -> Result<()> {
+    loop {
+        let told = app.cancelled.notified();
+        tokio::pin!(told);
+        // Before the look, so nothing in between is missed.
+        told.as_mut().enable();
+        if app
+            .store
+            .job(id)?
+            .is_none_or(|own| own.state == JobState::Cancelled)
+        {
+            return Ok(());
+        }
+        told.await;
+    }
 }
 
 /// One line for each series, however many files arrived.
@@ -387,19 +433,22 @@ async fn put_away(app: &App, job: &Job, file: &JobFile, series: &Series) -> Resu
             && owned.is_corrected_by(&file.rule, file.version, &edition)
     });
     *app.uploading.lock() = Some((job.id, file.index));
-    let filed = tsukai_drive::file(
-        &*app.drive,
-        &Filing {
-            kind: series.kind,
-            root: &root.uid,
-            series_folder: series.folder_uid.as_deref(),
-            series_title: &series.title,
-            place: &place,
-            from: &from,
-            corrects: earlier.map(|old| old.uid.as_str()),
-        },
-    )
-    .await;
+    let filing = Filing {
+        kind: series.kind,
+        root: &root.uid,
+        series_folder: series.folder_uid.as_deref(),
+        series_title: &series.title,
+        place: &place,
+        from: &from,
+        corrects: earlier.map(|old| old.uid.as_str()),
+    };
+    let filed = tokio::select! {
+        biased;
+        gone = given_up(app, job.id) => {
+            gone.and_then(|()| bail!("it was cancelled on its way to Drive"))
+        }
+        filed = tsukai_drive::file(&*app.drive, &filing) => filed,
+    };
     *app.uploading.lock() = None;
     let filed = filed?;
 
@@ -618,16 +667,19 @@ async fn clean(app: &App, torrents: &HashMap<String, TorrentStatus>) -> Result<(
             tracing::warn!(job = id, "could not clean up: {e:#}");
             continue;
         }
-        app.store.set_job(id, JobState::Cleaned, now())?;
+        app.store
+            .step_job(id, JobState::Seeding, JobState::Cleaned, now())?;
     }
     Ok(())
 }
 
-/// Give a job up. What it has filed stays in Drive.
+/// Give a job up. What it has filed stays in Drive, and a file on its way there
+/// does not arrive.
 pub async fn cancel(app: &App, id: i64) -> Result<()> {
     let job = app.store.job(id)?.context("no such job")?;
     app.engine.remove(&job.info_hash).await?;
     app.store.set_job(id, JobState::Cancelled, now())?;
+    app.cancelled.notify_waiters();
     // A series that was only added for this is not in the library.
     app.store.forget_bare()?;
     Ok(())

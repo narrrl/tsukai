@@ -28,8 +28,17 @@ const TICK: Duration = Duration::from_secs(5);
 struct Running {
     config: EngineConfig,
     fetcher: Fetcher,
-    /// `None` while the session starts again on another port.
-    torrents: RwLock<Option<Torrents>>,
+    /// `None` while the session starts again on another port. Only held for a
+    /// moment: a magnet link may take minutes, and whoever wants to write in
+    /// the meantime would keep everybody else out as well.
+    torrents: RwLock<Option<Arc<Torrents>>>,
+}
+
+impl Running {
+    async fn session(&self) -> Result<Arc<Torrents>> {
+        let torrents = self.torrents.read().await;
+        torrents.clone().context("the session is starting")
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -123,7 +132,7 @@ pub async fn run(config: EngineConfig, stop: impl Future<Output = ()> + Send) ->
     tracing::info!(port, device = config.device, "torrent session started");
     let running = Arc::new(Running {
         fetcher: Fetcher::new(config.device.as_deref(), config.allow_private_sources)?,
-        torrents: RwLock::new(Some(torrents)),
+        torrents: RwLock::new(Some(Arc::new(torrents))),
         config,
     });
 
@@ -203,7 +212,7 @@ async fn watch(running: Arc<Running>) -> Result<()> {
         if let Some(old) = torrents.take() {
             old.stop().await;
         }
-        *torrents = Some(Torrents::start(&running.config, port).await?);
+        *torrents = Some(Arc::new(Torrents::start(&running.config, port).await?));
     }
 }
 
@@ -310,48 +319,34 @@ async fn inspect(
     Json(url): Json<Address>,
 ) -> Answer<TorrentInfo> {
     let source = running.source(&url.address).await?;
-    let torrents = running.torrents.read().await;
-    let torrents = torrents.as_ref().context("the session is starting")?;
-    Ok(Json(torrents.inspect(source).await?))
+    Ok(Json(running.session().await?.inspect(source).await?))
 }
 
 async fn add(State(running): State<Arc<Running>>, Json(torrent): Json<AddTorrent>) -> Answer<()> {
-    let known = {
-        let torrents = running.torrents.read().await;
-        let torrents = torrents.as_ref().context("the session is starting")?;
-        if torrents.has(&torrent.info_hash) {
-            torrents.add(&torrent, None).await?;
-            return Ok(Json(()));
-        }
-        torrents.kept(&torrent.info_hash)
-    };
-    let source = match known {
+    let torrents = running.session().await?;
+    if torrents.has(&torrent.info_hash) {
+        torrents.add(&torrent, None).await?;
+        return Ok(Json(()));
+    }
+    let source = match torrents.kept(&torrent.info_hash) {
         Some(bytes) => Source::File(bytes),
         None => running.source(&torrent.source).await?,
     };
-    let torrents = running.torrents.read().await;
-    let torrents = torrents.as_ref().context("the session is starting")?;
+    // Fetching takes a while, and there may be another session by now.
+    let torrents = running.session().await?;
     torrents.add(&torrent, Some(source)).await?;
     Ok(Json(()))
 }
 
 async fn list(State(running): State<Arc<Running>>) -> Answer<Vec<TorrentStatus>> {
-    let torrents = running.torrents.read().await;
-    Ok(Json(
-        torrents.as_ref().context("the session is starting")?.list(),
-    ))
+    Ok(Json(running.session().await?.list()))
 }
 
 async fn remove(
     State(running): State<Arc<Running>>,
     UrlPath(info_hash): UrlPath<String>,
 ) -> Answer<()> {
-    let torrents = running.torrents.read().await;
-    torrents
-        .as_ref()
-        .context("the session is starting")?
-        .remove(&info_hash)
-        .await?;
+    running.session().await?.remove(&info_hash).await?;
     Ok(Json(()))
 }
 
@@ -383,6 +378,34 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("allow_no_vpn"), "{error}");
         assert!(!dir.path().join("state").exists());
+    }
+
+    /// Nobody can describe the torrent, and still everything else goes on.
+    #[tokio::test]
+    async fn a_slow_magnet_link_holds_nobody_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config(dir.path());
+        config.device = Some("lo".into());
+        let torrents = Torrents::start(&config, 0).await.unwrap();
+        let running = Arc::new(Running {
+            fetcher: Fetcher::new(None, false).unwrap(),
+            torrents: RwLock::new(Some(Arc::new(torrents))),
+            config,
+        });
+        let address = format!("magnet:?xt=urn:btih:{}", "ab".repeat(20));
+        let asked = tokio::spawn(inspect(State(running.clone()), Json(Address { address })));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!asked.is_finished());
+
+        // What follows the port asks for this lock again and again.
+        let mut torrents = tokio::time::timeout(Duration::from_secs(5), running.torrents.write())
+            .await
+            .expect("the lock is held while a magnet link is looked up");
+        // A session that ends takes what waits for it along.
+        torrents.take().unwrap().stop().await;
+        let answer = tokio::time::timeout(Duration::from_secs(5), asked).await;
+        let failure = answer.unwrap().unwrap().err().unwrap();
+        assert!(failure.0.to_string().contains("starting"), "{}", failure.0);
     }
 
     #[test]

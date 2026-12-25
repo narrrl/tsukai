@@ -106,14 +106,11 @@ impl Account {
         Ok(())
     }
 
-    /// The SDK reads the file with blocking calls, so uploads get a thread.
     async fn blocking<T: Send + 'static>(
         &self,
         work: impl Future<Output = Result<T, ProtonError>> + Send + 'static,
     ) -> Result<T> {
-        let runtime = tokio::runtime::Handle::current();
-        let done = tokio::task::spawn_blocking(move || runtime.block_on(work)).await?;
-        self.judge(done)
+        self.judge(on_a_thread(work).await?)
     }
 
     /// That Drive now holds a file of `size`, going by Drive.
@@ -124,6 +121,25 @@ impl Account {
             _ => bail!("the upload did not arrive whole"),
         }
     }
+}
+
+/// The SDK reads the file with blocking calls, so uploads get a thread. Whoever
+/// stops waiting stops the upload too, which leaves a draft behind as a crash
+/// would.
+async fn on_a_thread<T: Send + 'static>(
+    work: impl Future<Output = T> + Send + 'static,
+) -> Result<T> {
+    let runtime = tokio::runtime::Handle::current();
+    let (waiting, given_up) = tokio::sync::oneshot::channel::<()>();
+    let work = async {
+        tokio::select! {
+            done = work => Some(done),
+            _ = given_up => None,
+        }
+    };
+    let done = tokio::task::spawn_blocking(move || runtime.block_on(work)).await?;
+    drop(waiting);
+    done.context("the upload was given up")
 }
 
 /// A file that notes how far it has been read.
@@ -349,6 +365,24 @@ impl Drive for Account {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_upload_nobody_waits_for_ends() {
+        assert_eq!(on_a_thread(async { 7 }).await.unwrap(), 7);
+
+        let (held, mut ended) = tokio::sync::mpsc::channel::<()>(1);
+        let (begun, began) = tokio::sync::oneshot::channel();
+        let upload = tokio::spawn(on_a_thread(async move {
+            let _held = held;
+            begun.send(()).unwrap();
+            std::future::pending::<()>().await;
+        }));
+        began.await.unwrap();
+        upload.abort();
+        let patience = std::time::Duration::from_secs(10);
+        let end = tokio::time::timeout(patience, ended.recv()).await;
+        assert_eq!(end.unwrap(), None);
+    }
 
     #[test]
     fn ids_are_read_back_as_they_are_written() {

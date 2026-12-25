@@ -117,6 +117,17 @@ impl Torrents {
         self.session.stop().await;
     }
 
+    /// Wait for something, but not beyond the end of the session: another one
+    /// may own its files and its port by then.
+    async fn while_it_runs<T>(&self, work: impl Future<Output = T>) -> Result<T> {
+        tokio::select! {
+            done = work => Ok(done),
+            () = self.session.cancellation_token().cancelled() => {
+                bail!("the session is starting again")
+            }
+        }
+    }
+
     /// Read a torrent's file list, from the bytes of a `.torrent` or a magnet.
     pub async fn inspect(&self, source: Source) -> Result<TorrentInfo> {
         let add = match &source {
@@ -127,10 +138,11 @@ impl Torrents {
             list_only: true,
             ..Default::default()
         };
-        let answer =
-            tokio::time::timeout(MAGNET_TIMEOUT, self.session.add_torrent(add, Some(options)))
-                .await
-                .context("no peer could describe this torrent in time")??;
+        let adding = self.session.add_torrent(add, Some(options));
+        let answer = self
+            .while_it_runs(tokio::time::timeout(MAGNET_TIMEOUT, adding))
+            .await?
+            .context("no peer could describe this torrent in time")??;
         let AddTorrentResponse::ListOnly(listed) = answer else {
             bail!("the torrent session did not list the files");
         };
@@ -185,8 +197,9 @@ impl Torrents {
             bail!("no files were chosen");
         }
         if let Some(running) = self.find(&torrent.info_hash) {
-            tokio::time::timeout(Duration::from_secs(600), running.wait_until_initialized())
-                .await
+            let checked = running.wait_until_initialized();
+            self.while_it_runs(tokio::time::timeout(Duration::from_secs(600), checked))
+                .await?
                 .context("the files on disk are still being checked")??;
             let wanted: HashSet<usize> = torrent.files.iter().copied().collect();
             let chosen: Option<HashSet<usize>> = running
@@ -211,12 +224,13 @@ impl Torrents {
             overwrite: true,
             ..Default::default()
         };
-        let handle =
-            tokio::time::timeout(MAGNET_TIMEOUT, self.session.add_torrent(add, Some(options)))
-                .await
-                .context("no peer could describe this torrent in time")??
-                .into_handle()
-                .context("the torrent session did not take the torrent")?;
+        let adding = self.session.add_torrent(add, Some(options));
+        let handle = self
+            .while_it_runs(tokio::time::timeout(MAGNET_TIMEOUT, adding))
+            .await?
+            .context("no peer could describe this torrent in time")??
+            .into_handle()
+            .context("the torrent session did not take the torrent")?;
         let got = handle.info_hash().as_string();
         if got != folder {
             self.session

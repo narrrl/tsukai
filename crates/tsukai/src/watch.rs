@@ -362,7 +362,11 @@ async fn serve(
         };
         let mut rule = follow.rule.clone();
         learn_within(app, follow.series_id, &mut rule, &entry.title, &info).await?;
-        let plan = plan::select(&rule, &entry.title, &info.files, &library);
+        let mut plan = plan::select(&rule, &entry.title, &info.files, &library);
+        // What the owner cancelled only comes back when it is asked for by hand.
+        let given_up = app.store.given_up(follow.id, &info.info_hash)?;
+        plan.picks.retain(|pick| !given_up.contains(&pick.index));
+        plan.volumes.retain(|pick| !given_up.contains(&pick.index));
         let found = !plan.is_empty();
         take(app, follow, entry, &info, plan)?;
         app.store.mark_seen(follow.id, key(entry), now())?;

@@ -931,18 +931,29 @@ impl Store {
         Ok(conn.last_insert_rowid())
     }
 
-    /// Change a rule. What it has looked at counts for nothing any more, since
-    /// the new rule may want what the old one refused.
+    /// Change a rule, or switch it on or off. What another rule has looked at
+    /// counts for nothing any more, since the new one may want what the old one
+    /// refused.
     pub fn update_follow(&self, id: i64, rule: &Rule, enabled: bool) -> Result<bool> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
-        let changed = tx.execute(
+        let before: Option<String> = tx
+            .query_row("SELECT rule FROM follows WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        let Some(before) = before else {
+            return Ok(false);
+        };
+        tx.execute(
             "UPDATE follows SET rule = ?2, enabled = ?3 WHERE id = ?1",
             params![id, serde_json::to_string(rule)?, enabled],
         )?;
-        tx.execute("DELETE FROM seen WHERE follow_id = ?1", [id])?;
+        if serde_json::from_str::<Rule>(&before).ok().as_ref() != Some(rule) {
+            tx.execute("DELETE FROM seen WHERE follow_id = ?1", [id])?;
+        }
         tx.commit()?;
-        Ok(changed > 0)
+        Ok(true)
     }
 
     /// Hand a follow over to another series. What it has seen still counts.
@@ -1116,6 +1127,29 @@ impl Store {
             params![id, state.as_str(), now],
         )?;
         Ok(())
+    }
+
+    /// Move a job on, unless it is no longer where the work began: the owner may
+    /// have cancelled it, or asked for more of it. Tells whether it moved.
+    pub fn step_job(&self, id: i64, from: JobState, to: JobState, now: i64) -> Result<bool> {
+        let moved = self.conn.lock().execute(
+            "UPDATE jobs SET state = ?2, updated_at = ?3, error = NULL, attempts = 0, retry_at = 0,
+             filed_at = CASE WHEN ?2 = 'seeding' THEN coalesce(filed_at, ?3) ELSE filed_at END
+             WHERE id = ?1 AND state = ?4",
+            params![id, to.as_str(), now, from.as_str()],
+        )?;
+        Ok(moved > 0)
+    }
+
+    /// The files of a torrent that a follow took and the owner cancelled.
+    pub fn given_up(&self, follow_id: i64, info_hash: &str) -> Result<Vec<usize>> {
+        self.all(
+            "SELECT f.idx FROM job_files f JOIN jobs j ON j.id = f.job_id
+             WHERE j.info_hash = ?1 AND j.state = 'cancelled'
+             AND f.follow_id = ?2 AND f.state != 'filed'",
+            params![info_hash, follow_id],
+            |row| Ok(row.get::<_, i64>(0)? as usize),
+        )
     }
 
     pub fn job_unshared_told(&self, id: i64) -> Result<()> {
@@ -1709,6 +1743,20 @@ mod tests {
     }
 
     #[test]
+    fn a_job_only_moves_on_from_where_the_work_began() {
+        let (store, _, series) = with_series();
+        let (id, _) = store
+            .queue("h", "s", "t", &[wanted(series, 0, "s01e01")], 1)
+            .unwrap();
+        let (queued, up) = (JobState::Queued, JobState::Uploading);
+        assert!(store.step_job(id, queued, up, 2).unwrap());
+        store.set_job(id, JobState::Cancelled, 3).unwrap();
+        assert!(!store.step_job(id, up, JobState::Seeding, 4).unwrap());
+        let job = store.job(id).unwrap().unwrap();
+        assert_eq!((job.state, job.filed_at), (JobState::Cancelled, None));
+    }
+
+    #[test]
     fn a_question_is_asked_and_answered_once() {
         let (store, _, series) = with_series();
         let question = serde_json::json!({"volume": 3});
@@ -1727,8 +1775,18 @@ mod tests {
         let id = store.add_follow(series, &Rule::default(), 1).unwrap();
         store.mark_seen(id, "r", 1).unwrap();
         assert!(store.has_seen(id, "r").unwrap());
-        assert!(store.update_follow(id, &Rule::default(), true).unwrap());
+        // Pausing changes nothing about it.
+        for enabled in [false, true] {
+            assert!(store.update_follow(id, &Rule::default(), enabled).unwrap());
+            assert!(store.has_seen(id, "r").unwrap());
+        }
+        let other = Rule {
+            season: Some(2),
+            ..Rule::default()
+        };
+        assert!(store.update_follow(id, &other, true).unwrap());
         assert!(!store.has_seen(id, "r").unwrap());
+        assert!(!store.update_follow(id + 1, &other, true).unwrap());
     }
 
     fn found(errand_id: i64, release: &str, past: bool, state: FindState) -> Find {

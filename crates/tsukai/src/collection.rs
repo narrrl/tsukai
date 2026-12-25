@@ -554,6 +554,9 @@ pub struct Collection {
     pub unmatched: Vec<(i64, String)>,
     /// Series whose entry has not been looked up yet.
     pub pending: Vec<(i64, String)>,
+    /// Series of one library matched with the same entry, so all but one of
+    /// them may be wrong.
+    pub shared: Vec<Vec<(i64, String)>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -614,6 +617,14 @@ pub fn collection(app: &App) -> Result<Collection> {
             .collect()
     };
     let (pending, unmatched) = (named(pending), named(unmatched));
+    let mut matched: BTreeMap<(i64, u64), Vec<(i64, String)>> = BTreeMap::new();
+    for shelf in shelves.iter().filter(|shelf| !shelf.files.is_empty()) {
+        if let Some(entry) = anilist_id(&shelf.series) {
+            let own = matched.entry((shelf.series.root_id, entry)).or_default();
+            own.push((shelf.series.id, shelf.series.title.clone()));
+        }
+    }
+    let shared = matched.into_values().filter(|own| own.len() > 1).collect();
     let stories = stories
         .into_iter()
         .map(|mut story| {
@@ -736,6 +747,7 @@ pub fn collection(app: &App) -> Result<Collection> {
         boxes,
         unmatched,
         pending,
+        shared,
     })
 }
 

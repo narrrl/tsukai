@@ -360,6 +360,8 @@ async fn serve(
                 }
             },
         };
+        let attempt = (follow.id, key(entry).to_owned());
+        app.feeds.failed.lock().remove(&attempt);
         let mut rule = follow.rule.clone();
         learn_within(app, follow.series_id, &mut rule, &entry.title, &info).await?;
         let mut plan = plan::select(&rule, &entry.title, &info.files, &library);

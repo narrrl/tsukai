@@ -488,6 +488,8 @@ export interface Collection {
   unmatched: [number, string][]
   /** Matched, but not looked up yet. */
   pending: [number, string][]
+  /** Several series of one library matched with the same entry. */
+  shared: [number, string][][]
 }
 
 export interface Step {

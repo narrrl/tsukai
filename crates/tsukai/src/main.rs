@@ -2,6 +2,7 @@
 
 mod anilist;
 mod app;
+mod backup;
 mod collection;
 mod config;
 mod discover;

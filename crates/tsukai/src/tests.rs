@@ -257,6 +257,7 @@ impl Case {
             crate::anilist::AniList::new().unwrap(),
             crate::numbering::AniZip::new().unwrap(),
             engine.downloads.clone(),
+            engine.downloads.join("backups"),
         ))
     }
 
@@ -1421,6 +1422,7 @@ mod site {
             "/api/settings",
             "/api/drive",
             "/api/jobs",
+            "/api/backup",
         ] {
             let (status, _) = site.ask("GET", path, Value::Null).await;
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");

@@ -92,6 +92,7 @@ pub fn routes() -> Router<Arc<Web>> {
         .route("/poll", post(poll))
         .route("/settings", get(settings).put(save_settings))
         .route("/settings/mail", post(try_mail))
+        .route("/backup", get(backup))
 }
 
 // Home
@@ -1146,19 +1147,18 @@ async fn find_source(State(web): Shared, Json(body): Json<Pasted>) -> Answer<Fou
 
 /// Add one source, leaving the other settings as they are.
 async fn add_source(State(web): Shared, Json(source): Json<Source>) -> Answer<()> {
-    let mut settings = web.app.settings()?;
-    settings.sources.push(source);
-    settings.check()?;
-    web.app.store.set_setting(Settings::KEY, &settings)?;
+    web.app.change_settings(|settings| {
+        settings.sources.push(source);
+        settings.check()
+    })?;
     Ok(Json(()))
 }
 
 async fn use_anilist(State(web): Shared) -> Answer<()> {
-    let settings = Settings {
-        anilist: true,
-        ..web.app.settings()?
-    };
-    web.app.store.set_setting(Settings::KEY, &settings)?;
+    web.app.change_settings(|settings| {
+        settings.anilist = true;
+        Ok(())
+    })?;
     Ok(Json(()))
 }
 
@@ -1381,8 +1381,27 @@ async fn settings(State(web): Shared) -> Answer<Value> {
 
 async fn save_settings(State(web): Shared, Json(settings): Json<Settings>) -> Answer<()> {
     settings.check()?;
-    web.app.store.set_setting(Settings::KEY, &settings)?;
+    web.app.change_settings(|own| {
+        *own = settings;
+        Ok(())
+    })?;
     Ok(Json(()))
+}
+
+/// The database as it is now, to be kept on another machine.
+async fn backup(State(web): Shared) -> Result<Response, Failure> {
+    let app = web.app.clone();
+    let bytes = tokio::task::spawn_blocking(move || crate::backup::fresh(&app)).await??;
+    let name = format!("tsukai-{}.db", chrono::Utc::now().date_naive());
+    let headers = [
+        (header::CONTENT_TYPE, "application/vnd.sqlite3".to_owned()),
+        (header::CACHE_CONTROL, "no-store".to_owned()),
+        (
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{name}\""),
+        ),
+    ];
+    Ok((headers, bytes).into_response())
 }
 
 async fn try_mail(State(web): Shared) -> Answer<()> {

@@ -545,6 +545,12 @@ impl Store {
         Ok(self.conn.lock().execute(sql, params)?)
     }
 
+    /// Write a copy of everything to `to`, which must not exist or be empty.
+    pub fn copy_to(&self, to: &Path) -> Result<()> {
+        self.run("VACUUM INTO ?1", [to.to_string_lossy()])?;
+        Ok(())
+    }
+
     // Settings
 
     pub fn setting<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
@@ -1685,6 +1691,13 @@ mod tests {
             .unwrap();
         let again: Option<Vec<i32>> = Store::open(&path).unwrap().setting("a").unwrap();
         assert_eq!(again, Some(vec![1, 2]));
+
+        let copy = dir.path().join("copy.db");
+        Store::open(&path).unwrap().copy_to(&copy).unwrap();
+        let copied: Option<Vec<i32>> = Store::open(&copy).unwrap().setting("a").unwrap();
+        assert_eq!(copied, Some(vec![1, 2]));
+        // Never over something that is there.
+        assert!(Store::open(&path).unwrap().copy_to(&copy).is_err());
 
         let other = dir.path().join("other.db");
         Connection::open(&other)

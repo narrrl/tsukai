@@ -134,6 +134,13 @@
       <p>{#each page.unmatched as [id, title], at (id)}{at ? ', ' : ''}<a href="/series/{id}">{title}</a>{/each}</p>
     </section>
   {/if}
+  {#if page.shared.length && show !== 'folders'}
+    <section class="card">
+      <h2>Matched with the same title</h2>
+      <p class="small soft">AniList has one entry for these, so at most one of each line is right, unless a show lies in two folders. Open the wrong one to match it by hand.</p>
+      {#each page.shared as own (own[0][0])}<p>{#each own as [id, title], at (id)}{at ? ', ' : ''}<a href="/series/{id}">{title}</a>{/each}</p>{/each}
+    </section>
+  {/if}
 {:else}
   <Ghosts shape="rows" count={6} />
 {/if}

@@ -34,7 +34,7 @@ broken() {
 #!/bin/sh
 case \$1 in
   database) $2 ;;
-  engine) exec sleep 600 ;;
+  engine) trap 'exit 0' TERM; sleep 600 & wait ;;
   healthcheck) [ "\$2" = --engine ] ;;
   *) echo "broken on purpose"; exit 1 ;;
 esac
@@ -59,21 +59,21 @@ cd "$work/deploy"
 echo "TSUKAI_IMAGE=$TSUKAI_IMAGES:1.0.0" > .env
 head -c 32 /dev/urandom | base64 > secrets/session_key
 touch secrets/smtp_password secrets/wireguard_key
-printf '[paths]\nsession_key = "/run/secrets/session_key"\n[web]\nlisten = "0.0.0.0:8486"\n[engine]\ndevice = "tun0"\n' > tsukai.toml
+printf '[paths]\nsession_key = "/run/secrets/session_key"\n[web]\nlisten = "0.0.0.0:8486"\n[engine]\ndevice = "lo"\n' > tsukai.toml
 chmod 644 tsukai.toml secrets/*
-# In place of the VPN a network that leads nowhere.
+# In place of the VPN a network that holds nothing but itself.
 cat > compose.override.yaml <<'YAML'
-x-soon: &soon { interval: 2s, start_period: 10s, retries: 2 }
+x-soon: &soon { interval: 2s, start_period: 5s, retries: 2 }
 services:
   vpn:
     image: alpine:3
     init: true
     network_mode: none
-    command: [sh, -c, "ip link add tun0 type dummy && ip addr add 10.2.0.2/32 dev tun0 && ip link set tun0 up && ip route add default dev tun0 && exec sleep 3600"]
+    command: [sleep, "3600"]
     devices: !reset []
     environment: !reset {}
     secrets: !reset []
-    healthcheck: { test: [CMD, ip, route, get, 192.0.2.1], interval: 1s }
+    healthcheck: { test: [CMD, "true"], interval: 1s }
   engine: { healthcheck: *soon }
   app: { healthcheck: *soon }
 YAML

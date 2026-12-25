@@ -103,13 +103,11 @@ pub async fn run(config: Config, embedded_engine: bool) -> Result<()> {
         Some(result) => result?,
         None => Ok(()),
     };
-    // Give the engine and the web server a moment to finish.
-    let _ = tokio::time::timeout(Duration::from_secs(8), async {
-        if result.is_ok() {
-            tasks.join_next().await;
-        }
-    })
-    .await;
+    // Give the other one of engine and web server a moment to finish. Nothing
+    // else ends by itself.
+    if embedded_engine && result.is_ok() {
+        let _ = tokio::time::timeout(Duration::from_secs(8), tasks.join_next()).await;
+    }
     result
 }
 

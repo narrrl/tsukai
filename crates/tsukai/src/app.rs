@@ -30,6 +30,8 @@ pub struct App {
     pub anilist: AniList,
     pub numbering: AniZip,
     pub downloads: PathBuf,
+    /// The folder for copies of the database. Held while one is made.
+    pub backups: Mutex<PathBuf>,
     /// Held while the place of a file is found, what was filed is written down
     /// or the library is scanned, so a scan never puts an older view over what
     /// was just filed. Not during an upload, which can take hours.
@@ -50,6 +52,8 @@ pub struct App {
     /// The same for what waits for its upload.
     pub finished: Notify,
     pub health: Mutex<Health>,
+    /// Held while the settings are read, changed and written.
+    changing: Mutex<()>,
 }
 
 /// What is wrong at the moment, so that each trouble is told once.
@@ -59,6 +63,7 @@ pub struct Health {
     pub engine_told: bool,
     pub signed_out_told: bool,
     pub disk_told: bool,
+    pub backup_told: bool,
     pub mail_error: Option<String>,
     /// By library: one that can be read says nothing about another.
     pub scan_errors: BTreeMap<i64, String>,
@@ -72,6 +77,7 @@ impl App {
         anilist: AniList,
         numbering: AniZip,
         downloads: PathBuf,
+        backups: PathBuf,
     ) -> Self {
         Self {
             store,
@@ -80,6 +86,7 @@ impl App {
             anilist,
             numbering,
             downloads,
+            backups: Mutex::new(backups),
             shelf: tokio::sync::Mutex::new(()),
             folders: tokio::sync::Mutex::new(()),
             feeds: Feeds::default(),
@@ -91,11 +98,21 @@ impl App {
             nudge: Notify::new(),
             finished: Notify::new(),
             health: Mutex::default(),
+            changing: Mutex::default(),
         }
     }
 
     pub fn settings(&self) -> Result<Settings> {
         Ok(self.store.setting(Settings::KEY)?.unwrap_or_default())
+    }
+
+    /// Change the settings. One change at a time, so none undoes another.
+    pub fn change_settings(&self, change: impl FnOnce(&mut Settings) -> Result<()>) -> Result<()> {
+        let _changing = self.changing.lock();
+        let mut settings = self.settings()?;
+        change(&mut settings)?;
+        self.store.set_setting(Settings::KEY, &settings)?;
+        Ok(())
     }
 
     /// Look at every job now, wherever it stands.

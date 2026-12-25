@@ -15,7 +15,6 @@ use super::api::{NewSeries, fetch_cover, look_around, needs_anilist, settle_seri
 use super::{Failure, Web};
 use crate::anilist::Found;
 use crate::app::now;
-use crate::config::Settings;
 use crate::{collection, upcoming};
 
 type Shared = State<Arc<Web>>;
@@ -131,11 +130,10 @@ async fn follow(
     };
     // Who they trust need not be said again for the next show.
     if settings.first.groups.is_empty() {
-        let settings = Settings {
-            first: waiting.preset,
-            ..settings
-        };
-        web.app.store.set_setting(Settings::KEY, &settings)?;
+        web.app.change_settings(|settings| {
+            settings.first = waiting.preset;
+            Ok(())
+        })?;
     }
     let series = match stand.into {
         Some((series, _)) => series,

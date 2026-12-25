@@ -102,6 +102,9 @@
     <label class="tick"><input type="checkbox" bind:checked={settings.numbering} disabled={!settings.anilist} /><span>Look up at ani.zip how television numbers their episodes, which most groups go by. This sends the AniList numbers of your shows to ani.zip.</span></label>
     <div class="row save"><button class="main" disabled={saving.busy}>Save settings</button><Say task={saving} /></div>
   </form>
+  <h2>Backup</h2>
+  <p class="soft">Tsukai copies its database once a day and keeps a week of copies beside it. Keep one on another machine too, in case the disk fails. It holds your follows, settings and history, so keep it private. Your Proton session is not in it.</p>
+  <p><a href="/api/backup" download>Download a copy</a></p>
   <p class="soft small">Tsukai {version}</p>
 {:else}
   <Say task={saving} />

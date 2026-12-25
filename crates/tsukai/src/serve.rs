@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use tokio::task::JoinSet;
-use tsukai_core::store::Store;
+use tsukai_core::store::{EventKind, Store};
 use tsukai_drive::{Account, SessionStore};
 use tsukai_engine::EngineClient;
 
@@ -14,7 +14,7 @@ use crate::app::App;
 use crate::config::Config;
 use crate::mail::{self, Mailer};
 use crate::numbering::AniZip;
-use crate::{collection, errands, pipeline, upkeep, watch, web};
+use crate::{backup, collection, errands, pipeline, upkeep, watch, web};
 
 pub fn account(config: &Config) -> Result<Account> {
     let data = &config.paths.data;
@@ -44,6 +44,7 @@ pub async fn run(config: Config, embedded_engine: bool) -> Result<()> {
         AniList::new()?,
         AniZip::new()?,
         config.paths.downloads.clone(),
+        config.paths.data.join("backups"),
     ));
     let mailer = config
         .mail
@@ -74,6 +75,18 @@ pub async fn run(config: Config, embedded_engine: bool) -> Result<()> {
         upkeep::watch_late(&app).await
     }));
     tasks.spawn(scans(app.clone()));
+    tasks.spawn(every(3600, app.clone(), |app| async move {
+        let today = chrono::Utc::now().date_naive();
+        let own = app.clone();
+        let made = tokio::task::spawn_blocking(move || backup::daily(&own, today)).await?;
+        let failed = made.is_err();
+        let told = std::mem::replace(&mut app.health.lock().backup_told, failed);
+        if failed && !told {
+            let text = "The daily copy of the database could not be made. The log says why.";
+            app.tell(EventKind::Disk, None, text);
+        }
+        made
+    }));
     tasks.spawn(every(60, app.clone(), move |app| {
         let mailer = mailer.clone();
         async move {

@@ -23,7 +23,7 @@ addEventListener('popstate', show)
 /** Take over plain clicks on links within the interface. */
 export function onclick(event: MouseEvent) {
   const link = (event.target as Element).closest?.('a')
-  if (!link || link.origin !== location.origin || link.target) return
+  if (!link || link.origin !== location.origin || link.target || link.hasAttribute('download')) return
   if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
   event.preventDefault()
   go(link.pathname + link.search)

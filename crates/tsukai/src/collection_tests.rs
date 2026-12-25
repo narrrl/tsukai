@@ -435,6 +435,38 @@ async fn a_series_nobody_looked_up_yet_is_not_called_unmatched() {
     assert_eq!(lists(&case), (0, 0));
 }
 
+/// Two folders with one entry: a person has to say which match is wrong.
+#[tokio::test]
+async fn two_series_with_one_entry_are_pointed_out() {
+    let case = Case::new(Kind::Anime);
+    let empty = tempfile::NamedTempFile::new().unwrap();
+    for (folder, file) in [
+        ("Harbor", "Harbor - S01E01.mkv"),
+        ("Low Tide", "Low Tide - S01E01.mkv"),
+        ("Lanterns", "Lanterns - S01E01.mkv"),
+    ] {
+        let own = case.drive.create_folder(FakeDrive::ROOT, folder).await;
+        put(&case.drive, &own.unwrap(), file, empty.path()).await;
+    }
+    upkeep::scan_all(&case.app).await.unwrap();
+    let store = &case.app.store;
+    let known = entry(11, "Harbor", 12, None);
+    let other = entry(12, "Lanterns", 12, None);
+    for series in store.all_series().unwrap() {
+        let meta = match series.title.as_str() {
+            "Lanterns" => &other.meta,
+            _ => &known.meta,
+        };
+        store.set_meta(series.id, Some(meta)).unwrap();
+    }
+    let shared = collection(&case.app).unwrap().shared;
+    let titles: Vec<Vec<&str>> = shared
+        .iter()
+        .map(|own| own.iter().map(|(_, title)| title.as_str()).collect())
+        .collect();
+    assert_eq!(titles, [["Harbor", "Low Tide"]]);
+}
+
 #[tokio::test]
 async fn films_that_only_share_a_folder_get_their_own() {
     let mut case = Case::new(Kind::Anime);

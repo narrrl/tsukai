@@ -1260,8 +1260,27 @@ fn film_called(file: &LibraryFile, slots: &[Slot]) -> Option<usize> {
         let mut titles = slots[**at].entry.meta.titles.iter();
         titles.any(|title| pack::is_sequel(title, own))
     });
-    let at = begun.next()?;
-    begun.next().is_none().then_some(*at)
+    if let Some(at) = begun.next() {
+        return begun.next().is_none().then_some(*at);
+    }
+    // `Harbor Movie Night Train` is `Harbor: Night Train` on AniList.
+    let plain = |title: &str| {
+        let words = title.split(|c: char| !c.is_alphanumeric());
+        let words = words.filter(|word| !word.eq_ignore_ascii_case("movie"));
+        words.collect::<Vec<_>>().join(" ")
+    };
+    if !words(&name).contains("movie") {
+        return None;
+    }
+    let name = plain(&name);
+    let mut called = films.iter().filter(|at| {
+        let entry = slots[**at].entry;
+        let mut titles = entry.meta.titles.iter();
+        entry.format.as_deref() == Some("MOVIE")
+            && titles.any(|title| layout::same_series(&plain(title), &name))
+    });
+    let at = called.next()?;
+    called.next().is_none().then_some(*at)
 }
 
 fn words(text: &str) -> BTreeSet<String> {

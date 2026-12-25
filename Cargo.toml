@@ -27,11 +27,11 @@ tsukai-core = { path = "crates/tsukai-core" }
 tsukai-engine = { path = "crates/tsukai-engine" }
 tsukai-drive = { path = "crates/tsukai-drive" }
 
-proton-sdk = "0.18.0"
-proton-drive-rs = "0.18.0"
-proton-drive-tree-rs = "0.6.0"
+proton-sdk = "0.19.0"
+proton-drive-rs = "0.19.0"
+proton-drive-tree-rs = "0.7.0"
 proton-base-rs = "0.2.0"
-proton-auth-rs = { version = "0.7.2", features = ["session"] }
+proton-auth-rs = { version = "0.8.0", features = ["session"] }
 # Follows proton-base-rs: cargo allows one bundled SQLite per graph.
 rusqlite = { version = "0.43", features = ["bundled"] }
 

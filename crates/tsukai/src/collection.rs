@@ -106,7 +106,7 @@ pub async fn homes(app: &App, series: &Series, files: &[Coming]) -> Result<HashM
                 title: title.clone(),
             },
         };
-        let own = here.unwrap_or_else(|| Series {
+        let own = here.unwrap_or(Series {
             // None that is stored has such a number.
             id: -1,
             root_id: series.root_id,

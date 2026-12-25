@@ -370,7 +370,7 @@ async fn links(app: &App, job: &Job) -> Result<Links> {
         if file.rule.kind != Kind::Anime || file.companion {
             continue;
         }
-        let found = head_of(app, job, file, |file| matroska::links_of(file)).await?;
+        let found = head_of(app, job, file, matroska::links_of).await?;
         if !found.is_empty() {
             links.push((file.index, found));
         }
@@ -434,7 +434,7 @@ async fn with_its_episode(app: &App, job: &Job, file: &JobFile, links: &Links) -
     if !file.companion || !naming::is_video_file(&file.path) {
         return Ok(file);
     }
-    let uid = head_of(app, job, &file, |file| matroska::uid_of(file)).await?;
+    let uid = head_of(app, job, &file, matroska::uid_of).await?;
     let episode = links
         .iter()
         .find(|(_, links)| uid.is_some_and(|uid| links.contains(&uid)))

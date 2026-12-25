@@ -221,6 +221,7 @@ fn video(
         .iter()
         .any(|folder| matches!(folder, FolderRole::Container))
         || (ASIDE.is_match(&called) && !is_any(&called, own))
+        || layout::is_half(name)
         || (parsed.episode.is_none() && is_bonus(name, own));
     Some(Video {
         index: file.index,

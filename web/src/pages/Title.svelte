@@ -31,10 +31,14 @@
     sourced = own.settings.sources.some((source) => source.kind === kind)
     if (open) look()
   })
-  /** Where it stands in its show decides which release fits. */
+  /** Where it stands in its show decides which release fits. For a show nobody
+      asked about yet it takes seconds, so it begins as the button is reached. */
+  const prepare = () => {
+    if (kind === 'anime') recall(`/titles/${id}`, 1).catch(() => {})
+  }
   const look = () => placing.run(async () => {
     open = true
-    if (kind === 'anime') place = await get<Found & Place>(`/titles/${id}`)
+    if (kind === 'anime') place = await recall<Found & Place>(`/titles/${id}`, 1)
     ready = true
   })
   let ready = $state(false)
@@ -94,7 +98,7 @@
         {#if told.series}<a class="button main" href="/series/{told.series}">Open in your library</a>
         {:else if roots.length}
           {#if fresh}<button class="main" disabled={first} onclick={() => { first = true; open = false }}>Follow from episode 1</button>{/if}
-          {#if !early}<button class={{ main: !fresh }} disabled={open} onclick={() => { first = false; look() }}>Add to the library</button>{/if}
+          {#if !early}<button class={{ main: !fresh }} disabled={open} onpointerenter={prepare} onfocus={prepare} onclick={() => { first = false; look() }}>Add to the library</button>{/if}
         {/if}
         {#if !told.series}<button class={{ main: early && !fresh && !told.saved }} disabled={saving.busy} aria-pressed={told.saved} onclick={save}><span class="row icon"><Icon name="save" size={18} />{told.saved ? 'Saved' : 'Save for later'}</span></button>{/if}
         {#if told.trailer}<a class="button" href={told.trailer} target="_blank" rel="noreferrer">Trailer</a>{/if}

@@ -710,7 +710,9 @@ async fn add_follow(State(web): Shared, Json(body): Json<NewFollow>) -> Answer<i
 
 #[derive(Deserialize)]
 struct ChangedFollow {
-    rule: Rule,
+    /// Left out when it is only switched on or off: the page may show a rule
+    /// that has changed since.
+    rule: Option<Rule>,
     enabled: bool,
 }
 
@@ -719,8 +721,15 @@ async fn update_follow(
     Path(id): Path<i64>,
     Json(body): Json<ChangedFollow>,
 ) -> Answer<()> {
-    check(&body.rule)?;
-    if !web.app.store.update_follow(id, &body.rule, body.enabled)? {
+    let store = &web.app.store;
+    let known = match &body.rule {
+        Some(rule) => {
+            check(rule)?;
+            store.update_follow(id, rule, body.enabled)?
+        }
+        None => store.switch_follow(id, body.enabled)?,
+    };
+    if !known {
         return Err(Failure::missing());
     }
     watch::settle_questions(&web.app)?;
@@ -1115,11 +1124,15 @@ struct Placed {
 /// One entry, to start it from the collection.
 async fn title(State(web): Shared, Path(id): Path<u64>) -> Answer<Placed> {
     needs_anilist(&web)?;
-    if let Err(e) = collection::gather(&web.app, BTreeSet::from([id])).await {
+    let (around, found) = tokio::join!(
+        collection::gather(&web.app, BTreeSet::from([id])),
+        web.app.anilist.by_id(id, Kind::Anime),
+    );
+    if let Err(e) = around {
         tracing::warn!("what is around a title could not be looked up: {e:#}");
     }
     Ok(Json(Placed {
-        found: web.app.anilist.by_id(id, Kind::Anime).await?,
+        found: found?,
         place: collection::place_of(&web.app, id)?,
     }))
 }
@@ -1194,7 +1207,7 @@ async fn pause_all(State(web): Shared, Json(body): Json<PauseAll>) -> Answer<()>
     let store = &web.app.store;
     for follow in store.follows()? {
         if body.series.contains(&follow.series_id) {
-            store.update_follow(follow.id, &follow.rule, body.enabled)?;
+            store.switch_follow(follow.id, body.enabled)?;
         }
     }
     web.app.feeds.wake();

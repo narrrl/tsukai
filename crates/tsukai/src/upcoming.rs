@@ -112,7 +112,9 @@ async fn learn(app: &App) -> Result<Vec<Follow>> {
             return Ok(follows);
         }
     };
+    let mut changed = BTreeSet::new();
     for follow in &mut follows {
+        let known = follow.clone();
         let Some(waiting) = &mut follow.rule.waits else {
             continue;
         };
@@ -122,11 +124,13 @@ async fn learn(app: &App) -> Result<Vec<Follow>> {
         };
         let before = waiting.clone();
         waiting.learn(meta.next, is_out(meta.status.as_deref()));
-        if *waiting != before {
-            app.store
-                .move_follow(follow.id, follow.series_id, &follow.rule)?;
+        if *waiting != before && !app.store.learn_follow(&known, &follow.rule)? {
+            changed.insert(follow.id);
         }
     }
+    // Changed by its owner while the schedule was looked up: the next round
+    // has it as it is now.
+    follows.retain(|follow| !changed.contains(&follow.id));
     Ok(follows)
 }
 
@@ -244,7 +248,9 @@ async fn settle(
         told: true,
         ..waiting.clone()
     });
-    app.store.move_follow(follow.id, follow.series_id, &rule)?;
+    if !app.store.learn_follow(follow, &rule)? {
+        return Ok(());
+    }
     app.tell(
         EventKind::Late,
         Some(follow.series_id),
@@ -306,7 +312,9 @@ fn begin(
         .filter(|source| source.kind == Kind::Anime)
         .map(|source| search_address(&source.url, &words))
         .collect();
-    app.store.update_follow(follow.id, &rule, follow.enabled)?;
+    if !app.store.learn_follow(follow, &rule)? {
+        return Ok(());
+    }
     app.tell(
         EventKind::Info,
         Some(follow.series_id),

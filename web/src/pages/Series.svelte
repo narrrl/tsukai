@@ -88,7 +88,7 @@
     active: one.found_at ? `last found something ${when(one.found_at)}` : 'nothing found yet',
   })[one.standing]
   const pause = (follow: Follow) => task.run(async () => {
-    await put(`/follows/${follow.id}`, { rule: follow.rule, enabled: !follow.enabled })
+    await put(`/follows/${follow.id}`, { enabled: !follow.enabled })
     await load()
   })
   const stop = (follow: Follow) => task.run(async () => {

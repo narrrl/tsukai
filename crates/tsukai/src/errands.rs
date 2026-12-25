@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use parking_lot::Mutex;
 use serde::Serialize;
 use tsukai_core::bundle;
@@ -355,7 +355,8 @@ async fn fetch(app: &App) -> Result<()> {
             return Ok(());
         }
         match begin(app, &find).await {
-            Ok(state) => app.store.set_find(&find, state)?,
+            Ok(Some(state)) => app.store.set_find(&find, state)?,
+            Ok(None) => {}
             Err(e) => {
                 let text = format!("{e:#}");
                 tracing::warn!("could not look into {:?}: {text}", find.title);
@@ -372,12 +373,12 @@ async fn fetch(app: &App) -> Result<()> {
 }
 
 /// Queue one find. Done again after a crash it finds its job and leaves it.
-async fn begin(app: &App, find: &Find) -> Result<FindState> {
-    let errand = app
-        .store
-        .errand(find.errand_id)?
-        .context("the watch is gone")?;
+/// Nothing comes of one that was stopped while its torrent was looked up.
+async fn begin(app: &App, find: &Find) -> Result<Option<FindState>> {
     let info = app.engine.inspect(&find.source).await?;
+    let Some(errand) = app.store.errand_wanting(find)? else {
+        return Ok(None);
+    };
     if let Some(job) = app.store.job_of(&info.info_hash)?
         && (!find.past || job.state != JobState::Cancelled)
     {
@@ -385,15 +386,15 @@ async fn begin(app: &App, find: &Find) -> Result<FindState> {
         if find.past {
             app.store.hush_job(job.id)?;
         }
-        return Ok(FindState::Queued);
+        return Ok(Some(FindState::Queued));
     }
     let files = places(app, errand.series_id, &info)?;
     let size = size_of(&info, &files);
     if files.is_empty() || !errand.rule.fits_size(size) {
-        return Ok(FindState::Passed);
+        return Ok(Some(FindState::Passed));
     }
     if is_here(app, errand.series_id, &info, &files)? {
-        return Ok(FindState::Queued);
+        return Ok(Some(FindState::Queued));
     }
     let (job, _) = queue(
         app,
@@ -407,7 +408,7 @@ async fn begin(app: &App, find: &Find) -> Result<FindState> {
     if find.past {
         app.store.hush_job(job)?;
     }
-    Ok(FindState::Queued)
+    Ok(Some(FindState::Queued))
 }
 
 fn size_of(info: &TorrentInfo, files: &[(usize, Item)]) -> u64 {

@@ -1,6 +1,7 @@
 //! Reading feeds and queueing what the follows want from them.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
 use parking_lot::Mutex;
@@ -38,6 +39,8 @@ pub struct Feeds {
     pub due: tokio::sync::Notify,
     /// Failed inspections, by follow and release.
     failed: Mutex<HashMap<(i64, String), u32>>,
+    /// How often everything was to be read again.
+    woken: AtomicU64,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -61,6 +64,7 @@ impl Feeds {
 
     /// Read every feed again at the next chance.
     pub fn wake(&self) {
+        self.woken.fetch_add(1, Ordering::Relaxed);
         for states in [&self.states, &self.searches] {
             for state in states.lock().values_mut() {
                 state.next_at = 0;
@@ -119,13 +123,17 @@ async fn read_due(
     if state.next_at > now() {
         return None;
     }
+    let woken = || app.feeds.woken.load(Ordering::Relaxed);
+    let before = woken();
     app.browser.turn().await;
     let entries = match app.engine.feed(url).await {
         Ok(entries) => {
+            // A follow changed while this was read is not served from it.
+            let pause = if woken() == before { jitter(every) } else { 0 };
             state = FeedState {
                 read_at: Some(now()),
                 entries: entries.len(),
-                next_at: now() + jitter(every),
+                next_at: now() + pause,
                 ..FeedState::default()
             };
             Some(entries)
@@ -308,12 +316,21 @@ pub async fn seasons(app: &App, meta: Option<&Meta>) -> Result<Vec<Season>> {
     }))
 }
 
+/// Whether a follow is still as it was looked up. Reading a torrent can take a
+/// minute, and its owner may have changed or stopped it meanwhile. What a new
+/// rule wants is found when the feed is read next.
+fn stands(app: &App, known: &Follow) -> Result<bool> {
+    let now = app.store.follow(known.id)?;
+    Ok(now.is_some_and(|now| now.is_as(known)))
+}
+
 async fn serve(
     app: &App,
     follow: &Follow,
     entries: &[FeedEntry],
     looked: &mut HashMap<String, TorrentInfo>,
 ) -> Result<()> {
+    let known = follow;
     let mut follow = follow.clone();
     learn(app, Some(follow.series_id), &mut follow.rule, entries).await?;
     let follow = &follow;
@@ -338,6 +355,7 @@ async fn serve(
                     looked.insert(key(entry).to_owned(), info.clone());
                     info
                 }
+                Err(_) if !stands(app, known)? => return Ok(()),
                 Err(e) => {
                     let attempt = (follow.id, key(entry).to_owned());
                     let failures = {
@@ -364,6 +382,9 @@ async fn serve(
         app.feeds.failed.lock().remove(&attempt);
         let mut rule = follow.rule.clone();
         learn_within(app, follow.series_id, &mut rule, &entry.title, &info).await?;
+        if !stands(app, known)? {
+            return Ok(());
+        }
         let mut plan = plan::select(&rule, &entry.title, &info.files, &library);
         // What the owner cancelled only comes back when it is asked for by hand.
         let given_up = app.store.given_up(follow.id, &info.info_hash)?;

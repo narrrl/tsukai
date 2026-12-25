@@ -320,6 +320,26 @@ mod tests {
     }
 
     #[test]
+    fn a_recap_between_two_episodes_is_no_film() {
+        let rule = Rule {
+            titles: vec!["Harbor".into()],
+            group: Some("Oak".into()),
+            ..Rule::default()
+        };
+        for title in [
+            "[Oak] Harbor - 07.5 [1080p]",
+            "[Oak] Harbor - S01E07.5 [1080p]",
+        ] {
+            let listing = files(&[&format!("{title}.mkv")]);
+            let plan = select(&rule, title, &listing, &Library::new());
+            assert!(plan.is_empty(), "{title}: {plan:?}");
+        }
+        let listing = files(&["[Oak] Harbor [1080p].mkv"]);
+        let plan = select(&rule, "[Oak] Harbor [1080p]", &listing, &Library::new());
+        assert_eq!(plan.picks[0].item, Item::Film);
+    }
+
+    #[test]
     fn a_volume_waits_for_a_decision_unless_the_rule_has_one() {
         let title = "Glass Harbor v02 (2026) (Digital) (Oak)";
         let listing = files(&["Glass Harbor v02 (2026) (Digital) (Oak).cbz"]);

@@ -26,6 +26,12 @@ const SITE: &str = "https://example.org/?";
 /// Files of a torrent and what is in them.
 type Contents = Vec<(String, Vec<u8>)>;
 
+#[derive(Clone, Copy, PartialEq)]
+enum During {
+    Feed,
+    Inspect,
+}
+
 #[derive(Default)]
 struct State {
     feed: Vec<FeedEntry>,
@@ -37,6 +43,8 @@ struct State {
     unshared: bool,
     /// The site shows its last page again after the end.
     repeats: bool,
+    /// What a person does while the next torrent or feed is looked up.
+    meanwhile: Option<(During, Box<dyn FnOnce() + Send>)>,
     /// A feed ends after this many, the newest first.
     longest: Option<usize>,
     /// Addresses of pages that were read.
@@ -51,6 +59,20 @@ pub struct FakeEngine {
 }
 
 impl FakeEngine {
+    /// Do something in the middle of the next lookup.
+    fn meanwhile(&self, during: During, act: impl FnOnce() + Send + 'static) {
+        self.state.lock().meanwhile = Some((during, Box::new(act)));
+    }
+
+    fn interrupt(&self, during: During) {
+        let mut state = self.state.lock();
+        let act = state.meanwhile.take_if(|(when, _)| *when == during);
+        drop(state);
+        if let Some((_, act)) = act {
+            act();
+        }
+    }
+
     /// Put a release into the feed. The hash is made from `id`.
     pub fn release(&self, id: u8, title: &str, files: &[(&str, &[u8])]) {
         let hash = format!("{id:02x}").repeat(20);
@@ -106,6 +128,7 @@ impl Engine for FakeEngine {
             return self.listing(url, false).await;
         }
         assert!(url.starts_with(FEED), "{url}");
+        self.interrupt(During::Feed);
         let words = url.split_once("?q=").map_or("", |(_, words)| words);
         let words = words.to_lowercase();
         let mut feed = self.enter()?.feed.clone();
@@ -142,6 +165,7 @@ impl Engine for FakeEngine {
     }
 
     async fn inspect(&self, source: &str) -> Result<TorrentInfo> {
+        self.interrupt(During::Inspect);
         let hash = source
             .trim_start_matches("https://example.org/")
             .trim_end_matches(".torrent");
@@ -621,6 +645,30 @@ async fn a_job_cancelled_before_the_engine_has_it_is_taken_out_again() {
     assert!(case.engine.state.lock().running.is_empty());
 }
 
+/// One that seeds for weeks does not change, while others come and go.
+#[tokio::test]
+async fn an_open_job_stays_in_the_queue_however_old_it_is() {
+    let case = Case::new(Kind::Anime);
+    case.follow(season_three());
+    for number in 1..=4 {
+        let title = format!("[Oak] Harbor - S03E0{number}");
+        let file = format!("{title}.mkv");
+        case.engine.release(number, &title, &[(&file, b"video")]);
+    }
+    watch::poll(&case.app).await.unwrap();
+    let store = &case.app.store;
+    store.set_job(1, JobState::Seeding, 10).unwrap();
+    for id in 2..=4 {
+        store.set_job(id, JobState::Cleaned, 10 + id).unwrap();
+    }
+    let ids = |over| {
+        let jobs = store.recent_jobs(over).unwrap();
+        jobs.iter().map(|job| job.id).collect::<Vec<_>>()
+    };
+    assert_eq!(ids(2), [4, 3, 1]);
+    assert_eq!(ids(0), [1]);
+}
+
 /// Neither a pause nor another rule brings back what the owner cancelled.
 #[tokio::test]
 async fn what_was_cancelled_does_not_come_back_by_itself() {
@@ -1095,6 +1143,76 @@ fn began(hours: i64) -> Waiting {
 }
 
 #[tokio::test]
+async fn a_choice_made_during_the_search_is_not_written_over() {
+    let case = Case::new(Kind::Anime);
+    let id = case.wait(began(1));
+    case.episode(1, "[Oak] Harbor - S01E01 [1080p][HEVC]", 0);
+    let app = case.app.clone();
+    case.engine.meanwhile(During::Feed, move || {
+        let mut rule = app.store.follow(id).unwrap().unwrap().rule;
+        rule.waits.as_mut().unwrap().preset.groups = vec!["Elm".into()];
+        assert!(app.store.update_follow(id, &rule, true).unwrap());
+        app.feeds.wake();
+    });
+    crate::upcoming::choose(&case.app).await.unwrap();
+    let rule = || case.app.store.follow(id).unwrap().unwrap().rule;
+    assert_eq!(rule().waits.unwrap().preset.groups, ["Elm"]);
+    assert!(case.events(EventKind::Info).is_empty());
+
+    // The next round goes by the new list.
+    case.episode(2, "[Elm] Harbor - S01E01 [1080p][HEVC]", 0);
+    crate::upcoming::choose(&case.app).await.unwrap();
+    assert_eq!(rule().group.as_deref(), Some("Elm"));
+}
+
+#[tokio::test]
+async fn a_follow_stopped_during_a_lookup_takes_nothing() {
+    let case = Case::new(Kind::Anime);
+    let id = case.follow(Rule::default());
+    case.episode(1, "[Oak] Harbor - 01 [1080p]", 0);
+    let app = case.app.clone();
+    case.engine.meanwhile(During::Inspect, move || {
+        let rule = app.store.follow(id).unwrap().unwrap().rule;
+        assert!(app.store.update_follow(id, &rule, false).unwrap());
+    });
+    watch::poll(&case.app).await.unwrap();
+    assert!(case.states().is_empty());
+}
+
+/// What the old rule looked at must not count as seen by the new one.
+#[tokio::test]
+async fn a_rule_changed_during_a_lookup_is_the_one_that_counts() {
+    for during in [During::Feed, During::Inspect] {
+        let case = Case::new(Kind::Anime);
+        let id = case.follow(Rule {
+            from: Some(1),
+            ..Rule::default()
+        });
+        case.engine.release(
+            1,
+            "[Oak] Harbor (01-02) [1080p] [Batch]",
+            &[
+                ("[Oak] Harbor - 01 [1080p].mkv", b"one"),
+                ("[Oak] Harbor - 02 [1080p].mkv", b"two"),
+            ],
+        );
+        let app = case.app.clone();
+        case.engine.meanwhile(during, move || {
+            let mut rule = app.store.follow(id).unwrap().unwrap().rule;
+            rule.from = Some(2);
+            assert!(app.store.update_follow(id, &rule, true).unwrap());
+            app.feeds.wake();
+        });
+        watch::poll(&case.app).await.unwrap();
+        assert!(case.states().is_empty());
+        watch::poll(&case.app).await.unwrap();
+        let jobs = case.app.store.open_jobs().unwrap();
+        let items: Vec<String> = jobs[0].files.iter().map(|f| f.item.to_string()).collect();
+        assert_eq!(items, ["s01e02"]);
+    }
+}
+
+#[tokio::test]
 async fn the_first_good_release_decides_who_is_followed() {
     let mut case = Case::new(Kind::Anime);
     let id = case.wait(began(1));
@@ -1526,6 +1644,10 @@ mod site {
         );
     }
 
+    fn store_follow(site: &Site) -> tsukai_core::store::Follow {
+        site.case.app.store.follows().unwrap().remove(0)
+    }
+
     #[tokio::test]
     async fn a_series_is_followed_from_the_interface() {
         let mut site = Site::new();
@@ -1560,6 +1682,15 @@ mod site {
             (&all[0]["last"], &all[0]["following"]),
             (&json!("s03e12"), &json!(true))
         );
+        // A pause leaves the rule alone, whatever a page still shows of it.
+        let follow = store_follow(&site);
+        let path = format!("/api/follows/{}", follow.id);
+        let (status, _) = site.ask("PUT", &path, json!({ "enabled": false })).await;
+        assert_eq!(status, StatusCode::OK);
+        let paused = store_follow(&site);
+        assert!(!paused.enabled && paused.rule == follow.rule);
+        let gone = site.ask("PUT", "/api/follows/99", json!({ "enabled": true }));
+        assert_eq!(gone.await.0, StatusCode::NOT_FOUND);
         // It is in Drive now, so it is not just forgotten.
         let gone = site
             .ask("DELETE", &format!("/api/series/{id}"), Value::Null)
@@ -2409,6 +2540,34 @@ mod watches {
         assert_eq!(case.count(id, FindState::Queued), 1);
         assert_eq!(case.states().len(), 1);
         assert_eq!(case.drive.uploads(), 1);
+    }
+
+    #[tokio::test]
+    async fn what_is_stopped_during_its_lookup_is_not_downloaded() {
+        let case = Case::new(Kind::Other);
+        let id = case.errand(&rule());
+        case.tool(101);
+        let app = case.app.clone();
+        case.engine.meanwhile(During::Inspect, move || {
+            assert_eq!(app.store.pass_finds(id, FindState::Wanted).unwrap(), 1);
+        });
+        case.watch().await;
+        assert!(case.states().is_empty());
+        assert_eq!(case.count(id, FindState::Passed), 1);
+
+        // The whole watch, which goes on once it is switched on again.
+        case.tool(102);
+        let app = case.app.clone();
+        case.engine.meanwhile(During::Inspect, move || {
+            assert!(app.store.update_errand(id, &rule(), false, 200).unwrap());
+        });
+        case.watch().await;
+        assert!(case.states().is_empty());
+        assert_eq!(case.count(id, FindState::Wanted), 1);
+        let store = &case.app.store;
+        assert!(store.update_errand(id, &rule(), true, 201).unwrap());
+        case.watch().await;
+        assert_eq!(case.tools().len(), 1);
     }
 
     #[tokio::test]

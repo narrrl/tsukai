@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::chapters;
 use crate::edition::Edition;
+use crate::layout;
 use crate::naming;
 use crate::numbers::Numbers;
 use crate::plan::TorrentFile;
@@ -317,7 +318,7 @@ impl Rule {
             return None;
         }
         let parsed = naming::parse(name);
-        if parsed.is_credits() {
+        if parsed.is_credits() || layout::is_half(name) {
             return None;
         }
         if self.is_pack(title) && !self.is_titled(&parsed.title) {

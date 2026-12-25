@@ -1,5 +1,9 @@
 //! Where a file goes in the library, and what it is called there.
 
+use std::sync::LazyLock;
+
+use regex::Regex;
+
 use crate::follow::Rule;
 use crate::release::{Item, Kind, fold};
 use crate::{chapters, naming};
@@ -34,6 +38,17 @@ pub fn extra(name: &str) -> Option<Item> {
     let name = clean_name(name).filter(|name| naming::is_video_file(name))?;
     let (stem, _) = name.rsplit_once('.')?;
     Some(Item::Extra(stem.to_owned()))
+}
+
+/// `Harbor - 07.5`, or `S01E07.5`: between two episodes, mostly a recap. It is
+/// neither of them, and no film. A show whose own name has such a number, as
+/// `2.5 Lanterns`, does not write it behind a dash.
+pub fn is_half(name: &str) -> bool {
+    static HALF: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:[ _.]-[ _.]*|[ _.\-\[](?:s\d{1,2})?e(?:p|pisode)?[ _.]?)\d{1,4}\.5(?:v\d)?(?:[ _\[(-]|\.(?:\D|\d\d)|$)")
+            .unwrap()
+    });
+    HALF.is_match(name)
 }
 
 /// Whether a folder of the library holds extras, however it is called.
@@ -227,6 +242,28 @@ mod tests {
 
     fn episode(season: u32, number: u32) -> Item {
         Item::Episode { season, number }
+    }
+
+    #[test]
+    fn a_half_episode_is_told_from_a_name_with_a_number() {
+        for name in [
+            "[Oak] Harbor - 07.5 [1080p].mkv",
+            "[Oak] Harbor 2nd Season - 10.5v2 (1080p).mkv",
+            "Harbor_-_07.5_(1080p).mkv",
+            "Harbor.S01E07.5.1080p.mkv",
+            "Harbor.Episode.10.5.Recap.mkv",
+        ] {
+            assert!(is_half(name), "{name}");
+        }
+        for name in [
+            "[Oak] 2.5 Lanterns - 07 [1080p].mkv",
+            "[Oak] Harbor - 07 [1080p].mkv",
+            "[Oak] Harbor - 07 [AAC 2.0].mkv",
+            "Harbor.S01E07.5.1.AAC.mkv",
+            "Harbor 3.5.mkv",
+        ] {
+            assert!(!is_half(name), "{name}");
+        }
     }
 
     #[test]

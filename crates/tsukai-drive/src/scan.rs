@@ -77,7 +77,8 @@ fn read_file(kind: Kind, parent_uid: &str, above: &[&str], entry: &Entry) -> Lib
     }
     let season = above.iter().rev().find_map(|name| layout::season_of(name));
     let leftover = layout::is_leftover(&entry.name);
-    let aside = kind == Kind::Anime && above.iter().any(|name| layout::is_extras(name));
+    let aside = kind == Kind::Anime
+        && (layout::is_half(&entry.name) || above.iter().any(|name| layout::is_extras(name)));
     let release = Release::parse(&entry.name, kind);
     LibraryFile {
         uid: entry.uid.clone(),
@@ -153,5 +154,16 @@ mod tests {
         assert_eq!(episode.group.as_deref(), Some("Oak"));
         assert!(leftover.leftover && leftover.item.is_none());
         assert!(found[1].files.is_empty());
+    }
+
+    #[test]
+    fn a_half_episode_is_an_extra() {
+        let entries = [
+            entry("a", "root", "Harbor", true),
+            entry("f1", "a", "[Oak] Harbor - 07.5 [1080p].mkv", false),
+        ];
+        let found = read_series("root", Kind::Anime, &entries);
+        let extra = Item::Extra("[Oak] Harbor - 07.5 [1080p]".into());
+        assert_eq!(found[0].files[0].item, Some(extra));
     }
 }

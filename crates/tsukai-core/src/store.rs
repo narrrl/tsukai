@@ -194,6 +194,13 @@ pub struct Follow {
     pub late_told_at: Option<i64>,
 }
 
+impl Follow {
+    /// Whether its owner has left it alone since `known` was looked up.
+    pub fn is_as(&self, known: &Self) -> bool {
+        (self.series_id, self.enabled, &self.rule) == (known.series_id, known.enabled, &known.rule)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Job {
     pub id: i64,
@@ -987,6 +994,34 @@ impl Store {
         Ok(true)
     }
 
+    /// Switch a follow on or off and leave its rule as it is.
+    pub fn switch_follow(&self, id: i64, enabled: bool) -> Result<bool> {
+        let changed = self.run(
+            "UPDATE follows SET enabled = ?2 WHERE id = ?1",
+            params![id, enabled],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Write down what was found out about a follow, unless its owner changed
+    /// it since `known` was looked up. Returns whether it was written.
+    pub fn learn_follow(&self, known: &Follow, rule: &Rule) -> Result<bool> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let now = tx
+            .query_row("SELECT * FROM follows WHERE id = ?1", [known.id], follow)
+            .optional()?;
+        if !now.is_some_and(|now| now.is_as(known)) {
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE follows SET rule = ?2 WHERE id = ?1",
+            params![known.id, serde_json::to_string(rule)?],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// Hand a follow over to another series. What it has seen still counts.
     pub fn move_follow(&self, id: i64, series_id: i64, rule: &Rule) -> Result<()> {
         self.run(
@@ -1058,10 +1093,15 @@ impl Store {
         self.fill(jobs)
     }
 
-    pub fn recent_jobs(&self, limit: u32) -> Result<Vec<Job>> {
+    /// Every job that is still open, and the latest that are over. One that
+    /// seeds for weeks does not change, so its age says nothing.
+    pub fn recent_jobs(&self, over: u32) -> Result<Vec<Job>> {
         let jobs = self.all(
-            "SELECT * FROM jobs ORDER BY updated_at DESC, id DESC LIMIT ?1",
-            [limit],
+            "SELECT * FROM jobs WHERE state NOT IN ('cleaned', 'cancelled')
+             OR id IN (SELECT id FROM jobs WHERE state IN ('cleaned', 'cancelled')
+                       ORDER BY updated_at DESC, id DESC LIMIT ?1)
+             ORDER BY updated_at DESC, id DESC",
+            [over],
             job,
         )?;
         self.fill(jobs)
@@ -1383,10 +1423,29 @@ impl Store {
         )
     }
 
+    /// The errand a find is to be downloaded for, as both are now. Nothing when
+    /// its owner stopped either since the find was looked up.
+    pub fn errand_wanting(&self, find: &Find) -> Result<Option<StoredErrand>> {
+        self.one(
+            "SELECT e.* FROM errands e JOIN finds f ON f.errand_id = e.id
+             WHERE e.id = ?1 AND e.enabled AND f.release = ?2 AND f.state = 'wanted'",
+            params![find.errand_id, find.release],
+            errand,
+        )
+    }
+
+    /// Note what became of a find, unless its owner decided otherwise since it
+    /// was looked up.
     pub fn set_find(&self, find: &Find, state: FindState) -> Result<()> {
         self.run(
-            "UPDATE finds SET state = ?3, error = NULL WHERE errand_id = ?1 AND release = ?2",
-            params![find.errand_id, find.release, state.as_str()],
+            "UPDATE finds SET state = ?3, error = NULL
+             WHERE errand_id = ?1 AND release = ?2 AND state = ?4",
+            params![
+                find.errand_id,
+                find.release,
+                state.as_str(),
+                find.state.as_str()
+            ],
         )?;
         Ok(())
     }
@@ -1400,13 +1459,14 @@ impl Store {
     ) -> Result<()> {
         self.run(
             "UPDATE finds SET state = ?3, error = ?4, retry_at = ?5, attempts = attempts + 1
-             WHERE errand_id = ?1 AND release = ?2",
+             WHERE errand_id = ?1 AND release = ?2 AND state = ?6",
             params![
                 find.errand_id,
                 find.release,
                 state.as_str(),
                 error,
-                retry_at
+                retry_at,
+                find.state.as_str()
             ],
         )?;
         Ok(())

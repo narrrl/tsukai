@@ -56,6 +56,7 @@ pub fn routes() -> Router<Arc<Web>> {
         .route("/series/{id}/match", post(match_series))
         .route("/series/{id}/rename", post(rename_series))
         .route("/series/{id}/merge", post(merge_series))
+        .route("/series/{id}/give-up", post(give_up))
         .route("/series/{id}/tidy", get(tidy))
         .route("/series/{id}/openings", post(fetch_openings))
         .route("/series/{id}/openings/bring", post(bring_openings))
@@ -490,6 +491,23 @@ async fn remove_series(State(web): Shared, Path(id): Path<i64>) -> Answer<()> {
         return Err(anyhow::anyhow!("cancel its downloads first").into());
     }
     web.app.store.remove_series(id)?;
+    Ok(Json(()))
+}
+
+#[derive(Deserialize)]
+struct GiveUp {
+    /// How many files the page showed.
+    files: usize,
+}
+
+async fn give_up(State(web): Shared, Path(id): Path<i64>, Json(body): Json<GiveUp>) -> Answer<()> {
+    let series = series(&web, id)?;
+    propose::give_up(&web.app, &series, body.files).await?;
+    let text = format!(
+        "{} was given up. Its folder is in Drive’s trash.",
+        series.title
+    );
+    web.app.note(EventKind::Info, None, &text);
     Ok(Json(()))
 }
 
@@ -958,6 +976,8 @@ async fn look(State(web): Shared, Json(body): Json<Look>) -> Answer<Looked> {
         })
         .collect();
     let homes = homes(&web, &series, &info, &items).await?;
+    // A season may lie in another folder of the same show.
+    let around = collection::held_around(&web.app, series.id)?;
     let mut files = Vec::new();
     for entry in pack.entries {
         let Some(file) = info.files.iter().find(|file| file.index == entry.index) else {
@@ -970,7 +990,14 @@ async fn look(State(web): Shared, Json(body): Json<Look>) -> Answer<Looked> {
                 web.app.store.library(*id)?.contains_key(item),
             ),
             Some((Into::New { title, .. }, _)) => (Some(title.clone()), false),
-            _ => (None, false),
+            _ => (
+                None,
+                !of.contains_key(&entry.index)
+                    && entry
+                        .item
+                        .as_ref()
+                        .is_some_and(|item| around.contains(item)),
+            ),
         };
         files.push(LookedFile {
             path: file.path.clone(),

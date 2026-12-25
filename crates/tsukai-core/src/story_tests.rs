@@ -886,3 +886,40 @@ fn another_show_in_a_folder_below_is_no_second_copy() {
         assert_eq!((story.twice.len(), story.lost.len()), (3, 0), "{name}");
     }
 }
+
+#[test]
+fn a_season_with_a_name_of_its_own_is_found_in_the_folder_of_the_first() {
+    let entries = linked(
+        vec![
+            entry(1, "TV", &["Harbor"], 15, 2009),
+            entry(2, "TV", &["Lanterns"], 11, 2012),
+        ],
+        vec![],
+    );
+    let mut files = run("Harbor", "[Oak] Harbor - {} [1080p].mkv", 1..=15);
+    files.extend(run("Lanterns", "[Oak] Lanterns - {} [1080p].mkv", 1..=11));
+    let story = one(
+        &entries,
+        &[shelf(1, "Harbor Collection", Some(1), &borrowed(&files))],
+    );
+    assert!(story.twice.is_empty(), "{:?}", story.twice);
+    assert!(story.lost.is_empty(), "{:?}", story.lost);
+    assert_eq!(sum(&story), [none(15, 1), none(11, 2)]);
+}
+
+/// Neither name is that of the film, so none of them says the other is a stranger.
+#[test]
+fn a_second_copy_of_a_film_among_the_extras_stays_a_copy() {
+    let film = entry(2, "MOVIE", &["Harbor Gaiden: The Long Night"], 1, 2010);
+    let entries = linked(vec![entry(1, "TV", &["Harbor"], 2, 2009)], vec![film]);
+    let name = "[Oak] Harbor Gaiden.mkv";
+    let mut files = run("", "[Oak] Harbor - {}.mkv", 1..=2);
+    files.push(("Extras".into(), name.into()));
+    let shelves = [
+        shelf(1, "Harbor", Some(1), &borrowed(&files)),
+        shelf(2, "Harbor Gaiden: The Long Night", Some(2), &[("", name)]),
+    ];
+    let story = one(&entries, &shelves);
+    assert!(story.lost.is_empty(), "{:?}", story.lost);
+    assert_eq!(story.twice.len(), 1);
+}

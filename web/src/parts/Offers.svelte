@@ -1,7 +1,7 @@
 <script lang="ts">
   import { untrack } from 'svelte'
   import { get, post } from '../lib/api'
-  import { bytes, edition, item, ranges, when } from '../lib/format'
+  import { bytes, edition, item, plural, ranges, when } from '../lib/format'
   import { Task } from '../lib/task.svelte'
   import type { Offer } from '../lib/types'
   import Say from './Say.svelte'
@@ -91,7 +91,7 @@
     } finally {
       await taken()
     }
-    return `${count} files are in the queue.`
+    return `${count} ${count === 1 ? 'file is' : 'files are'} in the queue.`
   })
 </script>
 
@@ -111,7 +111,7 @@
         <span class="grow">
           <strong>{offer.item ? item(offer.item) : offer.batch ? 'Several' : 'Unknown'}</strong>
           <span class={same(offer) ? 'good' : ''}>{offer.group ?? ''}</span>
-          <span class="soft small">{[version(offer), bytes(offer.size), offer.seeders != null && `${offer.seeders} seeders`, offer.published && when(offer.published)].filter(Boolean).join(', ')}</span>
+          <span class="soft small">{[version(offer), bytes(offer.size), offer.seeders != null && plural(offer.seeders, 'seeder'), offer.published && when(offer.published)].filter(Boolean).join(', ')}</span>
           <span class="soft small name block">{offer.title}</span>
         </span>
         {#if got.includes(offer.source)}<span class="good small">In the queue</span>

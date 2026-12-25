@@ -1,6 +1,6 @@
 <script lang="ts">
   import { get, post } from '../lib/api'
-  import { bytes, item, ranges, when } from '../lib/format'
+  import { bytes, item, plural, ranges, when } from '../lib/format'
   import { Task } from '../lib/task.svelte'
   import type { Collection, Layout, Listed, Step, Story, StoryPart } from '../lib/types'
   import Offers from './Offers.svelte'
@@ -166,7 +166,7 @@
         {#if steps}
           <ol class="steps small">{#each steps as step (step.uid)}<li><span class="soft name">{step.from}</span><span class="name">{step.to}</span></li>{/each}</ol>
           <p class="soft small">The files stay the same, so what you have watched is kept. Folders left empty go to Drive’s trash.</p>
-          <div class="row"><button class="main" disabled={task.busy} onclick={arrange}>{task.busy ? 'Moving…' : `Move ${steps.length} files`}</button><button onclick={() => (steps = undefined)}>Not now</button></div>
+          <div class="row"><button class="main" disabled={task.busy} onclick={arrange}>{task.busy ? 'Moving…' : `Move ${plural(steps.length, 'file')}`}</button><button onclick={() => (steps = undefined)}>Not now</button></div>
         {/if}
       </li>
     {/if}

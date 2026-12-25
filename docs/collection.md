@@ -33,6 +33,10 @@ only when that is turned on.
 
 - **Several films in one folder.** Each is matched by its name with the films
   around the show, even when the folder itself is matched with nothing.
+- **Another show in a folder below**, or a season with a name of its own. Where
+  its episodes have the same numbers as those of the first, its files go to the
+  entry they are named after, and to none when the show has no such entry. They
+  are not shown as double.
 - **Films that only share a folder**, such as those of one director. Each is
   looked up by its own name, and can be given a folder of its own.
 - **A film that carries a number**, as `The End of the Quay-003`. The folder of a

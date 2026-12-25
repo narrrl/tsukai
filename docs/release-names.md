@@ -15,6 +15,9 @@ new habit gets a line here and a case in the tests of the file named.
 | A later take, anywhere | `05v2`, `[1080p] V2`, `(V2)`, `[v2]` | Version 2 |
 | A comic put right | `(Oak) (f)`, `(Oak) (f2)` | Version 2 and 3, by Oak |
 | Two groups at once | `(Oak, Elm)` | By either |
+| No dash before the number | `[Oak]_Harbor_01_(1080p)`, `Harbor 01 [1080p]` | Episode 1. Without a zero in front only in a file with a checksum, as a show may be called `Pier 88` |
+| A counter in Japanese | `Harbor 第02話` | Episode 2 |
+| A volume written out | `Harbor - Volume 01.cbz` | Volume 1, filed as `v01` because Proton Read takes a bare number for a chapter |
 | Untidy brackets | `[AAC] BD][x265]`, `[WEB}` | As if they were closed |
 
 ## Versions (`edition.rs`)

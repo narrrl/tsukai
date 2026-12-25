@@ -1,6 +1,7 @@
 <script lang="ts">
   import { get, post } from '../lib/api'
   import { bytes } from '../lib/format'
+  import { focus } from '../lib/focus'
   import { Task } from '../lib/task.svelte'
   import Say from './Say.svelte'
 
@@ -17,6 +18,8 @@
   let password = $state('')
   let answer = $state('')
   let height = $state(560)
+  /** Proton has ended a sign-in that was half done. */
+  let again = $state(false)
   const task = new Task()
   const load = async () => {
     proton = await get<Proton>('/proton')
@@ -31,6 +34,7 @@
     }
     ask = undefined
     username = ''
+    again = false
     await load()
     changed()
   }
@@ -44,7 +48,10 @@
       await next(await post<Step>('/proton/answer', { answer: text }))
     } catch (error) {
       // Only a mailbox password can be tried again; the rest starts over.
-      if (ask?.ask !== 'mailbox_password') ask = undefined
+      if (ask?.ask !== 'mailbox_password') {
+        ask = undefined
+        again = true
+      }
       throw error
     }
   })
@@ -73,15 +80,16 @@
 {:else if ask}
   <form class="fields" onsubmit={(event) => { event.preventDefault(); send(answer) }}>
     {#if ask.ask === 'code'}
-      <label><span>Code from your authenticator app</span><input bind:value={answer} inputmode="numeric" autocomplete="one-time-code" required /></label>
+      <label><span>Code from your authenticator app</span><input bind:value={answer} {@attach focus} inputmode="numeric" autocomplete="one-time-code" required /></label>
     {:else}
-      <label><span>Mailbox password</span><input type="password" bind:value={answer} autocomplete="off" required /></label>
+      <label><span>Mailbox password</span><input {@attach focus} type="password" bind:value={answer} autocomplete="off" required /></label>
     {/if}
     <div class="wide"><button class="main" disabled={task.busy}>Continue</button></div>
   </form>
 {:else if proton}
   <p><strong>{proton.disclosure}</strong></p>
   <p class="soft small">Your password is used once to sign in and is not stored. The session is kept encrypted on this server.</p>
+  {#if again}<p class="warn">Proton starts over after a wrong answer, so it asks for the password again.</p>{/if}
   <form class="fields" onsubmit={(event) => { event.preventDefault(); signIn() }}>
     <label><span>Proton address</span><input bind:value={username} autocomplete="off" required /></label>
     <label><span>Password</span><input type="password" bind:value={password} autocomplete="off" required /></label>

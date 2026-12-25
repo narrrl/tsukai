@@ -2125,6 +2125,38 @@ mod site {
     }
 
     #[tokio::test]
+    async fn a_show_is_given_up_in_one_step() {
+        let mut site = Site::new();
+        with_source(&mut site).await;
+        with_library(&site, &[1, 2]).await;
+        episodes(&site, "Oak", 1, 3..=3);
+        let case = &site.case;
+        let id = case.series;
+        let mut rule = season_three();
+        rule.season = Some(1);
+        case.follow(rule);
+        watch::poll(&case.app).await.unwrap();
+        assert_eq!(case.states(), [JobState::Queued]);
+        let folder = case.app.store.series(id).unwrap().unwrap().folder_uid;
+        let path = format!("/api/series/{id}/give-up");
+
+        // Somebody was shown one file, and there are two.
+        let (status, _) = site.ask("POST", &path, json!({ "files": 1 })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(site.case.app.store.follows().unwrap().len(), 1);
+
+        let (status, answer) = site.ask("POST", &path, json!({ "files": 2 })).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let app = &site.case.app;
+        assert!(app.store.series(id).unwrap().is_none());
+        assert!(app.store.follows().unwrap().is_empty());
+        assert_eq!(site.case.states(), [JobState::Cancelled]);
+        assert!(app.drive.entry(&folder.unwrap()).await.unwrap().is_none());
+        crate::upkeep::scan_all(app).await.unwrap();
+        assert!(app.store.all_series().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn files_are_changed_only_within_their_series() {
         let mut site = Site::new();
         site.set_up().await;

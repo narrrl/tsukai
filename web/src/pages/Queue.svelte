@@ -2,7 +2,8 @@
   import { get, picture, post } from '../lib/api'
   import { bytes, item, ranges, when } from '../lib/format'
   import { live, Task } from '../lib/task.svelte'
-  import type { Job, Torrent, Upload } from '../lib/types'
+  import { troubles } from '../lib/trouble'
+  import type { Home, Job, Torrent, Upload } from '../lib/types'
   import Ghosts from '../parts/Ghosts.svelte'
   import Say from '../parts/Say.svelte'
 
@@ -19,6 +20,11 @@
     torrents = all.torrents
   }
   live(load, 4)
+  /** Why nothing may move. */
+  let home = $state<Home>()
+  live(async () => {
+    home = await get<Home>('/home')
+  }, 30)
 
   const task = new Task()
   const names: Record<string, string> = {
@@ -72,7 +78,7 @@
   const left = (size: number, speed: number) => {
     if (speed < 1000 || size <= 0) return ''
     const minutes = size / speed / 60
-    if (minutes < 1) return ', nearly done'
+    if (minutes < 1) return ', less than a minute left'
     if (minutes < 90) return `, ${Math.round(minutes)} ${Math.round(minutes) === 1 ? 'minute' : 'minutes'} left`
     return minutes < 2880 ? `, ${Math.round(minutes / 60)} hours left` : `, ${Math.round(minutes / 1440)} days left`
   }
@@ -89,8 +95,8 @@
     seen = now ? { key, sent: now.sent, at } : undefined
   }
   const total = $derived(open.reduce((all, job) => all + (job.state === 'downloading' ? (torrent(job)?.down_speed ?? 0) : 0), 0))
-  /** Nothing at all has arrived for ten minutes. */
-  const unshared = (job: Job, now: Torrent) => !now.done && !now.down_speed && Date.now() / 1000 - job.updated_at > 600
+  /** Nothing at all has arrived for three minutes. */
+  const unshared = (job: Job, now: Torrent) => !now.done && !now.down_speed && Date.now() / 1000 - job.updated_at > 180
   const torrent = (job: Job) => torrents.find((one) => one.info_hash === job.info_hash)
 </script>
 
@@ -99,6 +105,7 @@
   {#if total || sending}<span class="soft">{[total && `${bytes(total)}/s down`, sending && `${bytes(sending)}/s to Drive`].filter(Boolean).join(', ')}</span>{/if}
 </div>
 <Say {task} />
+{#if home && open.length}{#each troubles(home) as trouble (trouble)}<p class="card warn">{trouble}</p>{/each}{/if}
 {#if !jobs}<Ghosts shape="rows" count={4} />
 {:else if !open.length}<p class="soft">Nothing in the queue. <a href="/discover">Find something new</a></p>{/if}
 

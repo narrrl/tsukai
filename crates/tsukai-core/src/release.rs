@@ -592,7 +592,7 @@ static NO_EPISODE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// Set an episode number apart that nothing but its place gives away. A show
-/// may end in a number, as `Area 88`, so only one that cannot be part of a name
+/// may end in a number, as `Pier 88`, so only one that cannot be part of a name
 /// counts.
 fn mend_number(title: &str) -> String {
     if naming::parse(title).episode.is_some() {
@@ -1240,7 +1240,7 @@ mod tests {
             ("[Oak] Harbor 02v2 [1080p]", "Harbor", Some(2)),
             ("[Elm] Harbor 第02話 [1080p]", "Harbor", Some(2)),
             // A number that may belong to the name is left alone.
-            ("[Oak] Area 88 [1080p]", "Area 88", None),
+            ("[Oak] Pier 88 [1080p]", "Pier 88", None),
             (
                 "[Oak] Harbor Psycho 100 (BD 1080p)",
                 "Harbor Psycho 100",

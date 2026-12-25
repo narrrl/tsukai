@@ -556,6 +556,28 @@ pub fn held(app: &App) -> Result<HashMap<u64, i64>> {
     Ok(held)
 }
 
+/// Every episode the library has of the run a series belongs to, in whichever
+/// folder it lies, as releases number them.
+pub fn held_around(app: &App, series: i64) -> Result<BTreeSet<Item>> {
+    let Some(story) = story_of(app, series)? else {
+        return Ok(BTreeSet::new());
+    };
+    let entry = app.store.series(series)?;
+    let entry = entry.as_ref().and_then(anilist_id);
+    let lines: BTreeSet<usize> = story
+        .parts
+        .iter()
+        .filter(|part| part.role == Role::Season)
+        .filter(|part| part.series == Some(series) || Some(part.id) == entry)
+        .map(|part| part.line)
+        .collect();
+    let seasons = story.parts.iter().filter(|part| part.role == Role::Season);
+    Ok(seasons
+        .filter(|part| lines.contains(&part.line))
+        .flat_map(|part| part.held.keys().filter_map(|number| part.item(*number)))
+        .collect())
+}
+
 /// The story a series is part of. None when AniList knows nothing of it.
 pub fn story_of(app: &App, series: i64) -> Result<Option<Story>> {
     let stories = tell(app)?.0.into_iter();

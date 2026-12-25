@@ -928,53 +928,96 @@ fn settle_ties<'a>(slots: &mut [Slot<'a>], lost: &mut Vec<Spot<'a>>) {
     }
 }
 
-/// Another show may lie in a folder of its own below this one. Where its
-/// episodes land on those of the show, they are no second copies of them.
+/// Whose name a file has, seen from the entry it was put under.
+#[derive(PartialEq)]
+enum Named {
+    /// That of the entry or of the folder, or nothing that tells.
+    Here,
+    /// That of another entry, which has such a number too.
+    Entry(usize),
+    /// None that the show goes by.
+    Nobody,
+}
+
+/// Another show, or a season that goes by a name of its own, may lie in a folder
+/// below this one. Where its episodes land on those of the first, they are no
+/// second copies of them: they go to the entry they are named after, if any.
 fn set_strangers_apart<'a>(slots: &mut [Slot<'a>], lost: &mut Vec<Spot<'a>>, shelves: &[&Shelf]) {
-    let mut known: HashSet<String> = HashSet::new();
-    let titles = slots.iter().flat_map(|slot| &slot.entry.meta.titles);
-    for title in titles.chain(shelves.iter().map(|shelf| &shelf.series.title)) {
-        known.insert(fold(title));
-        known.insert(fold(&naming::parse(title).title));
-    }
-    let stranger =
-        |spot: &Spot| {
-            let title = fold(&naming::parse(&spot.file.name).title);
-            (!title.is_empty() && !spot.file.folder.is_empty() && !known.contains(&title))
-                .then_some((spot.series, spot.file.folder.clone(), title))
-        };
-    let mut apart = HashSet::new();
-    for spots in slots.iter().flat_map(|slot| slot.held.values()) {
-        for spot in spots {
-            let own = |other: &Spot| other.file.folder != spot.file.folder;
-            if let Some(stranger) = stranger(spot)
-                && spots
-                    .iter()
-                    .any(|other| own(other) && is_known(&known, other))
-            {
-                apart.insert(stranger);
+    let names = |titles: &[String]| -> HashSet<String> {
+        let both = |title: &String| [fold(title), fold(&naming::parse(title).title)];
+        titles.iter().flat_map(both).collect()
+    };
+    let entries: Vec<HashSet<String>> = slots
+        .iter()
+        .map(|slot| names(&slot.entry.meta.titles))
+        .collect();
+    let folders: Vec<String> = shelves.iter().map(|own| own.series.title.clone()).collect();
+    let folders = names(&folders);
+    let titled = |spot: &Spot| fold(&naming::parse(&spot.file.name).title);
+    let by_name = |at: usize, spot: &Spot| {
+        let title = titled(spot);
+        entries[at].contains(&title) || folders.contains(&title)
+    };
+    let named = |slots: &[Slot], at: usize, spot: &Spot| {
+        let title = titled(spot);
+        if title.is_empty() || spot.file.folder.is_empty() || by_name(at, spot) {
+            return Named::Here;
+        }
+        match entries.iter().position(|names| names.contains(&title)) {
+            // By the name of the show, a season or a high number says which.
+            Some(_) if stated(spot.file).is_some() => Named::Here,
+            Some(other) if slots[other].has(episode(spot)) => Named::Entry(other),
+            Some(_) => Named::Here,
+            None => Named::Nobody,
+        }
+    };
+    let mut apart: HashSet<(i64, &str, String)> = HashSet::new();
+    for (at, slot) in slots.iter().enumerate() {
+        for spots in slot.held.values().filter(|spots| spots.len() > 1) {
+            for spot in spots {
+                // Only a name that is right shows that another one is not.
+                let beside =
+                    |other: &Spot| other.file.folder != spot.file.folder && by_name(at, other);
+                if named(slots, at, spot) != Named::Here && spots.iter().any(beside) {
+                    apart.insert((spot.series, &spot.file.folder, titled(spot)));
+                }
             }
         }
     }
     if apart.is_empty() {
         return;
     }
-    for slot in slots {
-        slot.held.retain(|_, spots| {
-            spots.retain(|spot| {
-                let goes = stranger(spot).is_some_and(|own| apart.contains(&own));
-                if goes && !lost.iter().any(|other| other.file.uid == spot.file.uid) {
-                    lost.push(*spot);
+    let mut going: Vec<(usize, u32, Spot, Named)> = Vec::new();
+    for (at, slot) in slots.iter().enumerate() {
+        for (number, spots) in &slot.held {
+            for spot in spots {
+                let to = named(slots, at, spot);
+                let own = (spot.series, spot.file.folder.as_str(), titled(spot));
+                if to != Named::Here && apart.contains(&own) {
+                    going.push((at, *number, *spot, to));
                 }
-                !goes
-            });
-            !spots.is_empty()
-        });
+            }
+        }
     }
-}
-
-fn is_known(known: &HashSet<String>, spot: &Spot) -> bool {
-    known.contains(&fold(&naming::parse(&spot.file.name).title))
+    for (at, number, spot, to) in going {
+        if let Some(spots) = slots[at].held.get_mut(&number) {
+            spots.retain(|other| other.file.uid != spot.file.uid);
+            if spots.is_empty() {
+                slots[at].held.remove(&number);
+            }
+        }
+        let known = |other: &Spot| other.file.uid == spot.file.uid;
+        match to {
+            Named::Entry(other) => {
+                let there = slots[other].held.entry(episode(&spot)).or_default();
+                if !there.iter().any(known) {
+                    there.push(spot);
+                }
+            }
+            _ if lost.iter().any(known) => {}
+            _ => lost.push(spot),
+        }
+    }
 }
 
 fn episode(spot: &Spot) -> u32 {

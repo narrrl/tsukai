@@ -1,6 +1,6 @@
 <script lang="ts">
   import { get, post } from '../lib/api'
-  import { bytes, edition, item, ranges, when } from '../lib/format'
+  import { bytes, edition, item, plural, ranges, when } from '../lib/format'
   import { go } from '../lib/route.svelte'
   import { Task } from '../lib/task.svelte'
   import type { Batch, Group, Kind, Meta, Place, Root, Version } from '../lib/types'
@@ -48,8 +48,10 @@
   /** One that is over is wanted whole, and best as one release. */
   const over = $derived(meta?.status === 'FINISHED')
   const fits = (one: Batch) => !!place?.season && one.seasons.includes(place.season)
-  /** Sources that count nobody are often right about it. */
   const shared = (one: Batch) => one.seeders !== 0
+  /** How likely it is to arrive: not at all, perhaps, or for sure. Some sources
+      count nobody. */
+  const health = (seeders: number | null) => (seeders == null || seeders > 2 ? 2 : seeders ? 1 : 0)
   const words = (text: string) => new Set(text.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean))
   /** How much of a name of this one is in the title of a release. */
   const named = (one: Batch) => {
@@ -60,17 +62,34 @@
   const sure = $derived(!!place?.season && !place.before)
   /** The best of several: by season or by name, and the first of a show before later ones. */
   const best = (batches: Batch[]) => [...batches].sort((a, b) =>
-    (sure ? Number(fits(b)) - Number(fits(a)) : named(b) - named(a) || Number(fits(b)) - Number(fits(a)) || (a.seasons[0] ?? 1) - (b.seasons[0] ?? 1)) || Number(shared(b)) - Number(shared(a)))[0]
+    (sure ? Number(fits(b)) - Number(fits(a)) : named(b) - named(a) || Number(fits(b)) - Number(fits(a)) || (a.seasons[0] ?? 1) - (b.seasons[0] ?? 1)) || health(b.seeders) - health(a.seeders) || (b.seeders ?? 0) - (a.seeders ?? 0))[0]
+  /** Whether it is this one at all: its season, or else its name. */
+  const right = (one: Batch) => (sure ? fits(one) : named(one) > 0.7)
+  /** Whether single episodes make up all of it. */
+  const covers = (one: { items: string[] }) => one.items.length > 0 && one.items.length >= (meta?.count ?? 1) * 0.9
+  /** The place of what has the best batch, in the order given where they are alike. */
+  function whole(all: { batches: Batch[] }[]): number {
+    const ranked = all.map((one, at) => ({ at, batch: best(one.batches) })).filter((one) => one.batch)
+    ranked.sort((a, b) => Number(right(b.batch)) - Number(right(a.batch)) || health(b.batch.seeders) - health(a.batch.seeders) || a.at - b.at)
+    return ranked[0]?.at ?? -1
+  }
   function pick(one: Group) {
     picked = one.name
-    const whole = over ? [one.versions.findIndex((own) => own.batches.some((held) => fits(held) && shared(held))), one.versions.findIndex((own) => own.batches.some(fits)), one.versions.findIndex((own) => own.batches.length)] : []
-    choose(one.versions, whole.find((at) => at >= 0) ?? 0)
+    choose(one.versions, over ? Math.max(0, whole(one.versions)) : 0)
+  }
+  /** One that has ended is wanted whole, unless nobody shares that and its episodes are there. */
+  function suggest(all: Group[]): Group {
+    const at = over ? whole(all) : 0
+    const batch = at >= 0 ? best(all[at].batches) : undefined
+    const single = over && (!batch || health(batch.seeders) < 2 || !right(batch)) && all.find((one) => covers(one) && health(one.seeders) === 2)
+    return single || all[Math.max(0, at)]
   }
   function choose(versions: Version[], at: number) {
     const one = versions[at]
     chosen = at
-    batch = best(one.batches)?.source
-    start = batch && (over || !one.items.length) ? 'whole' : 'all'
+    const held = best(one.batches)
+    batch = held?.source
+    start = held && (!one.items.length || (over && (health(held.seeders) === 2 || !covers(one)))) ? 'whole' : 'all'
     const there = new Set(one.items.map((own) => Number(own.match(/^s(\d+)e/)?.[1] ?? 0)).filter(Boolean))
     // Which of several an entry is, only a person can tell when the show does not.
     const known = place?.season && one.items.some((own) => { const [, its, number] = own.match(/^s(\d+)e(\d+)/) ?? []; return Number(its) === place.season && Number(number) > (place.before ?? 0) })
@@ -86,8 +105,7 @@
       if (found.length) break
     }
     groups = found
-    const whole = over && (found.find((one) => one.batches.some((held) => fits(held) && shared(held))) ?? found.find((one) => one.batches.some(fits)) ?? found.find((one) => one.batches.length))
-    if (found.length) pick(whole || found[0])
+    if (found.length) pick(suggest(found))
   })
   const release = $derived(version?.batches.find((one) => one.source === batch))
   const holds = (one: { items: string[]; batches: { size: number | null }[] }) => [
@@ -142,7 +160,7 @@
           <span>
             <strong>{one.name}</strong>
             {holds(one)}
-            <span class="soft small block">{[kind === 'anime' && (one.versions.length > 1 ? `${one.versions.length} versions` : edition(one.versions[0].edition, one.versions[0].height)), `${one.seeders} seeders`, one.latest && `latest ${when(one.latest)}`].filter(Boolean).join(', ')}</span>
+            <span class="soft small block">{[kind === 'anime' && (one.versions.length > 1 ? `${one.versions.length} versions` : edition(one.versions[0].edition, one.versions[0].height)), plural(one.seeders, 'seeder'), one.latest && `latest ${when(one.latest)}`].filter(Boolean).join(', ')}</span>
             {#if picked === one.name}<span class="soft small block name">{one.example}</span>{/if}
           </span>
         </label>
@@ -162,7 +180,7 @@
                 <input type="radio" name="version" checked={chosen === at} onchange={() => choose(group.versions, at)} />
                 <span>
                   <strong>{edition(one.edition, one.height)}</strong>
-                  <span class="soft small block">{[holds(one), `${one.seeders} seeders`, one.latest && `latest ${when(one.latest)}`].filter(Boolean).join(', ')}</span>
+                  <span class="soft small block">{[holds(one), plural(one.seeders, 'seeder'), one.latest && `latest ${when(one.latest)}`].filter(Boolean).join(', ')}</span>
                 </span>
               </label>
             </li>
@@ -179,8 +197,8 @@
           </select>
         </label>
         {#if start === 'whole'}
-          <label class="wide"><span>Release</span><select bind:value={batch}>{#each version?.batches ?? [] as one (one.source)}<option value={one.source}>{[one.title, bytes(one.size), one.seeders != null && `${one.seeders} seeders`].filter(Boolean).join(', ')}</option>{/each}</select></label>
-          {#if release && !shared(release)}<p class="warn small wide">Nobody shares this one right now, so it may never arrive.</p>{/if}
+          <label class="wide"><span>Release</span><select bind:value={batch}>{#each version?.batches ?? [] as one (one.source)}<option value={one.source}>{[one.title, bytes(one.size), one.seeders != null && plural(one.seeders, 'seeder')].filter(Boolean).join(', ')}</option>{/each}</select></label>
+          {#if release && health(release.seeders) < 2}<p class="warn small wide">{shared(release) ? 'Hardly anybody shares this one, so it may take very long.' : 'Nobody shares this one right now, so it may never arrive.'}</p>{/if}
           {#if release && sure && release.seasons.length && !fits(release)}<p class="warn small wide">This says it is season {release.seasons.join(' and ')}. You are looking for season {place?.season}.</p>{/if}
         {/if}
         {#if start !== 'whole' && kind === 'anime' && seasons.length > 1}

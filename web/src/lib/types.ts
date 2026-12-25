@@ -338,7 +338,7 @@ export interface Home {
   proton: string | null
   free_bytes: number | null
   mail_error: string | null
-  scan_error: string | null
+  scan_errors: string[]
   /** Look backs whose finds wait for a choice. */
   looked_back: { series: number; title: string; count: number; bytes: number }[]
 }

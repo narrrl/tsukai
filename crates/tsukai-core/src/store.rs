@@ -325,6 +325,9 @@ fn root(row: &Row<'_>) -> rusqlite::Result<Root> {
     })
 }
 
+const EMPTY_JOBS: &str = "DELETE FROM jobs WHERE state IN ('cleaned', 'cancelled')
+     AND NOT EXISTS (SELECT 1 FROM job_files WHERE job_id = jobs.id)";
+
 /// A series `s` that is only a name.
 const BARE: &str = "s.folder_uid IS NULL
      AND NOT EXISTS (SELECT 1 FROM files WHERE series_id = s.id)
@@ -586,8 +589,30 @@ impl Store {
     }
 
     /// Forget a root and everything known about it. Drive is not touched.
-    pub fn remove_root(&self, id: i64) -> Result<()> {
-        self.run("DELETE FROM roots WHERE id = ?1", [id])?;
+    /// Returns what it was and how many series it had.
+    pub fn remove_root(&self, id: i64) -> Result<Option<(Root, usize)>> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let found = tx
+            .query_row("SELECT * FROM roots WHERE id = ?1", [id], root)
+            .optional()?;
+        let Some(found) = found else {
+            return Ok(None);
+        };
+        let series: i64 = tx.query_row(
+            "SELECT count(*) FROM series WHERE root_id = ?1",
+            [id],
+            |row| row.get(0),
+        )?;
+        tx.execute("DELETE FROM roots WHERE id = ?1", [id])?;
+        tx.execute(EMPTY_JOBS, [])?;
+        tx.commit()?;
+        Ok(Some((found, series as usize)))
+    }
+
+    /// Forget jobs that are over and whose files belong to nothing any more.
+    pub fn forget_empty_jobs(&self) -> Result<()> {
+        self.run(EMPTY_JOBS, [])?;
         Ok(())
     }
 

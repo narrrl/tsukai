@@ -16,6 +16,7 @@ use axum::Router;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
+use tower_http::compression::CompressionLayer;
 use tsukai_drive::{Account, is_signed_out};
 
 use crate::app::App;
@@ -99,6 +100,8 @@ pub fn router(web: Arc<Web>) -> Router {
         .route("/healthz", axum::routing::get(|| async { "ok" }))
         .fallback(pages::page)
         .layer(middleware::map_response(harden))
+        // Lists are asked for every few seconds and shrink to a third or less.
+        .layer(CompressionLayer::new())
         .with_state(web)
 }
 

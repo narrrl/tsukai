@@ -10,6 +10,7 @@
   let trail = $state<Folder[]>()
   let folders = $state<Folder[]>([])
   let leaving = $state<number>()
+  let typed = $state('')
   const task = new Task()
   const load = async () => {
     roots = await get<Root[]>('/roots')
@@ -36,12 +37,12 @@
       <span><strong>{root.name}</strong> <span class="soft small">{root.kind === 'other' ? 'anything else' : root.kind}, read {when(root.scanned_at)}</span></span>
       <span class="row">
         {#if leaving === root.id}
-          <span class="small">Its follows and watches are forgotten too. Drive stays as it is.</span>
-          <button onclick={() => task.run(async () => { await remove(`/roots/${root.id}`); leaving = undefined; await load() })}>Remove</button>
+          <label class="small">Its follows and watches are forgotten too. Drive stays as it is. Type {root.name} to go on. <input bind:value={typed} autocomplete="off" /></label>
+          <button disabled={task.busy || typed.trim() !== root.name.trim()} onclick={() => task.run(async () => { await remove(`/roots/${root.id}`); leaving = undefined; await load() })}>Remove</button>
           <button onclick={() => (leaving = undefined)}>Keep</button>
         {:else}
           <button disabled={task.busy} onclick={() => task.run(async () => { await post(`/roots/${root.id}/scan`); await load(); return 'Read again.' })}>Read again</button>
-          <button onclick={() => (leaving = root.id)}>Remove…</button>
+          <button onclick={() => { leaving = root.id; typed = '' }}>Remove…</button>
         {/if}
       </span>
     </li>

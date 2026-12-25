@@ -2104,7 +2104,7 @@ mod site {
             .iter()
             .map(|file| match file["item"].is_null() {
                 true => json!({ "index": file["index"], "item": "s01e01" }),
-                false => json!({ "index": file["index"], "item": file["item"] }),
+                false => json!({ "index": file["index"], "item": file["item"], "of": file["of"] }),
             })
             .collect();
         let take = |files: &[Value]| json!({ "series_id": id, "source": source, "title": title, "files": files });
@@ -2204,7 +2204,7 @@ mod site {
         ask["title"] = looked["title"].clone();
         let files = looked["files"].as_array().unwrap().iter();
         ask["files"] = files
-            .map(|file| json!({ "index": file["index"], "item": file["item"] }))
+            .map(|file| json!({ "index": file["index"], "item": file["item"], "of": file["of"] }))
             .collect();
         let (status, id) = site.ask("POST", "/api/take", ask).await;
         assert_eq!(status, StatusCode::OK, "{id}");
@@ -2281,7 +2281,11 @@ mod site {
         assert_eq!(status, StatusCode::OK);
         for file in again["files"].as_array().unwrap() {
             let owned = again["owned"].as_array().unwrap();
-            assert!(owned.contains(&file["item"]), "{file} of {again}");
+            let here = match &file["folder"] {
+                Value::Null => owned.contains(&file["item"]),
+                _ => file["here"] == json!(true),
+            };
+            assert!(here, "{file} of {again}");
         }
     }
 

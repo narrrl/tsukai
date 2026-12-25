@@ -87,7 +87,7 @@
       const found = await post<Looked>('/look', { ...goal, source, title: release?.title })
       seasons = found.parts.map((part) => part.season)
       looked = found
-      const about = found.files.filter((file) => wanted.includes(read(file) ?? ''))
+      const about = found.files.filter((file) => !file.of && wanted.includes(read(file) ?? ''))
       chosen = fresh(about.length ? about : found.files)
     })
   const take = () =>

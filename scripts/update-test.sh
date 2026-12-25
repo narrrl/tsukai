@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Checks that deploy/update.sh updates, and that it goes back when the new
-# version refuses the database, or raises it and does not start, or just does
-# not start. Everything runs beside an installation, under names of its own.
+# Checks that the application works in its container, that deploy/update.sh
+# updates, and that it goes back when the new version refuses the database, or
+# raises it and does not start, or just does not start. Everything runs beside
+# an installation, under names of its own.
 #
 #   scripts/update-test.sh [image]
 set -euo pipefail
@@ -78,6 +79,21 @@ services:
   app: { healthcheck: *soon }
 YAML
 docker compose up -d --wait --wait-timeout 90 > "$work/log" 2>&1 || { docker compose logs >> "$work/log" 2>&1; fail "the first start"; }
+
+# The container can write nowhere but to its volumes, and a copy of
+# the database that is to leave the machine has to do with that.
+echo "0. A copy of the database can be taken away."
+code=$(docker compose logs app 2>&1 | grep -o 'Setup code: [^ ]*' | tail -1 | cut -d' ' -f3)
+site=http://$(docker compose port app 8486)
+ask=(curl -sS --fail-with-body -b "$work/cookies" -c "$work/cookies" -H "Origin: $site" -H 'Content-Type: application/json')
+"${ask[@]}" -d "{\"code\":\"$code\",\"password\":\"only-for-this-test\"}" "$site/api/setup" >> "$work/log" 2>&1 || fail "the setup"
+# SQLite only needs room for temporary files once a database is no longer small.
+for id in 1 2 3 4 5 6; do
+  { printf '{"kind":"anime","title":"'; head -c 1500000 /dev/zero | tr '\0' x; printf '","format":null,"meta":{"anilist_id":%s,"titles":[]}}' "$id"; } > "$work/title"
+  "${ask[@]}" -d "@$work/title" "$site/api/saved" >> "$work/log" 2>&1 || fail "filling the database"
+done
+"${ask[@]}" -o "$work/copy.db" "$site/api/backup" >> "$work/log" 2>&1 || { cat "$work/copy.db" >> "$work/log"; fail "the copy"; }
+[ "$(head -c 15 "$work/copy.db")" = "SQLite format 3" ] || fail "the copy is no database"
 
 runs() {
   grep -qx "TSUKAI_IMAGE=$TSUKAI_IMAGES:$1" .env || fail ".env does not name $1"

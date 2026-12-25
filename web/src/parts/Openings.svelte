@@ -1,6 +1,6 @@
 <script lang="ts">
   import { get, post } from '../lib/api'
-  import { bytes } from '../lib/format'
+  import { bytes, plural } from '../lib/format'
   import { Task } from '../lib/task.svelte'
   import type { Gap, Offer } from '../lib/types'
   import Say from './Say.svelte'
@@ -76,7 +76,7 @@
           <li class="row spread">
             <span class="grow">
               <span class={same(offer) ? 'good' : ''}>{offer.group ?? ''}</span>
-              <span class="soft small">{[bytes(offer.size), offer.seeders != null && `${offer.seeders} seeders`].filter(Boolean).join(', ')}</span>
+              <span class="soft small">{[bytes(offer.size), offer.seeders != null && plural(offer.seeders, 'seeder')].filter(Boolean).join(', ')}</span>
               <span class="soft small name block">{offer.title}</span>
             </span>
             {#if got.includes(offer.source)}<span class="good small">In the queue</span>{:else}<button disabled={task.busy} onclick={() => fetch(offer.source, offer.title)}>Get its openings</button>{/if}

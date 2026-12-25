@@ -56,6 +56,7 @@ pub fn routes() -> Router<Arc<Web>> {
         .route("/series/{id}/match", post(match_series))
         .route("/series/{id}/rename", post(rename_series))
         .route("/series/{id}/merge", post(merge_series))
+        .route("/series/{id}/give-up", post(give_up))
         .route("/series/{id}/tidy", get(tidy))
         .route("/series/{id}/openings", post(fetch_openings))
         .route("/series/{id}/openings/bring", post(bring_openings))
@@ -302,6 +303,8 @@ async fn add_root(State(web): Shared, Json(body): Json<NewRoot>) -> Answer<i64> 
     tokio::spawn(async move {
         if let Err(e) = upkeep::scan(&app, &root, true).await {
             tracing::warn!("could not scan {}: {e:#}", root.name);
+        } else if let Err(e) = collection::describe(&app).await {
+            tracing::warn!("the library could not be looked up: {e:#}");
         }
     });
     Ok(Json(id))
@@ -488,6 +491,23 @@ async fn remove_series(State(web): Shared, Path(id): Path<i64>) -> Answer<()> {
         return Err(anyhow::anyhow!("cancel its downloads first").into());
     }
     web.app.store.remove_series(id)?;
+    Ok(Json(()))
+}
+
+#[derive(Deserialize)]
+struct GiveUp {
+    /// How many files the page showed.
+    files: usize,
+}
+
+async fn give_up(State(web): Shared, Path(id): Path<i64>, Json(body): Json<GiveUp>) -> Answer<()> {
+    let series = series(&web, id)?;
+    propose::give_up(&web.app, &series, body.files).await?;
+    let text = format!(
+        "{} was given up. Its folder is in Drive’s trash.",
+        series.title
+    );
+    web.app.note(EventKind::Info, None, &text);
     Ok(Json(()))
 }
 
@@ -956,6 +976,8 @@ async fn look(State(web): Shared, Json(body): Json<Look>) -> Answer<Looked> {
         })
         .collect();
     let homes = homes(&web, &series, &info, &items).await?;
+    // A season may lie in another folder of the same show.
+    let around = collection::held_around(&web.app, series.id)?;
     let mut files = Vec::new();
     for entry in pack.entries {
         let Some(file) = info.files.iter().find(|file| file.index == entry.index) else {
@@ -968,7 +990,14 @@ async fn look(State(web): Shared, Json(body): Json<Look>) -> Answer<Looked> {
                 web.app.store.library(*id)?.contains_key(item),
             ),
             Some((Into::New { title, .. }, _)) => (Some(title.clone()), false),
-            _ => (None, false),
+            _ => (
+                None,
+                !of.contains_key(&entry.index)
+                    && entry
+                        .item
+                        .as_ref()
+                        .is_some_and(|item| around.contains(item)),
+            ),
         };
         files.push(LookedFile {
             path: file.path.clone(),
@@ -1255,10 +1284,16 @@ pub(super) fn known(web: &Web, kind: Kind, found: Vec<Found>) -> Fallible<Vec<Kn
         .filter(|one| one.kind == kind)
         .filter_map(|one| one.found.meta.anilist_id)
         .collect();
+    // A later season often lies in the folder of the first.
+    let held = match kind {
+        Kind::Anime => collection::held(&web.app)?,
+        _ => HashMap::new(),
+    };
+    let within = |meta: &Meta| held.get(&meta.anilist_id?).copied();
     Ok(found
         .into_iter()
         .map(|found| Known {
-            series: find_series(&own, kind, &found.meta),
+            series: find_series(&own, kind, &found.meta).or_else(|| within(&found.meta)),
             saved: found.meta.anilist_id.is_some_and(|id| saved.contains(&id)),
             found,
         })
@@ -1353,7 +1388,18 @@ async fn use_anilist(State(web): Shared) -> Answer<()> {
         settings.anilist = true;
         Ok(())
     })?;
+    describe(&web);
     Ok(Json(()))
+}
+
+/// Look up the library now rather than after the next scan.
+fn describe(web: &Web) {
+    let app = web.app.clone();
+    tokio::spawn(async move {
+        if let Err(e) = collection::describe(&app).await {
+            tracing::warn!("the library could not be looked up: {e:#}");
+        }
+    });
 }
 
 async fn review(State(web): Shared) -> Json<Review> {
@@ -1575,10 +1621,16 @@ async fn settings(State(web): Shared) -> Answer<Value> {
 
 async fn save_settings(State(web): Shared, Json(settings): Json<Settings>) -> Answer<()> {
     settings.check()?;
+    let before = web.app.settings()?;
+    let asks_more =
+        settings.anilist && (!before.anilist || settings.numbering && !before.numbering);
     web.app.change_settings(|own| {
         *own = settings;
         Ok(())
     })?;
+    if asks_more {
+        describe(&web);
+    }
     Ok(Json(()))
 }
 

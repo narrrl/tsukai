@@ -11,6 +11,9 @@ export function bytes(count: number | null | undefined): string {
   return `${unit > 1 && count < 100 ? count.toFixed(1) : Math.round(count)} ${units[unit]}`
 }
 
+/** `1 file`, `3 files`. */
+export const plural = (count: number, one: string, many = `${one}s`) => `${count} ${count === 1 ? one : many}`
+
 const relative = new Intl.RelativeTimeFormat('en', { numeric: 'auto' })
 
 /** Epoch seconds as `3 hours ago` or `in 2 days`. */

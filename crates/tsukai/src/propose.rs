@@ -188,9 +188,11 @@ pub fn missing(series: &Series, items: &[Item]) -> Vec<Item> {
         }
         Kind::Manga => {
             // A volume covers chapters nobody can name, so with volumes around
-            // a gap between chapters means nothing.
-            if items.iter().any(|item| matches!(item, Item::Volume(_))) {
-                return Vec::new();
+            // a gap between chapters means nothing. One between volumes does.
+            let volumes: Vec<u32> = items.iter().filter_map(Item::volume).collect();
+            if !volumes.is_empty() {
+                let gaps = plan::gaps(volumes, None).into_iter();
+                return gaps.map(Item::Volume).collect();
             }
             let have = items.iter().filter_map(|item| match item {
                 Item::Chapter(number) => number.split('.').next()?.parse().ok(),
@@ -568,6 +570,54 @@ pub async fn merge(app: &App, from: &Series, into: &Series) -> Result<()> {
     crate::upkeep::scan(app, &root, true).await
 }
 
+/// Give a series up altogether: it is followed no more, its downloads end, its
+/// folder goes to Drive's trash, and it leaves the library. `seen` is how many
+/// files somebody was told about.
+pub async fn give_up(app: &App, series: &Series, seen: usize) -> Result<()> {
+    if series.kind == Kind::Other {
+        bail!("these folders are removed in Drive");
+    }
+    if app.store.files(series.id)?.len() != seen {
+        bail!("its files have changed meanwhile; look at them again");
+    }
+    let mut own = Vec::new();
+    for job in app.store.open_jobs()? {
+        let mut files = job.files.iter();
+        if !files.any(|file| file.series_id == series.id) {
+            continue;
+        }
+        if job.files.iter().any(|file| file.series_id != series.id) {
+            bail!(
+                "{:?} is on its way for other series as well; cancel it in the queue first",
+                job.title
+            );
+        }
+        own.push(job.id);
+    }
+    // Nothing new may come once its folder is gone.
+    for follow in app.store.follows()? {
+        if follow.series_id == series.id {
+            app.store.remove_follow(follow.id)?;
+        }
+    }
+    for id in own {
+        crate::pipeline::cancel(app, id).await?;
+    }
+    let _folders = app.folders.lock().await;
+    let _shelf = app.shelf.lock().await;
+    // As it is now: a download may have made its folder a moment ago.
+    let Some(series) = app.store.series(series.id)? else {
+        return Ok(());
+    };
+    if let Some(folder) = &series.folder_uid
+        && app.drive.entry(folder).await?.is_some()
+    {
+        app.drive.trash(std::slice::from_ref(folder)).await?;
+    }
+    app.store.remove_series(series.id)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -721,5 +771,22 @@ mod tests {
         assert!(is_season_alone(&[], &one, true));
         assert!(!is_season_alone(&[], &one, false));
         assert!(!is_season_alone(&[], &two, true));
+    }
+
+    #[test]
+    fn a_volume_missing_in_between_is_reported() {
+        let manga = Series {
+            kind: Kind::Manga,
+            ..series()
+        };
+        let have = [1, 2, 4].map(Item::Volume);
+        assert_eq!(missing(&manga, &have), [Item::Volume(3)]);
+        // Between chapters a gap means nothing then: a volume may hold them.
+        let loose = [
+            Item::Volume(1),
+            Item::Chapter("9".into()),
+            Item::Chapter("12".into()),
+        ];
+        assert!(missing(&manga, &loose).is_empty());
     }
 }

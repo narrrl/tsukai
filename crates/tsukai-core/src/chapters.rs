@@ -80,6 +80,15 @@ pub fn chapter_number(name: &str) -> Option<String> {
     token(&CHAPTER, name).or_else(|| bare(name).map(|(_, number)| number))
 }
 
+/// Whether the only number of a name is that of a volume: `Harbor - Volume 01`.
+/// The reader takes such a number for a chapter as well, so it is filed as
+/// `v01`. This is Tsukai's own.
+pub fn is_volume(name: &str) -> bool {
+    let stem = stem(name);
+    let end = VOLUME.captures(stem).and_then(|found| found.get(1));
+    end.is_some_and(|number| number.end() == stem.len()) && token(&CHAPTER, name).is_none()
+}
+
 /// The series a file belongs to: its name up to the volume or chapter number.
 pub fn series_name(file: &str) -> String {
     let mut file = file.trim();

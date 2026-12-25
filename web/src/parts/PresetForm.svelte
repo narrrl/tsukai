@@ -30,7 +30,7 @@
     <span class="small soft">Codec</span>
     <div class="row">
       {#each order as codec (codec)}<label class="tick"><input type="checkbox" checked={value.codecs.includes(codec)} onchange={(event) => tick(codec, event.currentTarget.checked)} /><span>{codecs[codec]}</span></label>{/each}
-      {#if !value.codecs.length}<span class="soft small">None chosen, so any will do.</span>{/if}
+      <span class="soft small">{value.codecs.length ? 'A release that does not name its codec is left out.' : 'None chosen, so any will do.'}</span>
     </div>
   </div>
 </div>

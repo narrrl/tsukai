@@ -1,7 +1,8 @@
 <script lang="ts">
   import { get, picture, post } from '../lib/api'
-  import { bytes, onDay, when } from '../lib/format'
+  import { bytes, onDay, plural, when } from '../lib/format'
   import { live, Task } from '../lib/task.svelte'
+  import { silent as silentSites, troubles as troublesOf } from '../lib/trouble'
   import type { Home, Job, Torrent, Upload } from '../lib/types'
   import Ghosts from '../parts/Ghosts.svelte'
   import Question from '../parts/Question.svelte'
@@ -66,30 +67,43 @@
 
   const poll = new Task()
 
-  const troubles = $derived.by(() => {
-    if (!home) return []
-    const list: string[] = []
-    if (!home.proton && home.followed) list.push('Not signed in to Proton. Downloads wait until you do, under Settings.')
-    if (!home.engine) list.push(`Nothing is downloaded: ${home.engine_error}`)
-    else if (!home.engine.ready) list.push('Nothing is downloaded: the VPN is down.')
-    else if (!home.engine.device) list.push('Downloads run without a VPN. Every peer sees this server’s address.')
-    else if (!home.engine.forwarded) list.push('The VPN forwards no port, so fewer peers can be reached.')
-    if (home.mail_error) list.push(`Mail is not sent: ${home.mail_error}`)
-    for (const error of home.scan_errors) list.push(`A library could not be read. ${error}`)
-    for (const feed of home.feeds)
-      if (feed.state.failures > 2) list.push(`${new URL(feed.url).host} does not answer: ${feed.state.error}`)
-    return list
+  /** Read them all, and say so when a site did not answer. */
+  const readNow = () => poll.run(async () => {
+    await post('/poll')
+    for (let round = 0; round < 60; round++) {
+      await new Promise((done) => setTimeout(done, 1000))
+      await load()
+      if (!home?.reading) break
+    }
+    if (home?.reading) return 'Still reading. What is new shows up here.'
+    const failed = silentSites(home!, 0)
+    if (failed.length) throw new Error(failed.join(' '))
+    return 'All feeds are read.'
+  })
+  const troubles = $derived(home ? troublesOf(home) : [])
+  /** One sentence for who only wants to know whether there is something to do. */
+  const summary = $derived.by(() => {
+    if (!home || !home.followed || troubles.length) return ''
+    const day = Date.now() / 1000 - 86_400
+    const fresh = home.events.filter((event) => event.kind === 'filed' && event.at > day).length
+    const asked = home.decisions.length + home.looked_back.length
+    const next = home.upcoming[0]
+    return [
+      asked ? `${plural(asked, 'question')} for you below.` : 'All is well, nothing needs you.',
+      fresh ? 'Something new came in the last day.' : 'Nothing new since yesterday.',
+      next && `Next is ${next.title}, episode ${next.number}, ${onDay(next.at).replace(/^To/, 'to')}.`,
+    ].filter(Boolean).join(' ')
   })
   const read = $derived(home?.feeds.map((feed) => feed.state.read_at ?? 0).reduce((a, b) => Math.max(a, b), 0))
   /** Everything about the service in one line, and only what is worth a word. */
   const service = $derived(
     home
       ? [
-          home.engine?.device ? 'VPN is up' : '',
+          home.engine?.device && home.engine.ready ? 'VPN is up' : '',
           read ? `feeds read ${when(read)}` : home.sources ? 'feeds not read yet' : '',
           home.free_bytes != null && `${bytes(home.free_bytes)} free`,
           `${home.followed} followed`,
-          home.unread > 0 && `${home.unread} videos left to check for missing openings`,
+          home.unread > 0 && `${plural(home.unread, 'video')} left to check for missing openings`,
         ].filter(Boolean).join(', ')
       : '',
   )
@@ -105,11 +119,12 @@
     {#if service}<span class="soft small">{service.charAt(0).toUpperCase() + service.slice(1)}</span>{/if}
     <button
       disabled={poll.busy || home?.reading}
-      onclick={() => poll.run(async () => { await post('/poll'); await new Promise((done) => setTimeout(done, 800)); await load() })}
+      onclick={readNow}
     >{poll.busy || home?.reading ? 'Reading feeds…' : 'Read feeds now'}</button>
   </div>
 </div>
 <Say task={poll} />
+{#if summary}<p>{summary}</p>{/if}
 
 {#if home}
   {#each home.decisions as decision (decision.id)}

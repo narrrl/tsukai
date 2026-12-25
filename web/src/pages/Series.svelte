@@ -1,6 +1,6 @@
 <script lang="ts">
   import { get, picture, post, put, remove } from '../lib/api'
-  import { bytes, edition, item, onDay, ranges, wanted, when } from '../lib/format'
+  import { bytes, edition, item, onDay, plural, ranges, wanted, when } from '../lib/format'
   import { go } from '../lib/route.svelte'
   import { live, Task } from '../lib/task.svelte'
   import type { Change, Collection, Follow, Found, Gap, Job, LibraryFile, Preset, Rule, Series, Tile, Waiting } from '../lib/types'
@@ -11,6 +11,7 @@
   import PresetForm from '../parts/PresetForm.svelte'
   import RuleForm from '../parts/RuleForm.svelte'
   import Say from '../parts/Say.svelte'
+  import Sheet from '../parts/Sheet.svelte'
   import Films from '../parts/Films.svelte'
   import Offers from '../parts/Offers.svelte'
   import Openings from '../parts/Openings.svelte'
@@ -20,8 +21,16 @@
 
   interface Page { series: Series; files: LibraryFile[]; follows: Follow[]; jobs: Job[]; missing: string[]; openings: Gap[]; cover: boolean }
   let page = $state<Page>()
+  /** Why there is nothing to show. */
+  let gone = $state('')
   const load = async () => {
-    page = await get<Page>(`/series/${id}`)
+    try {
+      page = await get<Page>(`/series/${id}`)
+      gone = ''
+    } catch (error) {
+      if (!page) gone = error instanceof Error ? error.message : String(error)
+      throw error
+    }
   }
   live(load, 20)
   let all = $state<Collection>()
@@ -108,8 +117,14 @@
     await post(`/series/${id}/changes`, changes)
     changes = undefined
     selected = []
-    await load()
+    await changed()
     return 'Done.'
+  })
+  let leaving = $state(false)
+  const giveUp = () => task.run(async () => {
+    await post(`/series/${id}/give-up`, { files: page!.files.length })
+    go('/library')
+    return 'Given up. Its folder is in Drive’s trash.'
   })
   const rename = () => task.run(async () => {
     await post(`/series/${id}/rename`, { title: renaming })
@@ -135,7 +150,11 @@
   let finding = $state(false)
   let menu = $state<HTMLDetailsElement>()
   const pick = (work: () => void) => () => {
-    if (menu) menu.open = false
+    if (menu) {
+      menu.open = false
+      // Where the focus is to be once a question is answered.
+      menu.querySelector('summary')?.focus()
+    }
     work()
   }
   const show = (id: string) => setTimeout(() => document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 50)
@@ -166,7 +185,7 @@
       {#if series.meta?.next}<p>Episode {series.meta.next[0]}: {onDay(series.meta.next[1])}</p>{/if}
       {#if missing.length && !story}<p class="warn">Missing: {ranges(missing)}</p>{/if}
       <div class="row actions">
-        {#if !follows.length}<button class="main" disabled={task.busy} onclick={() => { propose(); show('following') }}>Follow</button>
+        {#if !follows.length}<button class="main" disabled={task.busy} onclick={async () => { await propose(); show('following') }}>{task.busy ? 'Working…' : 'Follow'}</button>
         {:else}<a class="button" href="#following" onclick={(event) => { event.preventDefault(); event.stopPropagation(); show('following') }}>{follows.every((one) => !one.enabled) ? 'Paused' : follows.some((one) => one.standing === 'waiting') ? 'Waiting for episode 1' : `Following ${follows.find((one) => one.enabled)!.rule.group ?? 'any group'}`}</a>{/if}
         <button class={{ main: follows.length > 0 && missing.length > 0 }} onclick={() => { finding = true; show('releases') }}>Find releases</button>
         <details class="menu" bind:this={menu}>
@@ -178,6 +197,7 @@
             {#if series.folder_uid}
               <button onclick={pick(tidy)}>Tidy up</button>
               <button onclick={pick(mergeList)}>Merge into another</button>
+              <button onclick={pick(() => (leaving = true))}>Give this {series.kind === 'anime' ? 'show' : 'series'} up…</button>
             {:else}
               <button onclick={pick(() => task.run(async () => { await remove(`/series/${id}`); go('/library') }))}>Remove</button>
             {/if}
@@ -209,11 +229,23 @@
     </section>
   {/if}
   {#if changes}
-    <section class="card">
-      <h2>{changes.length} changes in Drive</h2>
+    <Sheet name="{plural(changes.length, 'change')} in Drive" close={() => (changes = undefined)}>
       <ul class="list">{#each changes as change (change.uid)}<li><span class="name">{change.name}</span> <span class="soft">{describe(change)}</span></li>{/each}</ul>
-      <div class="row"><button class="main" disabled={task.busy} onclick={apply}>Apply</button><button onclick={() => (changes = undefined)}>Leave as it is</button></div>
-    </section>
+      <div class="row"><button class="main" disabled={task.busy} onclick={apply}>{task.busy ? 'Working…' : 'Apply'}</button><button onclick={() => (changes = undefined)}>Leave as it is</button></div>
+      <Say {task} />
+    </Sheet>
+  {/if}
+  {#if leaving}
+    <Sheet name="Give up {series.title}?" close={() => (leaving = false)}>
+      <ul>
+        <li>{plural(page.files.length, 'file')}, {bytes(page.files.reduce((sum, file) => sum + file.size, 0))}, with the whole folder to Drive’s trash. You can restore it there.</li>
+        {#if follows.length}<li>It is not followed any more.</li>{/if}
+        {#if jobs.length}<li>{plural(jobs.length, 'download')} cancelled.</li>{/if}
+        <li>It leaves the library here.</li>
+      </ul>
+      <div class="row"><button class="main" disabled={task.busy} onclick={giveUp}>{task.busy ? 'Working…' : 'Give it up'}</button><button onclick={() => (leaving = false)}>Keep it</button></div>
+      <Say {task} />
+    </Sheet>
   {/if}
 
   {#if page.openings.length}<Openings series={id} gaps={page.openings} group={follows[0]?.rule.group ?? usual} changed={load} />{/if}
@@ -226,7 +258,7 @@
     </section>
   {/if}
 
- <h2 id="following">Following</h2>
+  {#if follows.length || editing}<h2 id="following">Following</h2>{/if}
   {#each follows as follow (follow.id)}
     <div class="card row spread">
       <span>
@@ -259,13 +291,14 @@
       {#key editing}<RuleForm start={editing.rule} series={id} {bound} action={editing.follow ? 'Save' : 'Follow'} {save} />{/key}
       <button class="link small" onclick={() => (editing = undefined)}>Close</button>
     </section>
-  {:else}
-    <button class={{ main: !follows.length }} disabled={task.busy} onclick={propose}>{task.busy ? 'Working…' : follows.length ? 'Add another follow' : 'Follow this series'}</button>
+  {:else if follows.length}
+    <button disabled={task.busy} onclick={propose}>{task.busy ? 'Working…' : 'Add another follow'}</button>
   {/if}
 
-  <h2 id="releases">Releases</h2>
-  {#if finding}<Offers series={id} {missing} taken={load} group={follows[0]?.rule.group ?? usual} start />
-  {:else}<button onclick={() => (finding = true)}>{missing.length ? 'Find what is missing' : 'Find releases'}</button>{/if}
+  {#if finding}
+    <h2 id="releases">Releases</h2>
+    <Offers series={id} {missing} taken={changed} group={follows[0]?.rule.group ?? usual} start />
+  {/if}
 
   {#if jobs.length}<p><a href="/queue">{jobs.length} in the queue</a></p>{/if}
 
@@ -285,6 +318,10 @@
     </details>
   {/each}
   {#if selected.length}<div class="bar card row"><span>{selected.length} selected</span><button onclick={trashSelected}>Move to Drive’s trash…</button><button onclick={() => (selected = [])}>Clear</button></div>{/if}
+{:else if gone}
+  <h1>This series cannot be shown</h1>
+  <p>{gone}</p>
+  <p><a href="/library">Open the library</a></p>
 {:else}
   <Say {task} />
   <Ghosts shape="rows" count={6} />

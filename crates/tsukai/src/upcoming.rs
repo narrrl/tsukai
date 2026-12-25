@@ -358,13 +358,24 @@ fn nobody(waiting: &Waiting, found: &[Candidate]) -> String {
         }
     }
     others.truncate(6);
+    let mut vague = found.iter().filter(|one| {
+        let listed = |group: &String| one.release.is_by_any_name(group);
+        one.release.edition.codec.is_none() && waiting.preset.groups.iter().any(listed)
+    });
+    let hint = match vague.next().and_then(|one| one.release.group.as_ref()) {
+        Some(group) if !waiting.preset.codecs.is_empty() => format!(
+            " {group} is on your list, but names no codec, and you asked for certain ones. \
+             Choose none to take it."
+        ),
+        _ => String::new(),
+    };
     let list = waiting.preset.groups.join(", ");
     let title = &waiting.title;
     match others.is_empty() {
         true => format!("{title} has begun, and nobody has released it yet. The search goes on."),
         false => format!(
             "{title} has begun, and there is nothing you want from {list}. Others have it: \
-             {}. None of them is taken; choose one on its page, or the search goes on.",
+             {}. None of them is taken; choose one on its page, or the search goes on.{hint}",
             others.join(", ")
         ),
     }

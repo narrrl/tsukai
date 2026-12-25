@@ -1,5 +1,6 @@
 <script lang="ts">
   import { get, post } from './lib/api'
+  import { closeMenus } from './lib/menu'
   import { onclick, route } from './lib/route.svelte'
   import { session } from './lib/session.svelte'
   import { Task } from './lib/task.svelte'
@@ -42,6 +43,7 @@
 
   let searching = $state(false)
   function onkeydown(event: KeyboardEvent) {
+    closeMenus(event)
     const typing = (event.target as Element).closest?.('input, textarea, select, [contenteditable]')
     if (!session.signedIn || typing || event.altKey) return
     if ((event.key === '/' && !event.ctrlKey && !event.metaKey) || (event.key === 'k' && (event.ctrlKey || event.metaKey))) {
@@ -56,7 +58,7 @@
   }
 </script>
 
-<svelte:document {onclick} {onkeydown} />
+<svelte:document {onclick} {onkeydown} onpointerdown={closeMenus} />
 <Toasts />
 
 {#if !session.known}
@@ -95,8 +97,11 @@
       <Queue />
     {:else if route.path === '/settings'}
       <Settings />
-    {:else}
+    {:else if route.path === '/'}
       <Home />
+    {:else}
+      <h1>There is no such page</h1>
+      <p><a href="/">Go home</a></p>
     {/if}
   </main>
 {/if}

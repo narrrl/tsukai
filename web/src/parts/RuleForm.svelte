@@ -1,7 +1,7 @@
 <script lang="ts">
   import { untrack } from 'svelte'
   import { get, post } from '../lib/api'
-  import { bytes, codecs, item, mediums, ranges, sounds, when } from '../lib/format'
+  import { bytes, codecs, item, mediums, plural, ranges, sounds, when } from '../lib/format'
   import { lines, words } from '../lib/rule'
   import { Task } from '../lib/task.svelte'
   import type { Group, Rule, Verdict } from '../lib/types'
@@ -26,6 +26,7 @@
   const saving = new Task()
 
   let groups = $state<Group[]>([])
+  untrack(() => void suggest())
   async function suggest() {
     if (groups.length || !rule.titles.length) return
     for (const title of rule.titles.slice(0, 3)) {
@@ -51,6 +52,8 @@
   const asks = $derived(rule.kind === 'manga' && rule.unit === 'chapters' && (bound || start.unit === 'volumes'))
   const number = (text: string) => (text.trim() === '' ? null : Number(text))
   const taken = $derived((verdicts ?? []).filter((one) => !one.refused && !one.owned))
+  const size = $derived(taken.reduce((sum, one) => sum + (one.size ?? 0), 0))
+  const others = $derived(groups.filter((one) => one.name.toLowerCase() !== rule.group?.toLowerCase()).slice(0, 8))
   const shown = $derived(all ? (verdicts ?? []) : taken)
 
   /** Look again a moment after the last change, so the answer is always there. */
@@ -129,6 +132,13 @@
       {/if}
     {/if}
     <label><span>First {rule.kind === 'anime' ? 'episode' : rule.unit === 'volumes' ? 'volume' : 'chapter'} to take</span><input type="number" min="0" required={asks} value={rule.from ?? ''} oninput={(event) => (rule.from = number(event.currentTarget.value))} placeholder={asks ? 'After your last volume' : 'Everything missing'} /></label>
+    {#if others.length}
+      <div class="wide">
+        <span class="soft small">Others that release it</span>
+        <div class="choices">{#each others as one (one.name)}<button type="button" title={one.items.length ? ranges(one.items) : undefined} onclick={() => regroup(one.name)}>{one.name} <span class="soft small">{one.items.length || plural(one.batches.length, 'batch', 'batches')}</span></button>{/each}</div>
+      </div>
+    {/if}
+    {#if rule.also?.length}<p class="soft small wide">Also taken, because it was missing: {rule.also.join(', ')}. <button type="button" class="link" onclick={() => (rule.also = [])}>Leave it out</button></p>{/if}
     {#if asks}<p class="soft small wide">You have volumes. Enter the first chapter that is in none of them, as this group numbers its chapters, or it comes twice.</p>{/if}
   </div>
   <details>
@@ -169,7 +179,7 @@
 
 {#if verdicts}
   <div class="row spread">
-    <p class={mismatch ? 'warn' : ''}><strong>{mismatch ? mismatch : taken.length ? `${taken.length} ${taken.length === 1 ? 'release' : 'releases'} would be taken now` : 'Nothing new right now. The next release will be taken'}</strong>{taken.some((one) => one.look) ? ', some after a look at their files' : ''}{mismatch ? '' : '.'}</p>
+    <p class={mismatch ? 'warn' : ''}><strong>{mismatch ? mismatch : taken.length ? `${plural(taken.length, 'release')} would be taken now${size ? `, up to ${bytes(size)}` : ''}` : 'Nothing new right now. The next release will be taken'}</strong>{taken.some((one) => one.look) ? ', some after a look at their files' : ''}{mismatch ? '' : '.'}</p>
     <label class="tick"><input type="checkbox" bind:checked={all} /><span>Show the others</span></label>
   </div>
   <div class="scroll">

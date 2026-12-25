@@ -81,6 +81,8 @@ export interface Rule {
   flat: boolean
   offset: number | null
   from: number | null
+  /** Taken although it is before that. */
+  also?: number[]
   unit: string
   volumes: string
   packs: string[]
@@ -261,6 +263,8 @@ export interface Suggestion {
   airing: boolean
   new: string[]
   gaps: string[]
+  /** Bytes of each, as far as its source says. */
+  sizes: Record<string, number>
 }
 
 export interface Review {

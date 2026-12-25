@@ -639,6 +639,8 @@ impl Store {
     pub fn copy_without(&self, to: &Path, secret: &str) -> Result<()> {
         self.copy_to(to)?;
         let copy = Connection::open(to)?;
+        // The container has no folder for temporary files.
+        copy.pragma_update(None, "temp_store", "MEMORY")?;
         copy.execute("DELETE FROM logins", [])?;
         copy.execute("DELETE FROM settings WHERE key = ?1", [secret])?;
         copy.execute("VACUUM", [])?;

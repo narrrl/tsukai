@@ -27,8 +27,8 @@ tsukai-core = { path = "crates/tsukai-core" }
 tsukai-engine = { path = "crates/tsukai-engine" }
 tsukai-drive = { path = "crates/tsukai-drive" }
 
-proton-sdk = "0.19.0"
-proton-drive-rs = "0.19.0"
+proton-sdk = "0.19.2"
+proton-drive-rs = "0.19.2"
 proton-drive-tree-rs = "0.7.0"
 proton-base-rs = "0.2.0"
 proton-auth-rs = { version = "0.8.0", features = ["session"] }

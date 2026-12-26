@@ -40,6 +40,7 @@ tracing-subscriber.workspace = true
 tsukai-core.workspace = true
 tsukai-drive.workspace = true
 tsukai-engine.workspace = true
+unicode-normalization.workspace = true
 url.workspace = true
 zeroize.workspace = true
 

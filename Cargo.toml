@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/tsukai-core", "crates/tsukai-engine", "crates/tsukai-drive", "crates/tsukai"]
 
 [workspace.package]
-version = "0.14.1"
+version = "0.14.2"
 edition = "2024"
 rust-version = "1.96"
 license = "MIT"
@@ -67,6 +67,7 @@ tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["compression-gzip"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+unicode-normalization = "0.1"
 url = "2"
 zeroize = { version = "1", features = ["serde"] }
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }

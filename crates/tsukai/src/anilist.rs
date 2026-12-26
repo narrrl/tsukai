@@ -13,6 +13,7 @@ use tsukai_core::pack::Season;
 use tsukai_core::release::Kind;
 use tsukai_core::store::Meta;
 use tsukai_core::story::{Entry, Link, Relation, count_seasons, is_season};
+use unicode_normalization::UnicodeNormalization;
 
 const ENDPOINT: &str = match cfg!(test) {
     // No test asks the real one.
@@ -148,7 +149,10 @@ impl AniList {
              media(search: $search, type: $type, sort: SEARCH_MATCH) {{ {FIELDS} }} }} }}"
         );
         let body = self
-            .ask(query, json!({ "search": words, "type": media_type(kind)? }))
+            .ask(
+                query,
+                json!({ "search": without_accents(words), "type": media_type(kind)? }),
+            )
             .await?;
         let media = body["data"]["Page"]["media"].clone();
         let media: Vec<Media> =
@@ -255,6 +259,22 @@ impl AniList {
         }
         Ok((media_type.to_owned(), bytes))
     }
+}
+
+/// AniList finds nothing for a word with an accent, not even in its own titles.
+/// Only Latin letters lose theirs: `が` without its mark is another word.
+fn without_accents(name: &str) -> String {
+    let mut on_latin = false;
+    name.nfd()
+        .filter(|c| {
+            let accent = ('\u{300}'..='\u{36f}').contains(c);
+            if !accent {
+                on_latin = c.is_ascii_alphabetic();
+            }
+            !(accent && on_latin)
+        })
+        .nfc()
+        .collect()
 }
 
 /// Nothing about any other library is ever sent there.
@@ -467,6 +487,17 @@ fn plain(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accents_are_not_searched_for() {
+        // As one character each, and as a letter with a mark behind it.
+        for name in ["D\u{e9}j\u{e0} Vu", "De\u{301}ja\u{300} Vu"] {
+            assert_eq!(without_accents(name), "Deja Vu");
+        }
+        for name in ["Minato: Low Tide", "ガンダム", "Мой сосед"] {
+            assert_eq!(without_accents(name), name);
+        }
+    }
 
     /// Refused once for asking too much, it asks again when it may.
     #[tokio::test]

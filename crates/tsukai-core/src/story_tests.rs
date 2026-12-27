@@ -955,6 +955,11 @@ fn counted_films_among_the_extras_are_known_by_name() {
     ];
     assert_eq!(held(names), all);
     let names = [
+        "[Oak]Harbor Movie 1 Low Tide_-_01_(10bit_BD1080p_x265).mkv",
+        "[Oak]Harbor Movie 2 The Keeper's Lamp_-_02_(10bit_BD1080p_x265).mkv",
+    ];
+    assert_eq!(held(names), all);
+    let names = [
         "[Oak] Harbor Movie 1.mkv",
         "[Oak] Harbor Movie 2 [1080p].mkv",
     ];

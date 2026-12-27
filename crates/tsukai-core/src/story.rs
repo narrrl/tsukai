@@ -1323,19 +1323,16 @@ fn uncounted(name: &str) -> Cow<'_, str> {
 /// the whole name of one, or the beginning no other shares, as `Harbor Gaiden`
 /// of `Harbor Gaiden: The Long Night`.
 fn film_called(file: &LibraryFile, slots: &[Slot]) -> Option<usize> {
+    let counted = layout::is_counted_film(&file.name);
     let called = uncounted(&file.name);
     let parsed = naming::parse(&called);
     let bonus = slots
         .iter()
         .all(|slot| pack::is_bonus(&file.name, &slot.entry.meta.titles));
-    if parsed.is_episode() || layout::is_credits(&file.name) || bonus {
+    if (parsed.is_episode() && !counted) || layout::is_credits(&file.name) || bonus {
         return None;
     }
-    let name = Release::parse(&called, Kind::Anime)
-        .aliases
-        .into_iter()
-        .next()?
-        .title;
+    let name = film_title(&file.name)?;
     let is_called = |slot: &Slot| {
         let mut titles = slot.entry.meta.titles.iter();
         titles.any(|title| layout::same_series(title, &name))
@@ -1383,24 +1380,46 @@ fn film_called(file: &LibraryFile, slots: &[Slot]) -> Option<usize> {
         let at = ovas.next().filter(|_| slots.iter().any(own))?;
         return ovas.next().is_none().then_some(*at);
     }
-    // `Harbor Movie Deja Vu` is `Harbor: Déjà Vu` on AniList.
-    let plain = |title: &str| {
-        let words = title.split(|c: char| !c.is_alphanumeric());
-        let words = words.filter(|word| !word.eq_ignore_ascii_case("movie"));
-        without_accents(&words.collect::<Vec<_>>().join(" "))
-    };
-    if !words(&name).contains("movie") {
-        return None;
-    }
-    let name = plain(&name);
-    let mut called = films.iter().filter(|at| {
-        let entry = slots[**at].entry;
-        let mut titles = entry.meta.titles.iter();
-        entry.format.as_deref() == Some("MOVIE")
-            && titles.any(|title| layout::same_series(&plain(title), &name))
-    });
+    let name = without_movie(&name)?;
+    let mut called = films
+        .iter()
+        .filter(|at| is_film_named(slots[**at].entry, &name));
     let at = called.next()?;
     called.next().is_none().then_some(*at)
+}
+
+/// What the file of a film calls it, without its place among the films.
+fn film_title(file: &str) -> Option<String> {
+    let called = uncounted(file);
+    if layout::is_counted_film(file) {
+        return Some(naming::parse(&called).title);
+    }
+    let release = Release::parse(&called, Kind::Anime);
+    Some(release.aliases.into_iter().next()?.title)
+}
+
+fn plain(title: &str) -> String {
+    let words = title.split(|c: char| !c.is_alphanumeric());
+    let words = words.filter(|word| !word.is_empty() && !word.eq_ignore_ascii_case("movie"));
+    without_accents(&words.collect::<Vec<_>>().join(" "))
+}
+
+/// `Harbor Movie Deja Vu` is `Harbor: Déjà Vu` on AniList. `None` for a name
+/// that does not say it is a film.
+fn without_movie(name: &str) -> Option<String> {
+    words(name).contains("movie").then(|| plain(name))
+}
+
+/// The name to look a film up by, when its file says that it is one.
+pub fn film_name(file: &str) -> Option<String> {
+    without_movie(&film_title(file)?)
+}
+
+/// Whether an entry is the film that [`film_name`] gave a name for.
+pub fn is_film_named(entry: &Entry, name: &str) -> bool {
+    let mut titles = entry.meta.titles.iter();
+    entry.format.as_deref() == Some("MOVIE")
+        && titles.any(|title| layout::same_series(&plain(title), name))
 }
 
 /// Release names leave them out.

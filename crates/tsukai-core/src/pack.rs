@@ -75,6 +75,11 @@ static ASIDE: LazyLock<Regex> = LazyLock::new(|| {
 static COUNTED: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)[^a-z0-9](?:movie|film|gekij[oō]u?-?ban)$").unwrap());
 
+/// A file that calls itself a film: `Harbor Movie Night Train`.
+static FILM: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)[^a-z0-9](?:movie|film|gekij[oō]u?-?ban)(?:[^a-z0-9]|$)").unwrap()
+});
+
 /// What a disc holds beside its film: `Harbor the Movie (BD Menu)`.
 static BONUS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:^|[^a-z0-9])(?:menus?|trailers?|teasers?|previews?|pv|cm|interviews?|making[ ._-]of)\s?\d{0,2}(?:[^a-z0-9]|$)")
@@ -108,6 +113,73 @@ pub fn is_sequel(name: &str, titles: &[String]) -> bool {
         })
 }
 
+/// The words of a name, with a season or part of one written one way only:
+/// `Harbor Second Season Part II` is `harbor`, `s2`, `p2`.
+fn spelled(name: &str) -> Vec<String> {
+    let words: Vec<String> = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    let mark = |word: &str| match word {
+        "season" => Some('s'),
+        "part" | "cour" => Some('p'),
+        _ => None,
+    };
+    let counted = |word: &str| match word {
+        "one" | "i" => Some(1),
+        "two" | "ii" => Some(2),
+        "three" | "iii" => Some(3),
+        "four" | "iv" => Some(4),
+        _ => word.parse::<u32>().ok().filter(|number| *number < 100),
+    };
+    let ordinal = |word: &str| match word {
+        "first" => Some(1),
+        "second" => Some(2),
+        "third" => Some(3),
+        "fourth" => Some(4),
+        "fifth" => Some(5),
+        "sixth" => Some(6),
+        _ => ["st", "nd", "rd", "th"]
+            .iter()
+            .find_map(|end| word.strip_suffix(end)?.parse::<u32>().ok()),
+    };
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(word) = words.get(at) {
+        let next = words.get(at + 1).map_or("", String::as_str);
+        let found = match (mark(word), mark(next)) {
+            (Some(mark), _) => counted(next).map(|number| (mark, number)),
+            (None, Some(mark)) => ordinal(word).map(|number| (mark, number)),
+            _ => None,
+        };
+        match found {
+            Some((mark, number)) => {
+                out.push(format!("{mark}{number}"));
+                at += 2;
+            }
+            None => {
+                out.push(word.clone());
+                at += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Whether two names differ only in how they write which season or part they
+/// are. One may leave out what its number counts: `Harbor 2`.
+fn is_spelled_alike(a: &str, b: &str) -> bool {
+    let (a, b) = (spelled(a), spelled(b));
+    let (Some((last, a)), Some((other, b))) = (a.split_last(), b.split_last()) else {
+        return false;
+    };
+    let bare = |long: &str, short: &str| {
+        short.parse::<u32>().is_ok() && long.strip_prefix(['s', 'p']) == Some(short)
+    };
+    !a.is_empty() && a == b && (last == other || bare(last, other) || bare(other, last))
+}
+
 /// The season that goes by a name.
 pub fn season_named<'a>(name: &str, seasons: &'a [Season]) -> Option<&'a Season> {
     // Further names are looser, and one of them may be another season's own.
@@ -128,6 +200,14 @@ pub fn season_named<'a>(name: &str, seasons: &'a [Season]) -> Option<&'a Season>
                     .filter_map(|title| title.strip_suffix("(TV)"));
                 plain.any(|title| layout::same_series(title, name))
             })
+        })
+        .or_else(|| {
+            let mut alike = seasons.iter().filter(|season| {
+                let mut titles = season.titles.iter();
+                titles.any(|title| is_spelled_alike(title, name))
+            });
+            let found = alike.next()?;
+            alike.next().is_none().then_some(found)
         })
 }
 
@@ -225,6 +305,9 @@ fn video(
         })
         .unwrap_or_default();
     let mut called = called.trim().to_owned();
+    if layout::is_counted_film(name) {
+        parsed.episode = None;
+    }
     if let Some(number) = parsed.episode
         && stated.is_none()
         && COUNTED.is_match(&called)
@@ -342,10 +425,13 @@ fn videos(files: &[TorrentFile], title: &str, own: &[String], seasons: &[Season]
                 let Some(item) = layout::extra(&video.name) else {
                     continue;
                 };
+                // Each film is one to choose, though it is filed as an extra
+                // where nothing is known of it.
+                let film = !video.aside && FILM.is_match(&video.title);
                 (
                     Part {
-                        name: String::new(),
-                        sort: Sort::Extras,
+                        name: if film { video.title } else { String::new() },
+                        sort: if film { Sort::Film } else { Sort::Extras },
                         season: None,
                     },
                     None,
@@ -572,6 +658,35 @@ mod tests {
     }
 
     #[test]
+    fn a_season_is_known_however_its_number_is_written() {
+        let known = [
+            season(1, 0, &["Harbor"]),
+            season(2, 0, &["Harbor 2nd Season"]),
+            season(3, 0, &["Harbor High Tide"]),
+            season(3, 12, &["HARBOUR High Tide Part 2", "Harbor High Tide 2"]),
+        ];
+        let paths = [
+            "Harbor/[Oak]Harbor_-_01_(BD).mkv",
+            "Harbor Second Season/[Oak]Harbor Second Season_-_01_(BD).mkv",
+            "Harbor High Tide/[Oak]Harbor High Tide_-_01_(BD).mkv",
+            "Harbor High Tide Part 2/[Oak]Harbor High Tide Part 2_-_01_(BD).mkv",
+        ];
+        assert_eq!(
+            items(&paths, "[Oak] Harbor (Season 1-3) [BD]", &known),
+            ["s01e01", "s02e01", "s03e01", "s03e13"]
+        );
+        // A second part is no second season, and two that fit are none.
+        assert!(!is_spelled_alike("Harbor Part 2", "Harbor 2nd Season"));
+        assert!(!is_spelled_alike("Harbor 2", "Harbor 3rd Season"));
+        assert!(!is_spelled_alike("Harbor", "Harbor 2"));
+        let both = [
+            season(1, 12, &["Harbor Part 2"]),
+            season(2, 0, &["Harbor Season 2"]),
+        ];
+        assert_eq!(season_named("Harbor 2", &both), None);
+    }
+
+    #[test]
     fn a_film_beside_a_series_is_an_extra() {
         let paths = ["Harbor - 01.mkv", "Harbor The Movie.mkv"];
         assert_eq!(
@@ -597,6 +712,24 @@ mod tests {
                 "x[Oak] Harbor Movie 2 - High Tide [1080p]"
             ]
         );
+        // Some give the place again where the episode would be.
+        let paths = [
+            "Harbor/[Oak]Harbor_-_01_(BD).mkv",
+            "Harbor Movies/[Oak]Harbor Movie 1 Low Tide_-_01_(BD).mkv",
+            "Harbor Movies/[Oak]Harbor Movie 2 High Tide_-_02_(BD).mkv",
+        ];
+        let harbor = ["Harbor".to_owned()];
+        let pack = read(Kind::Anime, &files(&paths), own, &harbor, &[]);
+        let parts: Vec<_> = pack.parts.iter().map(|p| (&*p.name, p.sort)).collect();
+        assert_eq!(
+            parts,
+            [
+                ("Harbor", Sort::Season),
+                ("Harbor Movie 1 Low Tide", Sort::Film),
+                ("Harbor Movie 2 High Tide", Sort::Film)
+            ]
+        );
+        assert!(pack.entries.iter().all(|entry| entry.item.is_some()));
         // A show that is called so has episodes like any other.
         let own = ["Night Movie".to_owned()];
         let files = files(&["[Oak] Night Movie - 01.mkv", "[Oak] Night Movie - 02.mkv"]);

@@ -171,7 +171,7 @@
   <section class="best">
     <h2>Best match</h2>
     <p class="name"><strong>{group.name}</strong>, {edition(version.edition, version.height)}<span class="soft small block">{start === 'whole' && release ? release.title : group.example}</span></p>
-    <p class="soft small">{start === 'whole' && release ? `One batch${release.size ? ` of ${bytes(release.size)}` : ''}, ${plural(release.seeders ?? 0, 'seeder')}` : `${ranges(items)}${over ? '' : ', and what comes after'}, ${plural(version.seeders, 'seeder')}`}. {start === 'whole' && (meta?.count ?? 1) > 1 ? `Only the ${meta!.count} episodes are taken, not what else is in it. ` : ''}Goes to the folder “{folder}”{roots.length > 1 ? ` in ${roots.find((one) => one.id === root)?.name}` : ''}.</p>
+    <p class="soft small">{start === 'whole' && release ? `One batch${release.size ? ` of ${bytes(release.size)}` : ''}, ${plural(release.seeders ?? 0, 'seeder')}` : `${ranges(items)}${over ? '' : ', and what comes after'}, ${plural(version.seeders, 'seeder')}`}. {start === 'whole' && (meta?.count ?? 1) > 1 ? `If it holds other seasons or films, you choose what to take. ` : ''}Goes to the folder “{folder}”{roots.length > 1 ? ` in ${roots.find((one) => one.id === root)?.name}` : ''}.</p>
     <div class="row"><button class="main" disabled={following.busy} onclick={getIt}>{following.busy ? 'Setting it up…' : 'Get it'}</button><button disabled={following.busy} onclick={() => (suggested = false)}>Choose another</button><Say task={following} /></div>
   </section>
 {:else}

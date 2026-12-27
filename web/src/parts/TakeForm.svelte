@@ -13,8 +13,9 @@
     taken: (series: number) => Promise<void>
     /** What it is about, when a release may hold more than that. */
     wanted?: string[]
-    /** Take only this many episodes, after those of the season before them, and
-        ask nothing. Where they are not all there, a person chooses. */
+    /** Take this many episodes, after those of the season before them, and ask
+        nothing. Where they are not all there, or there are other seasons or
+        films to have, a person chooses. */
     straight?: { season: number | null; after: number; count: number }
   } = $props()
   const goal = $derived(typeof series === 'number' ? { series_id: series } : { new: series })
@@ -26,6 +27,8 @@
   /** The season of each part, which a person may correct. */
   let seasons = $state<(number | null)[]>([])
   let chosen = $state<number[]>([])
+  /** Whether there is more to have than what it was looked into for. */
+  let others = $state(false)
   const task = new Task()
   /** A `.torrent` from this computer, as an address that holds all of it. */
   let file = $state('')
@@ -87,6 +90,7 @@
   const look = () =>
     task.run(async () => {
       looked = undefined
+      others = false
       const found = await post<Looked>('/look', { ...goal, source, title: release?.title })
       seasons = found.parts.map((part) => part.season)
       looked = found
@@ -96,11 +100,13 @@
       const { season, after, count } = straight
       const main = found.files.filter((file) => {
         const part = found.parts[file.part]
-        if (file.of || !['season', 'film'].includes(part.sort)) return false
+        if (file.of || !(part.sort === 'season' || file.item === 'film')) return false
         return !season || (part.season === season && (file.number ?? 0) > after && (file.number ?? 0) <= after + count)
       })
       if (main.length < count * 0.9 || main.length > count * 1.1) return
       chosen = fresh(main)
+      others = fresh(found.files.filter((file) => ['season', 'film'].includes(found.parts[file.part].sort))).some((index) => !main.some((file) => file.index === index))
+      if (others) return
       if (chosen.length && !unknown.length && !twice) return download()
     })
   async function download() {
@@ -143,6 +149,7 @@
 <Say {task} />
 {#if looked}
   {#if !release}<p class="name"><strong>{looked.title}</strong></p>{/if}
+  {#if others}<p>There is more in it than what you came for. Tick what you want as well.</p>{/if}
   {#each parts as part (part.at)}
     {const own = $derived(part.files.filter((file) => chosen.includes(file.index)))}
     <div class="part">
@@ -156,7 +163,7 @@
           />
           <span class="name">
             <strong>{part.name || names[part.sort]}</strong>
-            <span class="soft small">{own.length} of {part.files.length} {part.files.length === 1 ? 'file' : 'files'}, {bytes(own.reduce((sum, file) => sum + file.size, 0))}{part.sort === 'extras' && part.files.some((file) => !file.folder) ? ', kept in the folder Extras' : ''}</span>
+            <span class="soft small">{own.length} of {part.files.length} {part.files.length === 1 ? 'file' : 'files'}, {bytes(own.reduce((sum, file) => sum + file.size, 0))}{part.files.some((file) => file.item?.startsWith('x') && !file.folder) ? ', kept in the folder Extras' : ''}</span>
             {#if folders(part.files).length}<br /><span class="soft small">Goes to {folders(part.files).join(', ')}</span>{/if}
           </span>
         </label>

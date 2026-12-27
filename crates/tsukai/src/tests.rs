@@ -2794,6 +2794,157 @@ mod site {
         );
     }
 
+    /// The release and AniList each write the seasons their own way, and the
+    /// films carry their place where the number of an episode would be.
+    #[tokio::test]
+    async fn seasons_and_films_written_another_way_are_not_asked_about() {
+        let mut site = Site::new();
+        site.set_up().await;
+        let main = harbor_on_anilist(&site)[0].clone();
+        let store = &site.case.app.store;
+        let one =
+            |id: u64, titles: &[&str], format: &str, count: u32, to: Option<(Relation, u64)>| {
+                let entry = Entry {
+                    id,
+                    format: Some(format.into()),
+                    start: Some((2000 + id as u32, 1, 1)),
+                    meta: Meta {
+                        anilist_id: Some(id),
+                        titles: titles.iter().map(|title| (*title).into()).collect(),
+                        count: Some(count),
+                        ..main.clone()
+                    },
+                    links: to
+                        .map(|(relation, id)| Link { relation, id })
+                        .into_iter()
+                        .collect(),
+                    ..Entry::default()
+                };
+                store.put_entry(&entry, now()).unwrap();
+                entry.meta
+            };
+        let after = |id| Some((Relation::Prequel, id));
+        let of = |id| Some((Relation::Parent, id));
+        one(1, &["HARBOUR", "Harbor"], "TV", 2, None);
+        let second = one(
+            2,
+            &["HARBOUR 2nd Season", "Harbor 2nd Season"],
+            "TV",
+            2,
+            after(1),
+        );
+        one(
+            3,
+            &["HARBOUR HIGH TIDE", "Harbor HIGH TIDE"],
+            "TV",
+            2,
+            after(2),
+        );
+        one(
+            4,
+            &["HARBOUR HIGH TIDE Part 2", "Harbor HIGH TIDE 2"],
+            "TV",
+            2,
+            after(3),
+        );
+        one(
+            5,
+            &["Harbour The Movie: The Pier", "Harbor: Sanbashi"],
+            "MOVIE",
+            1,
+            of(1),
+        );
+        one(
+            6,
+            &["Harbour The Movie: The Lamp", "Harbor: Akari"],
+            "MOVIE",
+            1,
+            of(2),
+        );
+
+        site.case.engine.release(
+            8,
+            "[Oak] Harbor (Season 1-3+Movies) [BD1080p]",
+            &[
+                ("Harbor/[Oak]Harbor_-_01_(BD).mkv", b"1"),
+                ("Harbor/[Oak]Harbor_-_02_(BD).mkv", b"2"),
+                (
+                    "Harbor Movies/[Oak]Harbor Movie 1 Sanbashi_-_01_(BD).mkv",
+                    b"3",
+                ),
+                (
+                    "Harbor Movies/[Oak]Harbor Movie 2 Akari_-_02_(BD).mkv",
+                    b"4",
+                ),
+                (
+                    "Harbor Second Season/[Oak]Harbor Second Season_-_01_(BD).mkv",
+                    b"5",
+                ),
+                (
+                    "Harbor Second Season/[Oak]Harbor Second Season_-_02_(BD).mkv",
+                    b"6",
+                ),
+                ("Harbor High Tide/[Oak]Harbor High Tide_-_01_(BD).mkv", b"7"),
+                ("Harbor High Tide/[Oak]Harbor High Tide_-_02_(BD).mkv", b"8"),
+                (
+                    "Harbor High Tide Part 2/[Oak]Harbor High Tide Part 2_-_01_(BD).mkv",
+                    b"9",
+                ),
+                (
+                    "Harbor High Tide Part 2/[Oak]Harbor High Tide Part 2_-_02_(BD).mkv",
+                    b"10",
+                ),
+            ],
+        );
+        store.remove_series(site.case.series).unwrap();
+        let source = format!("https://example.org/{}.torrent", "08".repeat(20));
+        let goal = json!({ "new": {
+            "root_id": site.case.root, "title": "HARBOUR 2nd Season", "meta": second,
+        } });
+        let (looked, _) = take_all(&mut site, &goal, &source).await;
+        let parts = looked["parts"].as_array().unwrap().iter();
+        let parts: Vec<_> = parts.map(|part| (&part["sort"], &part["season"])).collect();
+        let (season, film) = (json!("season"), json!("film"));
+        assert_eq!(
+            parts,
+            [
+                (&season, &json!(1)),
+                (&season, &json!(2)),
+                (&season, &json!(3)),
+                (&film, &Value::Null),
+                (&film, &Value::Null),
+            ],
+            "{looked}"
+        );
+        let files = looked["files"].as_array().unwrap().iter();
+        let part_two: Vec<&Value> = files
+            .filter(|file| file["path"].as_str().unwrap().contains("Part 2"))
+            .map(|file| &file["item"])
+            .collect();
+        assert_eq!(part_two, [&json!("s03e03"), &json!("s03e04")]);
+
+        site.case.work().await;
+        let held = || -> std::collections::BTreeMap<u64, Vec<String>> {
+            let app = &site.case.app;
+            let all = app.store.all_series().unwrap().into_iter();
+            all.map(|own| {
+                let items = app.store.library(own.id).unwrap().into_keys();
+                let id = own.meta.unwrap().anilist_id.unwrap();
+                (id, items.map(|item| item.to_string()).collect())
+            })
+            .collect()
+        };
+        let before = held();
+        assert_eq!(before.len(), 6, "each has a folder of its own: {before:?}");
+        assert_eq!(
+            (&before[&5][..], &before[&6][..]),
+            (&["film".to_owned()][..], &["film".to_owned()][..])
+        );
+        // A scan reads the same back.
+        crate::upkeep::scan_all(&site.case.app).await.unwrap();
+        assert_eq!(held(), before);
+    }
+
     /// A stop between the download and the upload changes nothing about it.
     #[tokio::test]
     async fn files_of_several_series_survive_a_failing_drive() {

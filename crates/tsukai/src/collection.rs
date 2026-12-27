@@ -145,6 +145,7 @@ pub async fn tell_apart(
     if series.kind != Kind::Anime || !is_by_entry(app)? || !app.settings()?.anilist {
         return Ok(found);
     }
+    find_films(app, pack, files).await?;
     // The entries this is about, each with the names it goes by.
     let mut shows: Vec<(Option<u64>, Vec<String>)> = Vec::new();
     let mut own = vec![series.title.clone()];
@@ -224,6 +225,46 @@ pub async fn tell_apart(
         }
     }
     Ok(found)
+}
+
+/// Look up the films of a release that nothing leads to. AniList links a film
+/// that tells a season again as its summary, and those links are not followed:
+/// nobody misses such a film. Once it is known, it goes where it belongs.
+async fn find_films(app: &App, pack: &Pack, files: &[TorrentFile]) -> Result<()> {
+    let known = entries(app)?;
+    for entry in &pack.entries {
+        if pack.parts[entry.part].sort != pack::Sort::Film || entry.item == Some(Item::Film) {
+            continue;
+        }
+        let file = files.iter().find(|file| file.index == entry.index);
+        let Some(name) = file.and_then(|file| story::film_name(file.name())) else {
+            continue;
+        };
+        if known.values().any(|own| story::is_film_named(own, &name)) {
+            continue;
+        }
+        let look = async {
+            let found = app.anilist.search(&name, Kind::Anime).await?;
+            let ids: Vec<u64> = found
+                .iter()
+                .filter(|found| found.format.as_deref() == Some("MOVIE"))
+                .filter_map(|found| found.meta.anilist_id)
+                .collect();
+            if ids.is_empty() {
+                return Ok(());
+            }
+            let found = app.anilist.entries(&ids).await?;
+            for own in found.iter().filter(|own| story::is_film_named(own, &name)) {
+                app.store.put_entry(own, now())?;
+            }
+            anyhow::Ok(())
+        };
+        if let Err(e) = look.await {
+            // It is filed with the extras then, and can be moved later.
+            tracing::warn!("the film {name:?} could not be looked up: {e:#}");
+        }
+    }
+    Ok(())
 }
 
 /// The show that goes by a name, from what is known already or from AniList.

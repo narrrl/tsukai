@@ -51,6 +51,21 @@ pub fn is_half(name: &str) -> bool {
     HALF.is_match(name)
 }
 
+/// `Harbor Movie 2 High Tide - 02`: one film, with its place among the films of
+/// the show said twice, or numbered as if it had episodes.
+pub fn is_counted_film(name: &str) -> bool {
+    static PLACE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)[^a-z0-9](?:movie|film|gekij[oō]u?-?ban)[ ._-]*(\d{1,2})[ ._-]+\p{L}")
+            .unwrap()
+    });
+    let parsed = naming::parse(name);
+    let place = PLACE.captures(&parsed.title);
+    let place: Option<u32> = place.and_then(|found| found[1].parse().ok());
+    parsed.season.is_none()
+        && place.is_some()
+        && (parsed.episode == place || parsed.episode == Some(1))
+}
+
 /// Whether a folder of the library holds extras, however it is called.
 pub fn is_extras(folder: &str) -> bool {
     matches!(
@@ -191,6 +206,9 @@ pub fn reads_as(kind: Kind, folder_season: Option<u32>, name: &str) -> Option<It
             }
             if is_credits(name) {
                 return None;
+            }
+            if is_counted_film(name) {
+                return Some(Item::Film);
             }
             let parsed = naming::parse(name);
             Some(match parsed.episode {

@@ -958,19 +958,32 @@ async fn read_pack(
     let mut own = vec![series.title.clone()];
     own.extend(series.meta.iter().flat_map(|meta| meta.titles.clone()));
     let read = |seasons: &[Season]| pack::read(series.kind, files, title, &own, seasons);
-    let is_clear = |pack: &Pack| pack.entries.iter().all(|entry| entry.item.is_some());
-    let pack = read(&[]);
-    if is_clear(&pack) {
-        return Ok(pack);
+    let unclear = |pack: &Pack| pack.entries.iter().filter(|e| e.item.is_none()).count();
+    let mut best = read(&[]);
+    if unclear(&best) == 0 {
+        return Ok(best);
     }
     // Most shows of the library were looked up before.
     if let Some(id) = series.meta.as_ref().and_then(|meta| meta.anilist_id) {
-        let pack = read(&collection::seasons(&web.app, id)?);
-        if is_clear(&pack) {
-            return Ok(pack);
+        if web.app.settings()?.anilist
+            && let Err(e) = collection::gather(&web.app, BTreeSet::from([id])).await
+        {
+            tracing::warn!("the seasons around {:?} are not known: {e:#}", series.title);
+        }
+        let known = collection::seasons(&web.app, id)?;
+        if !known.is_empty() {
+            best = read(&known);
+        }
+        if unclear(&best) == 0 {
+            return Ok(best);
         }
     }
-    Ok(read(&watch::seasons(&web.app, series.meta.as_ref()).await?))
+    // This only knows what comes after the entry, so it may well tell less.
+    let after = read(&watch::seasons(&web.app, series.meta.as_ref()).await?);
+    Ok(match unclear(&after) < unclear(&best) {
+        true => after,
+        false => best,
+    })
 }
 
 /// A torrent of anything else, taken as it is.

@@ -52,7 +52,8 @@ jobs:
           path: image.tar.gz
           compression-level: 0
           retention-days: 1
-  # A version that has no tag yet is published: the very image that was tested.
+  # A version that has no tag or no image yet is published: the very image that was
+  # tested. A tag set by hand before this ran must not leave a release without one.
   # Nothing from the repository runs here but that image, asked for its version.
   release:
     if: github.event_name == 'push'
@@ -75,14 +76,18 @@ jobs:
           [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           found=0
           git ls-remote --exit-code "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "refs/tags/v$version" || found=$?
-          case $found in
-            0) echo "$version is out already."; exit ;;
-            2) ;;
-            *) exit "$found" ;;
-          esac
+          [ "$found" = 0 ] || [ "$found" = 2 ] || exit "$found"
           docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<< "$GH_TOKEN"
+          if [ "$found" = 0 ]; then
+            if answer=$(docker manifest inspect "$IMAGE:$version" 2>&1); then
+              echo "$version is out already."; exit
+            fi
+            grep -q 'manifest unknown' <<< "$answer" || { echo "$answer" >&2; exit 1; }
+            echo "$version has a tag and no image."
+          fi
           for tag in "$version" latest; do
             docker tag tsukai:tested "$IMAGE:$tag"
             docker push "$IMAGE:$tag"
           done
-          gh release create "v$version" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$version" --generate-notes
+          gh release view "v$version" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1 \
+            || gh release create "v$version" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$version" --generate-notes

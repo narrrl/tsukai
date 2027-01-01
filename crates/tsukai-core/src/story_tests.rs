@@ -965,3 +965,33 @@ fn counted_films_among_the_extras_are_known_by_name() {
     ];
     assert_eq!(held(names), [(1, 2), (2, 0), (3, 0)]);
 }
+
+/// A film in the folder of its show, which numbers it among its films. A player
+/// takes it for an episode there.
+#[test]
+fn a_counted_film_beside_the_episodes_gets_its_own_folder() {
+    let entries = linked(
+        vec![
+            entry(1, "TV", &["Harbor"], 12, 2018),
+            entry(
+                2,
+                "MOVIE",
+                &["Harbor Movie: High Tide", "Harbor: High Tide"],
+                1,
+                2019,
+            ),
+        ],
+        vec![],
+    );
+    let mut files = run("", "[Oak] Harbor - S01E{}.mkv", 1..=12);
+    files.push((
+        String::new(),
+        "[Oak] Harbor - Movie 01 - High Tide.mkv".into(),
+    ));
+    let shelves = [shelf(1, "Harbor", Some(1), &borrowed(&files))];
+    let story = one(&entries, &shelves);
+    let moves = plan(&story, &shelves, &[], Layout::Entries).moves;
+    let names: Vec<_> = moves.iter().map(|step| step.name.as_str()).collect();
+    assert_eq!(names, ["[Oak] Harbor - Movie 01 - High Tide.mkv"]);
+    assert!(matches!(&moves[0].into, Into::New { entry: 2, .. }));
+}

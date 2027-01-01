@@ -3391,9 +3391,9 @@ dependencies = [
 
 [[package]]
 name = "proton-drive-rs"
-version = "0.20.0"
+version = "0.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3176d79555ff34f0c30c4e322eddccb7647a93f47bfb335325c212b892300da6"
+checksum = "3f7c0dce1b011930688a8164aa16d2a61c7394cd88c66616c428dd0a75c57a29"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -3434,9 +3434,9 @@ dependencies = [
 
 [[package]]
 name = "proton-sdk"
-version = "0.20.0"
+version = "0.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bbaed7b7358555702661bd45c2293ed43c7e809915483f6aea2dbdaa1f9e54f9"
+checksum = "375139e419018201287770824e1f616cca0c4edaca90b32b751708ea6417176e"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -4593,7 +4593,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -4941,7 +4941,7 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
 name = "tsukai"
-version = "0.14.3"
+version = "0.14.4"
 dependencies = [
  "anyhow",
  "argon2",
@@ -4981,7 +4981,7 @@ dependencies = [
 
 [[package]]
 name = "tsukai-core"
-version = "0.14.3"
+version = "0.14.4"
 dependencies = [
  "parking_lot 0.12.5",
  "proton-base-rs",
@@ -4996,7 +4996,7 @@ dependencies = [
 
 [[package]]
 name = "tsukai-drive"
-version = "0.14.3"
+version = "0.14.4"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -5023,7 +5023,7 @@ dependencies = [
 
 [[package]]
 name = "tsukai-engine"
-version = "0.14.3"
+version = "0.14.4"
 dependencies = [
  "anyhow",
  "async-trait",
